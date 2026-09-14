@@ -123,7 +123,8 @@ fn title_bar(app: Rc<AppCtx>) -> Element {
         .padding_xy(10, 0)
         .cross(Align::Center)
         .window_drag()
-        .child(Element::image_svg(crate::svg_icons::BRAND_SVG.as_bytes(), Some(18)).size(18, 18));
+        // target_width 传 None 才走 DPI 感知路径（按物理尺寸光栅），布局尺寸由 size() 定
+        .child(Element::image_svg(crate::svg_icons::BRAND_SVG.as_bytes(), None).size(18, 18));
     Element::row()
         .width_match()
         .height(h)

@@ -251,7 +251,6 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
-    /// 组合 provider：整棵树复制进 zip（打包）、冲突覆盖、再从包里移出、包内自底向上删除。
     /// 组合 provider：复制 / 移动 / 删除 **zip 文件本身**必须按文件走——拖一个 zip 到
     /// 另一栏曾经得到一个同名目录（包被展开），移动还会把源包逐条掏空。
     #[test]
@@ -324,6 +323,7 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// 组合 provider：整棵树复制进 zip（打包）、冲突覆盖、再从包里移出、包内自底向上删除。
     #[test]
     fn 复制进压缩包再移出与删除() {
         let d = temp("zipw");

@@ -347,6 +347,7 @@ impl Widget for DriveBar {
         let total_with: i32 = (0..drives.len())
             .map(|i| width_of(i, true) + CHIP_GAP)
             .sum();
+        // 与下面的循环同一口径：全部带卷标放得下才显示卷标（放不下时循环会留省略号位）
         let with_label = total_with <= avail;
 
         let mut hits = Vec::with_capacity(drives.len() + 1);
@@ -357,7 +358,10 @@ impl Widget for DriveBar {
         let mut overflow = false;
         for (i, d) in drives.iter().enumerate() {
             let w = width_of(i, with_label);
-            let reserve = if i + 1 < drives.len() { ell_w } else { 0 };
+            // 只有"下一个盘放不下"时才给省略号预留位置，否则刚好放得下的最后一个盘会被挤掉
+            let next_fits =
+                i + 1 >= drives.len() || x + w + CHIP_GAP + width_of(i + 1, with_label) <= menu_r.x;
+            let reserve = if next_fits { 0 } else { ell_w };
             if x + w + reserve > menu_r.x {
                 overflow = true;
                 break;
@@ -417,7 +421,12 @@ impl Widget for DriveBar {
         }
         if overflow {
             let r = Rect::new(x, y, ell_w.min((menu_r.x - x).max(0)), CHIP_H);
-            canvas.draw_text("…", r, pal.text_muted, Align::Center, &ts);
+            if r.w > 0 {
+                canvas.save();
+                canvas.clip_rect(r);
+                canvas.draw_text("…", r, pal.text_muted, Align::Center, &ts);
+                canvas.restore();
+            }
         }
         // 右侧：驱动器菜单
         let mh = self.hover == Some(DriveHit::Menu);
