@@ -12,7 +12,7 @@ use windui::ui::split::{SplitHandle, SplitOpts};
 use windfm_core::Command;
 use windfm_ops::Decision;
 
-use crate::app::AppCtx;
+use crate::app::{AppCtx, ConfirmKind, InputKind};
 use crate::commands;
 use crate::menubar;
 use crate::panel::{Body, Header};
@@ -100,16 +100,8 @@ pub fn build(app: Rc<AppCtx>) -> Element {
         .child(job_bar(app.clone()))
         .child(fkey_bar(app.clone()));
 
-    Element::stack()
-        .fill()
-        .bg_role(Role::Bg)
-        .child(main)
-        .child(input_dialog(app.clone()))
-        .child(confirm_dialog(app.clone()))
-        .child(conflict_dialog(app.clone()))
-        .child(help_dialog(app.clone()))
-        .child(crate::settings::settings_dialog(app.clone()))
-        .child(about_dialog(app))
+    // 对话框不再是主窗里的浮层：都是独立的模态窗口（见下面的 open_*），能拖到主窗外。
+    main
 }
 
 /// 不进 Tab 焦点环的小按钮。
@@ -430,37 +422,34 @@ fn fkey_bar(app: Rc<AppCtx>) -> Element {
     row
 }
 
-/// 对话框面板：自建而不用 `dialog_panel`，因为后者的标题栏 × 是模态里第一个可聚焦
-/// 节点，模态打开时焦点会落到它上面而不是输入框。这里没有 ×，Esc 与遮罩外点击照常关闭。
-fn dialog_box(
-    show: Signal<bool>,
-    width: i32,
-    title: &str,
-    body: Element,
-    footer: Element,
-) -> Element {
-    let mut col = Element::col()
-        .width(width)
-        .padding(20)
-        .spacing(12)
-        .bg_role(Role::Surface)
-        .border_role(Role::Border, 1)
-        .corner(10.0);
-    if !title.is_empty() {
-        col = col.child(
-            Element::label(title.to_string())
-                .font_size(15.0)
-                .width_match(),
-        );
-    }
-    Element::dialog(show, col.child(body).child(footer))
+// ── 对话框：独立的模态窗口 ─────────────────────────────────────────────────
+//
+// 每个对话框是一个归属主窗的模态子窗（`Window::modal`）：居中在主窗上、浮在其上方、
+// 可以拖到主窗之外，开着期间主窗不接输入，关掉后焦点回主窗。标题走窗口标题栏，内容
+// 只有正文与按钮。Esc 关窗由 windui 兜底；Enter 由输入框的 on_submit 或自动聚焦的
+// 默认按钮处理。结果经 `AppCtx::dialogs` 里的信号与 `*_kind` 传回，提示发往主窗
+// （`app.toast_*`）——对话框自己的提示层随窗口一起关掉，落不到用户眼前。
+
+fn dialog_window(title: &str, w: i32, h: i32, single: &str) -> Window {
+    Window::new(title, w, h)
+        .modal(true)
+        .resizable(false)
+        .centered(true)
+        .single(single)
 }
 
-fn dialog_footer(
-    cancel: impl FnMut(&mut EventCtx) + 'static,
-    ok_label: &str,
-    ok: impl FnMut(&mut EventCtx) + 'static,
-) -> Element {
+/// 正文 + 底部按钮行，按钮靠底。
+fn dialog_body(body: Element, footer: Element) -> Element {
+    Element::col()
+        .fill()
+        .padding(20)
+        .spacing(12)
+        .child(body)
+        .child(Element::flex_spacer())
+        .child(footer)
+}
+
+fn dialog_footer(ok_label: &str, ok: impl FnMut(&mut EventCtx) + 'static) -> Element {
     Element::row()
         .width_match()
         .spacing(8)
@@ -470,15 +459,32 @@ fn dialog_footer(
                 .small()
                 .outline()
                 .neutral()
-                .on_click(cancel),
+                .on_click(|ctx| ctx.request_close()),
         )
         .child(Element::button(ok_label.to_string()).small().on_click(ok))
 }
 
-fn input_dialog(app: Rc<AppCtx>) -> Element {
+/// 单行输入对话框（新建、重命名、复制到、跳转…）。`kind` 决定确定之后做什么。
+pub fn open_input(
+    app: &Rc<AppCtx>,
+    ctx: &mut EventCtx,
+    kind: InputKind,
+    title: &str,
+    hint: &str,
+    text: &str,
+) {
     let d = &app.dialogs;
-    let show = d.input_show;
-    let title = d.input_title;
+    *d.input_kind.borrow_mut() = Some(kind);
+    d.input_hint.set(hint.to_string());
+    d.input_text.set(text.to_string());
+    let app2 = app.clone();
+    ctx.open_window(
+        dialog_window(title, 480, 150, "windfm.input").content(move || input_content(app2)),
+    );
+}
+
+fn input_content(app: Rc<AppCtx>) -> Element {
+    let d = &app.dialogs;
     let hint = d.input_hint;
     let text = d.input_text;
     let app_ok = app.clone();
@@ -494,40 +500,38 @@ fn input_dialog(app: Rc<AppCtx>) -> Element {
         .child(
             Element::text_input(text, "")
                 .width_match()
+                // 窗口一开就能打字；已有内容（目标路径、旧名字）全选，直接覆盖或改
+                .autofocus_select_all()
                 .on_submit(move |ctx| commands::input_ok(&app_ok, ctx)),
         );
-    dialog_box(
-        show,
-        440,
-        "",
-        Element::col()
-            .width_match()
-            .spacing(6)
-            .child(Element::label_signal(title).font_size(15.0).width_match())
-            .child(body),
-        dialog_footer(
-            move |_| show.set(false),
-            "确定",
-            move |ctx| commands::input_ok(&app_ok2, ctx),
-        ),
+    dialog_body(
+        body,
+        dialog_footer("确定", move |ctx| commands::input_ok(&app_ok2, ctx)),
     )
 }
 
-fn confirm_dialog(app: Rc<AppCtx>) -> Element {
+/// 删除确认。焦点落在「删除」上：Enter 即确认、Esc 取消。
+pub fn open_confirm(
+    app: &Rc<AppCtx>,
+    ctx: &mut EventCtx,
+    kind: ConfirmKind,
+    title: &str,
+    text: &str,
+) {
     let d = &app.dialogs;
-    let show = d.confirm_show;
-    let title = d.confirm_title;
-    let text = d.confirm_text;
+    *d.confirm_kind.borrow_mut() = Some(kind);
+    d.confirm_text.set(text.to_string());
+    let app2 = app.clone();
+    ctx.open_window(
+        dialog_window(title, 440, 150, "windfm.confirm").content(move || confirm_content(app2)),
+    );
+}
+
+fn confirm_content(app: Rc<AppCtx>) -> Element {
+    let text = app.dialogs.confirm_text;
     let app_ok = app.clone();
-    dialog_box(
-        show,
-        420,
-        "",
-        Element::col()
-            .width_match()
-            .spacing(8)
-            .child(Element::label_signal(title).font_size(15.0).width_match())
-            .child(Element::label_signal(text).width_match()),
+    dialog_body(
+        Element::label_signal(text).width_match(),
         Element::row()
             .width_match()
             .spacing(8)
@@ -537,37 +541,47 @@ fn confirm_dialog(app: Rc<AppCtx>) -> Element {
                     .small()
                     .outline()
                     .neutral()
-                    // 退出焦点环：模态打开时焦点落到"删除"上，Enter 即确认、Esc 取消。
                     .focusable(false)
-                    .on_click(move |_| show.set(false)),
+                    .on_click(|ctx| ctx.request_close()),
             )
             .child(
                 Element::button("删除")
                     .small()
                     .danger()
+                    .autofocus()
                     .on_click(move |ctx| commands::confirm_ok(&app_ok, ctx)),
             ),
     )
 }
 
-fn conflict_dialog(app: Rc<AppCtx>) -> Element {
-    let d = &app.dialogs;
-    let show = d.conflict_show;
-    let text = d.conflict_text;
+/// 复制 / 移动遇到同名目标：工作线程在等答复（`dialogs.conflict_reply`）。
+pub fn open_conflict(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
+    let app2 = app.clone();
+    let app_close = app.clone();
+    ctx.open_window(
+        dialog_window("目标已存在", 600, 260, "windfm.conflict")
+            // Esc / 标题栏 × 关掉：按钮没按，替用户回"取消"，工作线程才不会一直等
+            .on_close_request(move |_| {
+                app_close.conflict_abandoned();
+                true
+            })
+            .content(move || conflict_content(app2)),
+    );
+}
+
+fn conflict_content(app: Rc<AppCtx>) -> Element {
+    let text = app.dialogs.conflict_text;
     let mk = |label: &str, decision: Decision, all: bool, app: &Rc<AppCtx>| {
         let app2 = app.clone();
         let mut b = Element::button(label.to_string())
             .small()
-            .on_click(move |_| commands::conflict_reply(&app2, decision, all));
+            .on_click(move |ctx| commands::conflict_reply(&app2, ctx, decision, all));
         if decision != Decision::Overwrite || all {
             b = b.outline().neutral();
         }
         b
     };
-    dialog_box(
-        show,
-        520,
-        "目标已存在",
+    dialog_body(
         Element::label_signal(text).width_match(),
         Element::col()
             .width_match()
@@ -593,8 +607,14 @@ fn conflict_dialog(app: Rc<AppCtx>) -> Element {
     )
 }
 
-fn about_dialog(app: Rc<AppCtx>) -> Element {
-    let show = app.dialogs.about_show;
+pub fn open_about(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
+    let app2 = app.clone();
+    ctx.open_window(
+        dialog_window("关于 WindFM", 480, 250, "windfm.about").content(move || about_content(app2)),
+    );
+}
+
+fn about_content(app: Rc<AppCtx>) -> Element {
     let body = Element::col()
         .width_match()
         .spacing(6)
@@ -608,10 +628,7 @@ fn about_dialog(app: Rc<AppCtx>) -> Element {
                 .fg_role(Role::TextMuted),
         )
         .child(Element::label("MPL-2.0").fg_role(Role::TextMuted));
-    dialog_box(
-        show,
-        460,
-        "关于",
+    dialog_body(
         body,
         Element::row()
             .width_match()
@@ -619,13 +636,26 @@ fn about_dialog(app: Rc<AppCtx>) -> Element {
             .child(
                 Element::button("关闭")
                     .small()
-                    .on_click(move |_| show.set(false)),
+                    .autofocus()
+                    .on_click(|ctx| ctx.request_close()),
             ),
     )
 }
 
-fn help_dialog(app: Rc<AppCtx>) -> Element {
-    let show = app.dialogs.help_show;
+/// 快捷键一览：归属主窗但**不模态**——查着表继续用主窗才有意义，可调大小。
+pub fn open_help(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
+    let app2 = app.clone();
+    ctx.open_window(
+        Window::new("快捷键", 560, 560)
+            .owned(true)
+            .centered(true)
+            .min_size(400, 300)
+            .single("windfm.help")
+            .content(move || help_content(app2)),
+    );
+}
+
+fn help_content(app: Rc<AppCtx>) -> Element {
     let mut lines = Vec::new();
     {
         let km = app.keymap.borrow();
@@ -636,24 +666,32 @@ fn help_dialog(app: Rc<AppCtx>) -> Element {
             }
         }
     }
-    let body = Element::scroll().width_match().height(420).child(
-        Element::label(lines.join("\n"))
-            .width_match()
-            .font_family("Consolas")
-            .font_size(12.5),
-    );
-    dialog_box(
-        show,
-        560,
-        "快捷键",
-        body,
-        Element::row()
-            .width_match()
-            .child(Element::flex_spacer())
-            .child(
-                Element::button("关闭")
-                    .small()
-                    .on_click(move |_| show.set(false)),
-            ),
-    )
+    // 一行一个 label 而不是一个多行 label：多行 label 在滚动容器里量出的高度与实际
+    // 绘制对不上，内容会被推到中间并裁掉末尾；逐行的高度是确定的，滚动条也才准。
+    let mut list = Element::col().width_match().spacing(2);
+    for l in lines {
+        list = list.child(
+            Element::label(l)
+                .width_match()
+                .font_family("Consolas")
+                .font_size(12.5),
+        );
+    }
+    let body = Element::scroll().width_match().height(470).child(list);
+    Element::col()
+        .fill()
+        .padding(20)
+        .spacing(12)
+        .child(body)
+        .child(Element::flex_spacer())
+        .child(
+            Element::row()
+                .width_match()
+                .child(Element::flex_spacer())
+                .child(
+                    Element::button("关闭")
+                        .small()
+                        .on_click(|ctx| ctx.request_close()),
+                ),
+        )
 }

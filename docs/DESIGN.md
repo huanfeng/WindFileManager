@@ -75,13 +75,23 @@ windui 的 `Signal` 是 `!Send`，只能在 UI 线程写。全部后台工作通
 
 | 线程/池 | 职责 | 到 UI 的消息 |
 |---------|------|-------------|
-| UI 线程 | windui 事件循环、所有 Signal | — |
-| listing 线程（每面板一个） | 读目录、排序、文件系统监视（`notify`） | `ListingReady{tab, gen, entries}` / `ListingChanged` |
-| ops 池 | 队列里的文件操作；默认串行，跨物理卷可并行 | `JobProgress` / `JobNeedsDecision{reply}` / `JobDone` |
-| content 池 | 图标、缩略图、内容列、预览加载、容量计算 | `IconReady` / `CellReady` / `PreviewReady` / `SizeReady` |
-| index 线程 | NTFS MFT 全量索引 + USN 日志增量（可选） | `IndexReady` / `IndexProgress` |
+| UI 线程 | windui 事件循环、所有 Signal、paint（只读缓存，**不碰磁盘 / Shell / 网络**） | — |
+| `windfm-list-N`（每栏一个常驻线程） | 读目录、排序、查卷容量；请求队列里**只读最后一次**（按住 Backspace 连跳时中间目录不读） | `Listing{pane, gen, entries, volume}` |
+| `windfm-watch-N`（每栏一个） | 持有 `notify` 监视器（建监视器也在这条线程，网络盘上会卡）；事件前后沿去抖 | `DirChanged{pane}` |
+| `windfm-icons` | 向 Shell 要图标（`SHGetFileInfo`，lnk / exe 按路径取要读文件、解析目标）；攒批送回 | `Icons(batch)` |
+| ops 池（`windfm-ops`） | 队列里的文件操作；默认串行 | `Job(event)`，含 `Conflict{reply}` |
+| size 池（`windfm-size`） | 目录容量：Everything IPC / 并行遍历 | `Job(SizeDone)` |
+| index 线程（未做） | NTFS MFT 全量索引 + USN 日志增量（可选） | `IndexReady` / `IndexProgress` |
 
-UI → 后台用 `crossbeam-channel` 的任务队列；每个面板 tab 持有一个 **代际号（generation）**，后台结果带回代际号，UI 侧丢弃过期结果，解决"用户已经切走了目录，旧结果才回来"的竞争。取消用 `Arc<AtomicBool>`。
+每个面板持有一个 **代际号（generation）**，后台结果带回代际号，UI 侧丢弃过期结果，解决"用户已经切走了目录，旧结果才回来"的竞争。取消用 `Arc<AtomicBool>`。
+
+**UI 线程上的硬规则**：paint 与事件回调不做任何可能阻塞的系统调用。曾经违反过的三处
+——paint 里同步 `SHGetFileInfo` 取图标（桌面 / 开始菜单满是 lnk，首屏卡一两秒）、
+读完目录后在 UI 线程 `GetDiskFreeSpaceEx`、换目录时在 UI 线程建 `ReadDirectoryChangesW`
+监视器（网络盘上卡数秒）——都已挪到上表对应的线程。paint 查不到图标就画通用图标，
+图标到了再重绘。仍在 UI 线程同步的：启动时首屏 `load_initial`（本地路径，为的是第一帧
+有内容）、目录树侧栏展开节点时 `list`、面包屑箭头的子目录列表（都是用户点一下才发生
+的小目录读取）。`WINDFM_TRACE=1` 在 stderr 打印每次读目录的耗时。
 
 冲突询问（覆盖/跳过/重命名）是"后台阻塞等待 UI 决定"：worker 发 `JobNeedsDecision` 并携带一个 `oneshot::Sender<Decision>`，UI 弹 `dialog_panel`，用户选择后回传，worker 继续。"对全部应用"记在 Job 的策略里，后续不再询问。
 
@@ -276,6 +286,7 @@ trait VfsProvider: Send + Sync {
   - 写：zip 原生 ✅——追加条目走 `new_append` 流式续写（`Vfs::create_with` 把修改时间与大小提示带进条目头），删除 / 重命名 / 覆盖靠**整包重写**（`raw_copy_file` 搬压缩数据不解压，临时文件替换）；tar 家族只读（无索引，读一个条目要顺序扫到它）；7z/tar 写入排后；其他格式通过 **外部打包器** 配置（TC 的做法：指定 7z.exe 命令行模板），保证覆盖面。
   - 打包 Alt+F5：在目标栏建空 zip（或追加进已有 zip）后提交一个普通 Copy 任务；解包 Alt+F9：包根下各项作为源提交 Copy。两者都复用队列、进度与冲突询问。
   - 包内文件的 Enter / F3 / F4：解到 `%TEMP%/windfm/<包名>/<包内路径>` 再交给外部程序，改动不写回。
+  - **包文件本身对外是普通文件**（`inside_archive` 只认包内路径）：复制 / 移动 / 删除 / 读 `x.zip` 都按文件走，只有"列它"才进入包内。曾因把包根也交给压缩包 provider（其 `metadata` 报目录），拖一个 zip 过去得到一个同名目录、移动还把源包逐条掏空。
   - 中央目录懒解析并缓存；打开/预览条目解压到临时目录，修改后回写询问（TC 同款体验）。
 - **跨 provider 的复制**：操作引擎只依赖 `open_read/open_write`，本地↔压缩包、压缩包↔压缩包自然成立。
 - 内存 VFS provider 作为测试替身，操作引擎的所有单测跑在它上面。

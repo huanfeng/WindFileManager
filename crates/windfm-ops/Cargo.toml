@@ -9,3 +9,7 @@ description = "WindFM 文件操作引擎：复制 / 移动 / 删除 / 容量计�
 windfm-core.workspace = true
 windfm-vfs.workspace = true
 trash.workspace = true
+
+[dev-dependencies]
+# 测试里现造 zip 包，与 windfm-vfs 同一份 feature 组合，依赖树里只编一份。
+zip = { version = "8", default-features = false, features = ["deflate-flate2-zlib-rs"] }

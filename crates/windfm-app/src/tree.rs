@@ -82,7 +82,8 @@ impl DirTree {
     }
 
     fn rebuild_roots(&mut self) {
-        let drives = self.app.drives.borrow();
+        // 克隆一份：下面要 `self.flatten()`（可变借用 self），不能同时持着 drives 的借用。
+        let drives = self.app.drives.borrow().clone();
         let key: Vec<PathBuf> = drives.iter().map(|d| d.path.clone()).collect();
         if key == *self.roots_key.borrow() && !self.roots.is_empty() {
             return;

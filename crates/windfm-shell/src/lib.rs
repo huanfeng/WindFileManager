@@ -13,6 +13,18 @@ pub use drives::{list_drives, Drive, DriveKind};
 pub use icons::{file_icon_rgba, IconKey, RgbaIcon};
 pub use open::{open_default, open_terminal, run_tool, show_properties};
 
+/// 在**当前线程**初始化 COM（单线程套间）。给要调 Shell API 的工作线程用：
+/// `SHGetFileInfo` 解析 lnk 走 `IShellLink`，没初始化 COM 会失败或直接崩。
+/// 重复调用无害（返回 S_FALSE）；线程退出不反初始化，进程结束一并回收。
+pub fn init_thread_com() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        // SAFETY: 只在本线程生效的初始化调用，无内存安全前提。
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    }
+}
+
 /// 此刻 Shift 是否按着。外部拖放（WM_DROPFILES）不带修饰键，落下时问一次：按着 = 移动。
 pub fn shift_held() -> bool {
     #[cfg(windows)]

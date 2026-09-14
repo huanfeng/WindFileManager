@@ -1,4 +1,4 @@
-//! 设置对话框：把 `config.toml` 与 `keymap.toml` 里最常改的开关搬到界面上。
+//! 设置对话框（独立模态窗口）：把 `config.toml` 与 `keymap.toml` 里最常改的开关搬到界面上。
 //!
 //! 打开时从当前配置填信号，确定时写回文件再走 `reload_config`——文件仍是唯一的真相，
 //! 界面只是编辑器，手改 TOML 与这里改互不打架。工具、工具栏、常用目录这些列表型
@@ -9,7 +9,7 @@ use std::rc::Rc;
 use windui::core::EventCtx;
 use windui::prelude::*;
 
-use windfm_core::config::{load_toml, save_toml, KeymapConfig, SelectionMode};
+use windfm_core::config::{load_toml, save_toml, KeymapConfig, SelectionMode, SizeFormat};
 use windfm_core::keymap::Profile;
 
 use crate::app::AppCtx;
@@ -19,7 +19,6 @@ const PROFILES: [Profile; 3] = [Profile::Hybrid, Profile::Tc, Profile::Explorer]
 
 /// 对话框绑定的信号，全是 `Copy` 句柄。
 pub struct SettingsUi {
-    pub show: Signal<bool>,
     tab: Signal<usize>,
     sel_mode: Signal<usize>,
     ctx_menu: Signal<usize>,
@@ -29,6 +28,7 @@ pub struct SettingsUi {
     confirm_copy: Signal<bool>,
     right_delay: Signal<String>,
     date_format: Signal<String>,
+    size_format: Signal<usize>,
     viewer: Signal<String>,
     editor: Signal<String>,
     terminal: Signal<String>,
@@ -40,7 +40,6 @@ pub struct SettingsUi {
 impl SettingsUi {
     pub fn new() -> Self {
         Self {
-            show: signal(false),
             tab: signal(0),
             sel_mode: signal(0),
             ctx_menu: signal(0),
@@ -50,6 +49,7 @@ impl SettingsUi {
             confirm_copy: signal(true),
             right_delay: signal(String::new()),
             date_format: signal(String::new()),
+            size_format: signal(0),
             viewer: signal(String::new()),
             editor: signal(String::new()),
             terminal: signal(String::new()),
@@ -59,8 +59,8 @@ impl SettingsUi {
         }
     }
 
-    /// 用当前配置填表并打开。
-    pub fn open(&self, app: &AppCtx) {
+    /// 用当前配置填表并打开（模态窗口，归属主窗）。
+    pub fn open(&self, app: &Rc<AppCtx>, ctx: &mut EventCtx) {
         let c = app.config.borrow();
         self.sel_mode
             .set(matches!(c.selection_mode, SelectionMode::Explorer) as usize);
@@ -72,6 +72,12 @@ impl SettingsUi {
         self.confirm_copy.set(c.confirm_copy);
         self.right_delay.set(c.right_menu_delay_ms.to_string());
         self.date_format.set(c.date_format.clone());
+        self.size_format.set(
+            SizeFormat::ALL
+                .iter()
+                .position(|f| *f == c.size_format)
+                .unwrap_or(0),
+        );
         self.size_everything.set(c.size_everything);
         self.viewer.set(c.viewer.clone());
         self.editor.set(c.editor.clone());
@@ -86,12 +92,20 @@ impl SettingsUi {
         let kc: KeymapConfig = load_toml(&app.config_dir.join("keymap.toml")).unwrap_or_default();
         self.profile
             .set(PROFILES.iter().position(|p| *p == kc.profile).unwrap_or(0));
-        self.show.set(true);
+        let app2 = app.clone();
+        ctx.open_window(
+            Window::new("设置", 560, 520)
+                .modal(true)
+                .centered(true)
+                .resizable(false)
+                .single("windfm.settings")
+                .content(move || settings_content(app2)),
+        );
     }
 
-    /// 确定：写回两个文件、重新加载、把运行期状态同步过去。
+    /// 确定：写回两个文件、重新加载、把运行期状态同步过去。写文件失败时对话框留着
+    /// （提示在它上面），成功才关窗，结果提示发到主窗。
     pub fn apply(&self, app: &Rc<AppCtx>, ctx: &mut EventCtx) {
-        self.show.set(false);
         let mut cfg = app.config.borrow().clone();
         let old_renderer = cfg.renderer.clone();
         cfg.selection_mode = if self.sel_mode.get() == 1 {
@@ -115,6 +129,7 @@ impl SettingsUi {
         if !fmt.is_empty() {
             cfg.date_format = fmt;
         }
+        cfg.size_format = SizeFormat::ALL[self.size_format.get().min(SizeFormat::ALL.len() - 1)];
         cfg.viewer = self.viewer.get().trim().to_string();
         cfg.editor = self.editor.get().trim().to_string();
         cfg.terminal = self.terminal.get().trim().to_string();
@@ -143,12 +158,12 @@ impl SettingsUi {
             app.pane(i).borrow_mut().sort.dirs_first = cfg.dirs_first;
         }
         app.refresh_both();
-        ctx.mark_layout_dirty();
         if !old_renderer.eq_ignore_ascii_case(&cfg.renderer) {
-            ctx.toast("渲染后端的改动下次启动生效");
+            app.toast("渲染后端的改动下次启动生效");
         } else {
-            ctx.toast_ok(note);
+            app.toast_ok(note);
         }
+        ctx.request_close();
     }
 }
 
@@ -161,9 +176,9 @@ fn row(label: &str, control: Element) -> Element {
         .child(control.weight(1.0))
 }
 
-pub fn settings_dialog(app: Rc<AppCtx>) -> Element {
+/// 设置窗口的内容。标题在窗口标题栏上，这里只有两页选项与底部按钮。
+fn settings_content(app: Rc<AppCtx>) -> Element {
     let s = &app.settings;
-    let show = s.show;
     let general = Element::col()
         .width_match()
         .spacing(10)
@@ -189,6 +204,10 @@ pub fn settings_dialog(app: Rc<AppCtx>) -> Element {
         .child(row(
             "日期格式",
             Element::text_input(s.date_format, "%Y-%m-%d %H:%M"),
+        ))
+        .child(row(
+            "大小显示",
+            Element::segmented(vec!["自动单位", "字节", "KB", "MB"], s.size_format),
         ));
     let programs = Element::col()
         .width_match()
@@ -227,22 +246,18 @@ pub fn settings_dialog(app: Rc<AppCtx>) -> Element {
                 .small()
                 .outline()
                 .neutral()
-                .on_click(move |_| show.set(false)),
+                .on_click(|ctx| ctx.request_close()),
         )
         .child(
             Element::button("保存")
                 .small()
                 .on_click(move |ctx| app_ok.settings.apply(&app_ok, ctx)),
         );
-    let col = Element::col()
-        .width(560)
+    Element::col()
+        .fill()
         .padding(20)
         .spacing(12)
-        .bg_role(Role::Surface)
-        .border_role(Role::Border, 1)
-        .corner(10.0)
-        .child(Element::label("设置").font_size(15.0).width_match())
         .child(body)
-        .child(footer);
-    Element::dialog(show, col)
+        .child(Element::flex_spacer())
+        .child(footer)
 }

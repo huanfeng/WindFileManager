@@ -65,4 +65,6 @@ pub fn composite() -> VfsRef {
     Arc::new(archive::CompositeFs::new())
 }
 
-pub use archive::{archive_format, create_empty_zip, is_archive_name, split_archive_path, Format};
+pub use archive::{
+    archive_format, create_empty_zip, inside_archive, is_archive_name, split_archive_path, Format,
+};

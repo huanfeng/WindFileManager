@@ -6,6 +6,8 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::mpsc;
+use std::time::Instant;
 
 use windui::core::EventCtx;
 use windui::prelude::Sender;
@@ -30,11 +32,22 @@ pub enum UiMsg {
         gen: u64,
         path: PathBuf,
         result: Result<Vec<Entry>, String>,
+        /// 所在卷 (总量, 可用)。在读目录的线程上顺手查——`GetDiskFreeSpaceEx` 在网络盘上
+        /// 也会卡，不能放回 UI 线程。
+        volume: Option<(u64, u64)>,
     },
+    /// 图标线程取回的一批（见 `icons.rs`）。
+    Icons(crate::icons::IconBatch),
     Job(JobEvent),
     /// 当前目录有变化（监视器合并后的通知）。
     DirChanged {
         pane: usize,
+    },
+    /// 显示在**主窗**上的轻提示。对话框窗口里的操作结果不能用对话框自己的 ctx 提示——
+    /// 它随即关闭，提示层跟着没了；后台线程则根本没有 ctx。经通道回到主窗的 on_msg 落地。
+    Toast {
+        text: String,
+        kind: windui::event::ToastKind,
     },
 }
 
@@ -116,6 +129,64 @@ impl PaneState {
 
 pub type PaneRef = Rc<RefCell<PaneState>>;
 
+/// 交给读目录线程的一次请求。
+struct LoadReq {
+    gen: u64,
+    path: PathBuf,
+    show_hidden: bool,
+    sort: SortSpec,
+}
+
+/// 起某一栏的读目录线程：常驻、按请求读、结果经通道回 UI。
+///
+/// 连着来的几次请求**只读最后一次**：按住 Backspace 往上跳、连按方向键翻标签时，中间
+/// 那些目录没人看，读了也只是被代际号丢掉；网络盘上每次读要几秒，排着队读会让面板在
+/// 用户停手之后还一个个地翻过去。
+fn spawn_loader(pane: usize, vfs: VfsRef, tx: Sender<UiMsg>) -> mpsc::Sender<LoadReq> {
+    let (req_tx, req_rx) = mpsc::channel::<LoadReq>();
+    let trace = std::env::var_os("WINDFM_TRACE").is_some();
+    std::thread::Builder::new()
+        .name(format!("windfm-list-{pane}"))
+        .spawn(move || {
+            while let Ok(mut req) = req_rx.recv() {
+                while let Ok(newer) = req_rx.try_recv() {
+                    req = newer;
+                }
+                let t0 = Instant::now();
+                let result = vfs.list(&req.path, req.show_hidden).map(|mut v| {
+                    if req.path.parent().is_some() {
+                        v.push(Entry::parent());
+                    }
+                    sort_entries(&mut v, &req.sort);
+                    v
+                });
+                let t_list = t0.elapsed();
+                let volume = windfm_shell::drives::volume_space(&req.path);
+                if trace {
+                    eprintln!(
+                        "[windfm] list pane{pane} {} → {} 项，读取 {:?}，卷信息 {:?}",
+                        req.path.display(),
+                        result.as_ref().map(|v| v.len()).unwrap_or(0),
+                        t_list,
+                        t0.elapsed() - t_list
+                    );
+                }
+                let msg = UiMsg::Listing {
+                    pane,
+                    gen: req.gen,
+                    path: req.path,
+                    result: result.map_err(|e| e.to_string()),
+                    volume,
+                };
+                if tx.send(msg).is_err() {
+                    break;
+                }
+            }
+        })
+        .expect("spawn listing thread");
+    req_tx
+}
+
 /// 通用输入对话框确定后要做的事。
 #[derive(Clone, Debug)]
 pub enum InputKind {
@@ -143,6 +214,8 @@ pub enum InputKind {
 #[derive(Clone, Debug)]
 pub enum PendingUi {
     Command(windfm_core::Command, usize),
+    /// 刷新正在显示这些目录的面板（拖出到外部程序、对方做了移动之后）。
+    Refresh(Vec<PathBuf>),
     /// 弹 WindFM 自己的菜单（系统菜单里的「WindFM 菜单…」，或系统菜单弹不出来时的回退）。
     Menu {
         pane: usize,
@@ -155,6 +228,7 @@ pub enum PendingUi {
 /// 都读它来画落点高亮与角标。
 #[derive(Clone, Debug)]
 pub struct DragState {
+    #[allow(dead_code)]
     pub from_pane: usize,
     pub sources: Vec<PathBuf>,
     pub pos: Point,
@@ -171,57 +245,29 @@ pub enum ConfirmKind {
     DeletePermanent(Vec<PathBuf>),
 }
 
-/// 对话框绑定的信号。全部是 `Copy` 句柄，构建 UI 时直接捕获。
+/// 对话框绑定的状态。对话框是独立的模态窗口（`ui::open_input` 等打开），内容从这些
+/// 信号读；`*_kind` / `conflict_reply` 记"确定之后要做什么"。全部是 `Copy` 句柄或 `RefCell`。
 pub struct Dialogs {
-    pub input_show: Signal<bool>,
-    pub input_title: Signal<String>,
     pub input_hint: Signal<String>,
     pub input_text: Signal<String>,
     pub input_kind: RefCell<Option<InputKind>>,
-    pub confirm_show: Signal<bool>,
-    pub confirm_title: Signal<String>,
     pub confirm_text: Signal<String>,
     pub confirm_kind: RefCell<Option<ConfirmKind>>,
-    pub conflict_show: Signal<bool>,
     pub conflict_text: Signal<String>,
     pub conflict_reply: RefCell<Option<windfm_ops::ops::ConflictReply>>,
-    pub help_show: Signal<bool>,
-    pub about_show: Signal<bool>,
 }
 
 impl Dialogs {
     fn new() -> Self {
         Self {
-            input_show: signal(false),
-            input_title: signal(String::new()),
             input_hint: signal(String::new()),
             input_text: signal(String::new()),
             input_kind: RefCell::new(None),
-            confirm_show: signal(false),
-            confirm_title: signal(String::new()),
             confirm_text: signal(String::new()),
             confirm_kind: RefCell::new(None),
-            conflict_show: signal(false),
             conflict_text: signal(String::new()),
             conflict_reply: RefCell::new(None),
-            help_show: signal(false),
-            about_show: signal(false),
         }
-    }
-
-    pub fn open_input(&self, kind: InputKind, title: &str, hint: &str, text: &str) {
-        *self.input_kind.borrow_mut() = Some(kind);
-        self.input_title.set(title.to_string());
-        self.input_hint.set(hint.to_string());
-        self.input_text.set(text.to_string());
-        self.input_show.set(true);
-    }
-
-    pub fn open_confirm(&self, kind: ConfirmKind, title: &str, text: &str) {
-        *self.confirm_kind.borrow_mut() = Some(kind);
-        self.confirm_title.set(title.to_string());
-        self.confirm_text.set(text.to_string());
-        self.confirm_show.set(true);
     }
 }
 
@@ -266,6 +312,8 @@ pub struct AppCtx {
     pub toolbar: Signal<Vec<Vec<windfm_core::config::ToolbarItem>>>,
     /// 每栏的目录监视器。
     pub watchers: [RefCell<crate::watch::PaneWatcher>; 2],
+    /// 每栏一个读目录线程（见 `spawn_loader`）。
+    loaders: [mpsc::Sender<LoadReq>; 2],
     pub active: Cell<usize>,
     pub config: RefCell<Config>,
     pub keymap: RefCell<Keymap>,
@@ -362,6 +410,14 @@ impl AppCtx {
                 };
                 [mk(0), mk(1)]
             },
+            loaders: [
+                spawn_loader(0, vfs.clone(), tx.clone()),
+                spawn_loader(1, vfs.clone(), tx.clone()),
+            ],
+            icons: RefCell::new(IconCache::new({
+                let tx = tx.clone();
+                move |batch| tx.send(UiMsg::Icons(batch)).is_ok()
+            })),
             active: Cell::new(session.active.min(1)),
             show_hidden: Cell::new(config.show_hidden || session.show_hidden),
             config: RefCell::new(config),
@@ -372,7 +428,6 @@ impl AppCtx {
             engine,
             size,
             tx,
-            icons: RefCell::new(IconCache::default()),
             dialogs: Dialogs::new(),
             job: JobUi {
                 visible: signal(false),
@@ -431,11 +486,13 @@ impl AppCtx {
         push_history: bool,
     ) {
         let show_hidden = self.show_hidden.get();
-        let (gen, sort) = {
+        let (gen, sort, changed) = {
             let mut p = self.pane(idx).borrow_mut();
-            if push_history && p.path != path {
+            let changed = p.path != path;
+            if push_history && changed {
                 let leaving = p.path.clone();
-                p.history.visit(leaving);
+                let cursor = p.cursor_entry().map(|e| e.name.clone());
+                p.history.visit(leaving, cursor);
             }
             let g = self.gen_counter.get() + 1;
             self.gen_counter.set(g);
@@ -444,27 +501,21 @@ impl AppCtx {
             p.pending_path = Some(path.clone());
             p.pending_cursor = cursor_on;
             p.quick_search.clear();
-            if p.path != path {
+            if changed {
                 p.sel.clear();
             }
-            (p.gen, p.sort)
+            (p.gen, p.sort, changed)
         };
-        let tx = self.tx.clone();
-        let vfs = self.vfs.clone();
-        std::thread::spawn(move || {
-            let result = vfs.list(&path, show_hidden).map(|mut v| {
-                if path.parent().is_some() {
-                    v.push(Entry::parent());
-                }
-                sort_entries(&mut v, &sort);
-                v
-            });
-            let _ = tx.send(UiMsg::Listing {
-                pane: idx,
-                gen,
-                path,
-                result: result.map_err(|e| e.to_string()),
-            });
+        // 换目录时状态行先报"正在读取"：慢盘上列表要等几秒，得让人知道点下去了。
+        // 同目录刷新不报，免得监视器每次触发都闪一下。
+        if changed {
+            self.status[idx].set(format!("正在读取 {} …", path.display()));
+        }
+        let _ = self.loaders[idx.min(1)].send(LoadReq {
+            gen,
+            path,
+            show_hidden,
+            sort,
         });
     }
 
@@ -671,6 +722,23 @@ impl AppCtx {
         self.vfs.metadata(p).map(|m| m.is_dir).unwrap_or(false)
     }
 
+    /// 往主窗发轻提示（见 [`UiMsg::Toast`]）。对话框窗口里、以及拿不到 ctx 的地方用它。
+    pub fn toast(&self, text: impl Into<String>) {
+        self.send_toast(text.into(), windui::event::ToastKind::Info);
+    }
+
+    pub fn toast_ok(&self, text: impl Into<String>) {
+        self.send_toast(text.into(), windui::event::ToastKind::Success);
+    }
+
+    pub fn toast_err(&self, text: impl Into<String>) {
+        self.send_toast(text.into(), windui::event::ToastKind::Error);
+    }
+
+    fn send_toast(&self, text: String, kind: windui::event::ToastKind) {
+        let _ = self.tx.send(UiMsg::Toast { text, kind });
+    }
+
     /// 任务条后缀：队列里还排着几个。
     fn queue_suffix(&self) -> String {
         let n = self.engine.pending();
@@ -712,13 +780,11 @@ impl AppCtx {
         }
     }
 
-    /// 每帧一次的收尾：冲突框被 Esc / 遮罩外点击关掉而没按按钮时，工作线程还在等回信，
-    /// 替用户回一个"取消"，否则任务卡死。
-    pub fn tick(&self) {
-        if !self.dialogs.conflict_show.get() {
-            if let Some(tx) = self.dialogs.conflict_reply.borrow_mut().take() {
-                let _ = tx.send((windfm_ops::Decision::Cancel, false));
-            }
+    /// 冲突窗口被 Esc / 标题栏 × 关掉而没按按钮时，工作线程还在等回信：替用户回一个
+    /// "取消"，否则任务卡死。按了按钮的路径 `conflict_reply` 已把回信取走，这里是空操作。
+    pub fn conflict_abandoned(&self) {
+        if let Some(tx) = self.dialogs.conflict_reply.borrow_mut().take() {
+            let _ = tx.send((windfm_ops::Decision::Cancel, false));
         }
     }
 
@@ -760,6 +826,7 @@ impl AppCtx {
                 gen,
                 path,
                 result,
+                volume,
             } => {
                 {
                     let mut p = self.pane(pane).borrow_mut();
@@ -771,6 +838,7 @@ impl AppCtx {
                     match result {
                         Ok(entries) => {
                             p.error = None;
+                            let changed = p.path != path;
                             p.path = path.clone();
                             p.entries = entries;
                             let pending = p.pending_cursor.take();
@@ -779,14 +847,18 @@ impl AppCtx {
                             p.entries = entries_snapshot;
                             match pending {
                                 Some(name) if p.cursor_to_name(&name) => {}
+                                // 进了别的目录又没指定停在谁上：光标回到第一项（`..`）。
+                                // 沿用旧索引会停在一个毫不相干的位置——那是上个目录的行号。
+                                _ if changed => p.sel.cursor = 0,
+                                // 同目录刷新：名字没了就钳到末尾之内
                                 _ => {
                                     if p.sel.cursor >= p.entries.len() {
-                                        p.sel.cursor = 0;
+                                        p.sel.cursor = p.entries.len().saturating_sub(1);
                                     }
                                 }
                             }
                             p.ensure_visible = true;
-                            p.volume = windfm_shell::drives::volume_space(&path);
+                            p.volume = volume;
                         }
                         Err(e) => {
                             // 读不到：保留旧列表，状态行报错。目录被删的情况回到上级。
@@ -806,7 +878,17 @@ impl AppCtx {
                 ctx.mark_layout_dirty();
                 ctx.mark_dirty_all();
             }
+            UiMsg::Icons(batch) => {
+                if self.icons.borrow_mut().deliver(batch) {
+                    ctx.mark_dirty_all();
+                }
+            }
             UiMsg::Job(ev) => self.on_job(ctx, ev),
+            UiMsg::Toast { text, kind } => match kind {
+                windui::event::ToastKind::Success => ctx.toast_ok(text),
+                windui::event::ToastKind::Error => ctx.toast_err(text),
+                windui::event::ToastKind::Info => ctx.toast(text),
+            },
             UiMsg::DirChanged { pane } => {
                 // 正在读的话，读完的结果本就是新的；否则静默刷新（光标与标记按名字保留）。
                 if !self.pane(pane).borrow().loading {
@@ -902,7 +984,7 @@ impl AppCtx {
                     grouped(source_size),
                     grouped(target_size)
                 ));
-                self.dialogs.conflict_show.set(true);
+                crate::ui::open_conflict(self, ctx);
             }
             JobEvent::Error { path, message, .. } => {
                 ctx.toast_err(format!("{}: {message}", path.display()));

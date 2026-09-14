@@ -6,6 +6,7 @@
 //! `cull_rect` 内的行；滚动条、滚轮、惯性、拖拽捕获全部复用框架。
 
 use std::cell::Cell;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use windui::core::{EventCtx, Layout, Widget};
@@ -17,7 +18,7 @@ use windui::spec::Align;
 use windui::style::Style;
 use windui::text::{TextEngine, TextStyle};
 
-use windfm_core::format::{format_time, grouped};
+use windfm_core::format::{format_size, format_time};
 use windfm_core::{Entry, SelectionMode, SortKey, SortOrder};
 use windfm_shell::IconKey;
 
@@ -160,16 +161,55 @@ fn text_style() -> TextStyle<'static> {
     TextStyle::new(FONT)
 }
 
-/// 在 `cell` 内画一行单行文字，超宽裁掉。
+/// 在 `cell` 内画**一行**文字，放不下的截断加省略号。
+///
+/// 文字引擎按矩形宽度自动折行，直接把单元格矩形交给它，长文件名就会折成两行、
+/// 挤出行高。这里给它一个远宽于单元格的排版矩形（对齐端贴着单元格边）让它永远排成
+/// 一行，再用裁剪矩形挡住溢出；超宽的先按字符二分找能放下的前缀。
 fn draw_cell_text(canvas: &mut dyn Canvas, cell: Rect, text: &str, color: Color, align: Align) {
     if text.is_empty() || cell.w <= 0 {
         return;
     }
     let inner = Rect::new(cell.x + PAD, cell.y, (cell.w - PAD * 2).max(0), cell.h);
+    let ts = text_style();
+    let shown;
+    let text = if canvas.measure_text(text, &ts).w <= inner.w {
+        text
+    } else {
+        shown = ellipsize(text, inner.w, |s| canvas.measure_text(s, &ts).w);
+        shown.as_str()
+    };
+    const WIDE: i32 = 1 << 16;
+    let line = match align {
+        Align::End => Rect::new(inner.x + inner.w - WIDE, inner.y, WIDE, inner.h),
+        _ => Rect::new(inner.x, inner.y, WIDE, inner.h),
+    };
     canvas.save();
     canvas.clip_rect(inner);
-    canvas.draw_text(text, inner, color, align, &text_style());
+    canvas.draw_text(text, line, color, align, &ts);
     canvas.restore();
+}
+
+/// 把 `text` 截到 `max_w` 内并补省略号：按字符边界二分找最长能放下的前缀。
+/// `measure` 返回一段文字的宽度；每次候选串都进引擎的测量缓存，同一行下一帧只剩查表。
+fn ellipsize(text: &str, max_w: i32, mut measure: impl FnMut(&str) -> i32) -> String {
+    const ELLIPSIS: char = '…';
+    let ends: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    let cand = |n: usize| -> String {
+        let end = ends.get(n).copied().unwrap_or(text.len());
+        format!("{}{ELLIPSIS}", &text[..end])
+    };
+    // lo 恒可放下（0 个字符 + 省略号总能画出点什么），hi 恒放不下
+    let (mut lo, mut hi) = (0usize, ends.len());
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if measure(&cand(mid)) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    cand(lo)
 }
 
 // ---------------------------------------------------------------------------
@@ -380,6 +420,9 @@ pub struct Body {
     pane: usize,
     /// 左键在某行按下的位置与行号：移动超过阈值就变成拖放。
     press: Option<(Point, usize)>,
+    /// 资源管理器模式：按在已选中的行上先不改选区（可能是要拖整组），松开时没拖出去
+    /// 才收成只选这一行。资源管理器本身就是这么做的，否则多选后一按就散了。
+    pending_select: Option<usize>,
     /// 上一帧滚动容器的视口高：正文至少撑到这么高，行下方的空白才归正文（点空白聚焦、
     /// 右键背景菜单）。`measure` 拿到的可用高是无限的，只能从上一帧取。
     view_h: Cell<i32>,
@@ -395,6 +438,7 @@ impl Body {
             app,
             pane,
             press: None,
+            pending_select: None,
             view_h: Cell::new(0),
             hover: None,
             right: None,
@@ -522,11 +566,13 @@ impl Body {
         if sources.is_empty() {
             return;
         }
+        let hit = self.app.drag_target_at(ctx, pos);
         *self.app.drag.borrow_mut() = Some(crate::app::DragState {
             from_pane: self.pane,
             sources,
             pos,
-            target: self.app.drag_target_at(pos),
+            target: hit.map(|(p, r, _)| (p, r)),
+            viewport: hit.map(|(_, _, v)| v).unwrap_or_default(),
         });
         ctx.capture();
         ctx.mark_dirty_all();
@@ -613,19 +659,58 @@ impl Body {
     }
 
     fn update_drag(&mut self, ctx: &mut EventCtx, pos: Point) {
-        let target = self.app.drag_target_at(pos);
-        let mut d = self.app.drag.borrow_mut();
-        if let Some(d) = d.as_mut() {
+        // 拖出窗口：交给系统拖放（可落到资源管理器、桌面、别的程序）。内部拖放到此结束；
+        // DoDragDrop 自带消息泵，必须在回调栈之外跑，所以 defer_blocking。
+        let root_rect = {
+            let tree = ctx.tree_mut();
+            tree.root.map(|r| tree.abs_bounds(r))
+        };
+        if root_rect.is_some_and(|r| !r.contains(pos)) {
+            let drag = self.app.drag.borrow_mut().take();
+            if let Some(d) = drag {
+                ctx.release_capture();
+                ctx.mark_dirty_all();
+                let sources = d.sources;
+                let app = self.app.clone();
+                ctx.defer_blocking(move || {
+                    // 接收方自己完成复制 / 移动。对方说是移动就立刻刷源目录，不等目录监视
+                    // 的安静期；对方做得慢（弹进度框）的部分再由监视器兜底。
+                    let effect = windui::platform::drag_files(&sources, true);
+                    if effect == windui::platform::DragEffect::Move {
+                        let mut dirs: Vec<PathBuf> = sources
+                            .iter()
+                            .filter_map(|s| s.parent().map(Path::to_path_buf))
+                            .collect();
+                        dirs.dedup();
+                        *app.pending_ui.borrow_mut() = Some(crate::app::PendingUi::Refresh(dirs));
+                    }
+                });
+            }
+            return;
+        }
+        self.update_target(ctx, pos);
+    }
+
+    /// 拖放中：按指针位置更新落点（哪一栏、哪一行）与视口，落点变了才两栏都重绘。
+    fn update_target(&mut self, ctx: &mut EventCtx, pos: Point) {
+        let hit = self.app.drag_target_at(ctx, pos);
+        let target = hit.map(|(p, r, _)| (p, r));
+        let changed = {
+            let mut d = self.app.drag.borrow_mut();
+            let Some(d) = d.as_mut() else { return };
             let changed = d.target != target;
             d.pos = pos;
             d.target = target;
-            drop(d);
-            // 角标跟着指针走，落点变了才两栏都重绘
-            if changed {
-                ctx.mark_dirty_all();
-            } else {
-                ctx.mark_dirty();
+            if let Some((_, _, v)) = hit {
+                d.viewport = v;
             }
+            changed
+        };
+        // 角标跟着指针走，落点变了才两栏都重绘
+        if changed {
+            ctx.mark_dirty_all();
+        } else {
+            ctx.mark_dirty();
         }
     }
 
@@ -714,12 +799,17 @@ impl Body {
                             }
                             ps.sel.set_range(&entries, a, r, true);
                         } else {
-                            // 裸点击：TC 模式只移光标；资源管理器模式单击即选中
+                            // 裸点击：TC 模式只移光标；资源管理器模式单击即选中——但按在
+                            // 已选中的行上先不动，松开时没拖出去再收成只选它（见 pending_select）
                             match mode {
                                 SelectionMode::Tc => {}
                                 SelectionMode::Explorer => {
-                                    ps.sel.clear();
-                                    ps.sel.set(&entries[r], true);
+                                    if ps.sel.is_marked(&entries[r].name) {
+                                        self.pending_select = Some(r);
+                                    } else {
+                                        ps.sel.clear();
+                                        ps.sel.set(&entries[r], true);
+                                    }
                                 }
                             }
                             ps.sel.anchor = Some(r);
@@ -730,6 +820,7 @@ impl Body {
                     self.app.update_status(self.pane);
                     if p.click_count >= 2 && !with_mods {
                         self.press = None;
+                        self.pending_select = None;
                         commands::activate(&self.app, ctx, self.pane);
                     } else {
                         let draggable = self
@@ -811,12 +902,27 @@ impl Body {
                 false
             }
             PointerKind::Up => {
+                let pending = self.pending_select.take();
                 if self.press.take().is_some() {
                     ctx.release_capture();
+                    // 资源管理器模式：按在已选行上且没拖出去，现在才收成只选它
+                    if let Some(r) = pending {
+                        let mut ps = self.app.pane(self.pane).borrow_mut();
+                        let entries = std::mem::take(&mut ps.entries);
+                        if let Some(e) = entries.get(r) {
+                            ps.sel.clear();
+                            ps.sel.set(e, true);
+                        }
+                        ps.entries = entries;
+                        drop(ps);
+                        self.app.update_status(self.pane);
+                    }
                 }
                 if self.app.drag.borrow().is_some() {
                     ctx.release_capture();
-                    self.update_drag(ctx, p.pos);
+                    // 只更新落点，不走 update_drag：松开时指针若在窗口外，那一支会再起一次
+                    // 系统拖放，而按键已经抬起了
+                    self.update_target(ctx, p.pos);
                     let drag = self.app.drag.borrow_mut().take();
                     if let Some(d) = drag {
                         commands::drop_internal(&self.app, ctx, d, p.mods.shift);
@@ -924,7 +1030,6 @@ impl Widget for Body {
     }
 
     fn on_update(&mut self, ctx: &mut EventCtx) {
-        self.app.tick();
         commands::run_pending(&self.app, ctx);
         if let Some((_, h)) = self.scroll_parent(ctx) {
             if h != self.view_h.get() {
@@ -981,7 +1086,10 @@ impl Widget for Body {
         let last = (((cull.bottom() - bounds.y) / ROW_H) as usize + 1).min(n);
         let cols = column_rects(&p.columns, bounds.x, bounds.w);
         let has_ext_col = p.columns.iter().any(|c| c.id == ColumnId::Ext);
-        let date_fmt = self.app.config.borrow().date_format.clone();
+        let (date_fmt, size_fmt) = {
+            let c = self.app.config.borrow();
+            (c.date_format.clone(), c.size_format)
+        };
         let cursor_row = p.sel.cursor;
         let mut icons = self.app.icons.borrow_mut();
 
@@ -1071,7 +1179,7 @@ impl Widget for Body {
                     }
                     ColumnId::Size => {
                         let s = match (e.is_dir_like(), e.size) {
-                            (true, Some(b)) => grouped(b),
+                            (_, Some(b)) => format_size(b, size_fmt),
                             (true, None) => {
                                 if e.is_parent() {
                                     String::new()
@@ -1079,7 +1187,6 @@ impl Widget for Body {
                                     "<DIR>".to_string()
                                 }
                             }
-                            (false, Some(b)) => grouped(b),
                             (false, None) => String::new(),
                         };
                         draw_cell_text(canvas, cell, &s, fg, Align::End);

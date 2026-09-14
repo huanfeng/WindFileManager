@@ -17,14 +17,14 @@
 | 类别 | 已有 |
 |------|------|
 | 面板 | 双栏 / 单栏切换、可拖分栏、驱动器栏、地址栏、状态行（已选 / 总数 / 容量 / 卷剩余空间） |
-| 列表 | 名称 / 扩展名 / 大小 / 修改时间四列，表头点击排序、拖边界改宽、右键显隐列，系统文件图标，自然序排序，目录优先 |
+| 列表 | 名称 / 扩展名 / 大小 / 修改时间四列，每格一行、放不下加省略号；大小按量级自动挑单位（`1.5 KB` / `360.7 MB`），也可固定为字节 / KB / MB；表头点击排序、拖边界改宽、右键显隐列，系统文件图标（后台线程取、到了再补上，列表不等它），自然序排序，目录优先；读目录、查卷容量、建目录监视全在后台线程，慢盘上界面不卡 |
 | 选择 | TC 语义：光标与标记独立。Insert / Space / Shift+方向 / 小键盘 `+ - *` / Ctrl+A / Ctrl+点击 / Shift+点击；TC 模式右键即标记、右键拖动连续标记、按住弹菜单；可切资源管理器模式 |
-| 导航 | Enter / Backspace / Alt+← → / Alt+F1 F2 驱动器菜单 / Ctrl+D 常用目录（可增删）/ Ctrl+L 跳转（支持 `~`、`%VAR%`、相对路径）/ Alt+↓ 历史 / 直接打字快速搜索 |
+| 导航 | Enter / Backspace（进目录光标落在 `..`，退回来落在刚离开的子目录上）/ Alt+← →（历史带回离开时的光标）/ Alt+F1 F2 驱动器菜单 / Ctrl+D 常用目录（可增删）/ Ctrl+L 跳转（支持 `~`、`%VAR%`、相对路径）/ Alt+↓ 历史 / 直接打字快速搜索 |
 | 操作 | F5 复制、F6 移动、F7 新建目录、F8 / Delete 删除到回收站、Shift+F8 永久删除、F2 重命名、Shift+F4 新建文件、Alt+F5 打包、Alt+F9 解包；全部走后台队列，底部任务条显示进度、可取消；冲突询问（覆盖 / 跳过 / 覆盖较旧 / 全部…） |
 | 剪贴板 | Ctrl+C / X / V 在栏间复制移动，Ctrl+Shift+C 复制完整路径 |
 | 目录树 | Alt+F10 / 工具栏「树」切出左侧目录树侧栏：懒加载、跟着活动栏展开定位、点节点即导航、键盘 ↑↓←→ Enter 操作、可拖宽、随会话记忆；配合单栏模式即资源管理器布局 |
 | 右键菜单 | 默认弹 **Windows 系统菜单**（打开方式、发送到、第三方扩展…），最前面附 WindFM 的打包 / 解包 / 计算容量与「WindFM 菜单…」；空白处弹目录背景菜单；`context_menu = "windfm"` 改回自绘菜单；压缩包内总是自绘菜单 |
-| 拖放 | 左键拖条目到对侧栏或任一目录行上（含 `..`）= 复制，按住 Shift = 移动；落点高亮、角标提示；按住的行已标记则拖整个标记集；从资源管理器等外部程序拖文件进某一栏亦可（Shift 移动）；拖出窗口即交给系统拖放，可落到资源管理器、桌面或其它程序 |
+| 拖放 | 左键拖条目到对侧栏或任一目录行上（含 `..`）= 复制，按住 Shift = 移动；落点高亮、角标提示；按住的行已标记则拖整个标记集（资源管理器模式下按在已选行上不散选区，松开没拖出去才收成单选）；压缩包文件本身按文件拖；从资源管理器等外部程序拖文件进某一栏亦可（Shift 移动）；拖出窗口即交给系统拖放，可落到资源管理器、桌面或其它程序，对方做了移动即刻刷源栏 |
 | 查看 | F3 查看 / F4 编辑（可配置外部程序）、Ctrl+Q 快速预览（文本、PNG / SVG，含压缩包内文件）、Alt+Enter 属性、F9 终端 |
 | 压缩包 | zip / jar / apk / epub 等当目录进入、浏览、预览、复制出来；**zip 可写**：往里复制 / 移动、包内 F7 新建目录、F2 重命名、F8 删除（整包重写）；tar / tar.gz / tgz 只读；Alt+F5 打包到目标栏（已存在则追加）、Alt+F9 解包到目标栏；包内文件 Enter / F3 / F4 解到临时目录再打开 |
 | 外部工具 | `config.toml` 的 `[[tools]]`（TC 占位符 `%P %T %N %F %S`），出现在「工具」菜单，可放进工具栏、可绑快捷键（`"Ctrl+1" = "tool:vscode"`） |
@@ -46,6 +46,21 @@ WINDFM_CONFIG_DIR=/tmp/cfg cargo run -p windfm-app -- --screenshot out.png --key
 
 配置目录：`WINDFM_CONFIG_DIR` 环境变量 > exe 旁的 `portable` 标记文件 > 系统配置目录
 （Windows `%APPDATA%\windfm`，macOS `~/Library/Application Support/windfm`）。
+
+## 日志与排障
+
+所有层（windui 平台层与宿主、WindFM 各 crate）经 `log` 门面写到同一个文件
+`<配置目录>/state/windfm.log`，每行带时间、级别、模块路径；崩溃现场另写 `state/panic.log`
+（同时以 error 写进主日志）。级别由 `WINDFM_LOG=trace|debug|info|warn|error` 控制，缺省
+`debug`；`WINDFM_TRACE=1` 即 `trace`（逐条记录按键与指针，量大）。超过 4 MB 启动时挪成
+`windfm.log.1`。报问题时把相关时间段的日志贴出来即可：
+
+```
+2026-09-07 10:52:01.204 INFO  windfm_app::app: navigate pane0 → D:\Develop (gen 7)
+2026-09-07 10:52:01.212 DEBUG windfm_app::app: list pane0 D:\Develop → 41 项，读取 1.8ms，卷信息 90µs
+2026-09-07 10:52:05.913 DEBUG windui::platform::win32: WM_DROPFILES：2 项，落点 (412, 260)
+2026-09-07 10:52:05.913 INFO  windfm_app::commands: 外部拖入 pane0 → D:\Develop: 2 项 [...]
+```
 
 ## 键位
 
@@ -89,7 +104,7 @@ crates/
 ├── windfm-ops     操作引擎：后台队列、进度、冲突询问、取消
 ├── windfm-size    目录容量：Everything IPC 借力、并行遍历、缓存
 ├── windfm-shell   平台集成：驱动器、外部打开、系统图标、系统右键菜单
-└── windfm-app     windui 界面：自绘面板、命令分发、对话框、预览
+└── windfm-app     windui 界面：自绘面板、命令分发、对话框（独立模态窗口）、预览
 ```
 
 设计与路线见 [`docs/DESIGN.md`](docs/DESIGN.md)。

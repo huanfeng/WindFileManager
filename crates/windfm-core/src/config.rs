@@ -21,6 +21,30 @@ pub enum SelectionMode {
     Explorer,
 }
 
+/// 列表大小列的显示方式（`config.toml` 的 `size_format`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SizeFormat {
+    /// 按量级自动挑单位：`1023 B` / `1.5 KB` / `360.7 MB` / `3.2 GB`。
+    #[default]
+    Auto,
+    /// 千分位字节数：`378,252,435`。
+    Bytes,
+    /// 固定 KB，向上取整：`369,388 KB`。
+    Kb,
+    /// 固定 MB，一位小数：`360.7 MB`。
+    Mb,
+}
+
+impl SizeFormat {
+    pub const ALL: [SizeFormat; 4] = [
+        SizeFormat::Auto,
+        SizeFormat::Bytes,
+        SizeFormat::Kb,
+        SizeFormat::Mb,
+    ];
+}
+
 /// 外部工具。占位符沿用 TC：`%P` 源目录、`%N` 光标文件名、`%S` 选中文件列表（加引号）、
 /// `%T` 目标目录、`%F` 光标文件完整路径。
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -54,6 +78,8 @@ pub struct Config {
     /// WindFM 的）；`windfm` = 只用 WindFM 自己的菜单。压缩包内与不支持的平台总是后者。
     pub context_menu: String,
     pub date_format: String,
+    /// 大小列怎么显示：自动单位 / 字节 / KB / MB。
+    pub size_format: SizeFormat,
     /// F3 查看器。空串 = 用系统默认程序打开。
     pub viewer: String,
     /// F4 编辑器。空串 = 平台默认（Windows notepad / macOS TextEdit）。
@@ -81,6 +107,7 @@ impl Default for Config {
             right_menu_delay_ms: 500,
             context_menu: "shell".to_string(),
             date_format: "%Y-%m-%d %H:%M".to_string(),
+            size_format: SizeFormat::Auto,
             viewer: String::new(),
             editor: String::new(),
             terminal: String::new(),

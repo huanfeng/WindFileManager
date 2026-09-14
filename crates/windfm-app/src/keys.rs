@@ -29,6 +29,8 @@ pub fn chord_of(ev: &KeyEvent) -> Option<String> {
         Key::NumpadMultiply => "numpad*".into(),
         Key::NumpadDivide => "numpad/".into(),
         Key::ContextMenu => "menu".into(),
+        // Alt 键本身归 windui 宿主（单击 Alt 激活菜单栏），不进键位表。
+        Key::Alt => return None,
         Key::Char(c) => {
             if !mods_held {
                 return None;

@@ -632,7 +632,15 @@ impl Vfs for ArchiveFs {
     }
 }
 
-/// 本地 + 压缩包的组合：路径经过压缩包就交给 [`ArchiveFs`]，否则本地。
+/// 路径是否落在某个压缩包**之内**。包文件本身不算：`x.zip` 对外面的世界就是个普通
+/// 文件，复制 / 移动 / 删除 / 读取都按文件走，只有"列它"（[`Vfs::list`]）才是进入包内。
+/// 若把包根也交给 [`ArchiveFs`]，它的 `metadata` 会报"目录"，遍历器就钻进去逐条搬——
+/// 拖一个 zip 过去会得到一个同名**目录**。
+pub fn inside_archive(path: &Path) -> bool {
+    split_archive_path(path).is_some_and(|(_, rel)| !rel.is_empty())
+}
+
+/// 本地 + 压缩包的组合：路径在压缩包之内就交给 [`ArchiveFs`]，否则本地。
 pub struct CompositeFs {
     local: crate::local::LocalFs,
     archive: ArchiveFs,
@@ -647,7 +655,7 @@ impl CompositeFs {
     }
 
     fn pick(&self, path: &Path) -> &dyn Vfs {
-        if split_archive_path(path).is_some() {
+        if inside_archive(path) {
             &self.archive
         } else {
             &self.local
@@ -663,7 +671,12 @@ impl Default for CompositeFs {
 
 impl Vfs for CompositeFs {
     fn list(&self, dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
-        self.pick(dir).list(dir, show_hidden)
+        // 列包根 = 进入压缩包，这是包文件本身唯一走 ArchiveFs 的操作
+        if split_archive_path(dir).is_some() {
+            self.archive.list(dir, show_hidden)
+        } else {
+            self.local.list(dir, show_hidden)
+        }
     }
     fn metadata(&self, path: &Path) -> io::Result<Meta> {
         self.pick(path).metadata(path)
@@ -672,10 +685,7 @@ impl Vfs for CompositeFs {
         self.pick(path).mkdir(path)
     }
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        match (
-            split_archive_path(from).is_some(),
-            split_archive_path(to).is_some(),
-        ) {
+        match (inside_archive(from), inside_archive(to)) {
             (false, false) => self.local.rename(from, to),
             (true, true) => self.archive.rename(from, to),
             _ => Err(io::Error::new(
@@ -779,6 +789,36 @@ mod tests {
         assert_eq!(read_all(&fs, &z.join("readme.txt")), "hello zip");
         // 本地路径照常走本地
         assert!(fs.list(&d, true).unwrap().iter().any(|e| e.name == "t.zip"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 包文件本身对外是普通文件：元数据报文件、读到的是原始字节、改名走本地。
+    /// 只有列它才进包内。
+    #[test]
+    fn 压缩包本身按文件对待() {
+        let d = temp("ziproot");
+        let z = make_zip(&d);
+        let raw = std::fs::read(&z).unwrap();
+        let fs = CompositeFs::new();
+        assert!(!inside_archive(&z));
+        assert!(inside_archive(&z.join("readme.txt")));
+
+        let md = fs.metadata(&z).unwrap();
+        assert!(!md.is_dir, "包文件本身不是目录");
+        assert_eq!(md.size, raw.len() as u64);
+        let mut got = Vec::new();
+        fs.open_read(&z).unwrap().read_to_end(&mut got).unwrap();
+        assert_eq!(got, raw, "读包文件本身得到原始字节，不是包内条目");
+        // 列它 = 进入包内
+        assert_eq!(names(&fs, &z), vec!["readme.txt", "src"]);
+        // 本地改名照常
+        let z2 = d.join("renamed.zip");
+        fs.rename(&z, &z2).unwrap();
+        assert!(z2.is_file() && !z.exists());
+        assert_eq!(names(&fs, &z2), vec!["readme.txt", "src"]);
+        // 删除是删文件，不是清空包
+        fs.remove_file(&z2).unwrap();
+        assert!(!z2.exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -27,6 +27,7 @@ use crate::app::{AppCtx, UiMsg};
 
 fn main() {
     let cfg_dir = config_dir();
+    install_panic_log(cfg_dir.join("state").join("panic.log"));
     let config: Config = load_or_warn(&cfg_dir.join("config.toml"));
     let keymap: KeymapConfig = load_or_warn(&cfg_dir.join("keymap.toml"));
     let hotdirs: HotDirsConfig = load_or_warn(&cfg_dir.join("hotdirs.toml"));
@@ -93,6 +94,37 @@ fn main() {
     .content(ui)
     .screenshot_from_args()
     .run();
+}
+
+/// 崩溃现场落盘：release 构建是 GUI 子系统、没有控制台，panic 信息打到 stderr 等于没打，
+/// 用户只看到窗口消失。钩子把消息与回溯追加到配置目录的 `state/panic.log`，报告问题时
+/// 把它贴过来就够定位。
+fn install_panic_log(path: std::path::PathBuf) {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let bt = std::backtrace::Backtrace::force_capture();
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let thread = std::thread::current().name().unwrap_or("?").to_string();
+        let text = format!(
+            "==== windfm {} panic @{secs} thread={thread} ====\n{info}\n{bt}\n",
+            env!("CARGO_PKG_VERSION")
+        );
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            use std::io::Write;
+            let _ = f.write_all(text.as_bytes());
+        }
+        default_hook(info);
+    }));
 }
 
 fn load_or_warn<T: Default + for<'de> serde::Deserialize<'de>>(path: &std::path::Path) -> T {

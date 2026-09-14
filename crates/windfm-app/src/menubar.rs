@@ -1,7 +1,8 @@
 //! 菜单栏与面包屑地址栏。
 //!
-//! 菜单栏是一排按钮，点击时用 windui 的锚定下拉浮层（`show_dropdown_menu`）展开；
-//! 菜单项每次点开现建，`enabled` 因此总反映当前状态。面包屑把路径拆成可点击的段，
+//! 菜单栏用 windui 的 `Element::menu_bar`：手感同原生菜单栏——按下标题展开、展开期间
+//! 滑到相邻标题即切换、←→ 跨菜单、F10 / 单击 Alt 键盘激活、Alt+助记字母直接展开。
+//! 菜单项每次点开现建，`enabled` / 勾选因此总反映当前状态。面包屑把路径拆成可点击的段，
 //! 每段旁一个小箭头展开该目录的子目录——资源管理器的地址栏手感。
 
 use std::path::{Path, PathBuf};
@@ -20,12 +21,13 @@ use crate::commands;
 // 菜单栏
 // ---------------------------------------------------------------------------
 
-/// 一组菜单：(标题, 项模板)。`None` 是分隔线。
-type MenuDef = (&'static str, &'static [Option<Command>]);
+/// 一组菜单：(标题, 助记字母, 项模板)。`None` 是分隔线。
+type MenuDef = (&'static str, char, &'static [Option<Command>]);
 
 const MENUS: &[MenuDef] = &[
     (
-        "文件",
+        "文件(F)",
+        'F',
         &[
             Some(Command::Enter),
             Some(Command::View),
@@ -52,7 +54,8 @@ const MENUS: &[MenuDef] = &[
         ],
     ),
     (
-        "标记",
+        "标记(M)",
+        'M',
         &[
             Some(Command::Mark),
             Some(Command::MarkAll),
@@ -65,7 +68,8 @@ const MENUS: &[MenuDef] = &[
         ],
     ),
     (
-        "命令",
+        "命令(C)",
+        'C',
         &[
             Some(Command::GoTo),
             Some(Command::HotDirs),
@@ -82,7 +86,8 @@ const MENUS: &[MenuDef] = &[
         ],
     ),
     (
-        "显示",
+        "显示(S)",
+        'S',
         &[
             Some(Command::SortByName),
             Some(Command::SortByExt),
@@ -96,7 +101,8 @@ const MENUS: &[MenuDef] = &[
         ],
     ),
     (
-        "配置",
+        "配置(O)",
+        'O',
         &[
             Some(Command::Settings),
             None,
@@ -108,49 +114,25 @@ const MENUS: &[MenuDef] = &[
             Some(Command::ReloadConfig),
         ],
     ),
-    ("帮助", &[Some(Command::Help), Some(Command::About)]),
+    ("帮助(H)", 'H', &[Some(Command::Help), Some(Command::About)]),
 ];
 
 pub fn menu_bar(app: Rc<AppCtx>) -> Element {
-    let mut row = Element::row()
-        .width_match()
-        .height(28)
-        .padding_xy(4, 0)
-        .spacing(0)
-        .cross(Align::Center)
-        .bg_role(Role::Surface);
-    for (title, items) in MENUS {
-        if *title == "帮助" {
+    let mut entries = Vec::with_capacity(MENUS.len() + 1);
+    for (title, mnemonic, items) in MENUS {
+        if *mnemonic == 'H' {
             // 「工具」是动态菜单（config.toml 的 [[tools]]），排在帮助之前
             let app_t = app.clone();
-            row = row.child(
-                Element::button("工具")
-                    .small()
-                    .outline_soft()
-                    .neutral()
-                    .focusable(false)
-                    .on_click(move |ctx| {
-                        let list = tools_menu(&app_t);
-                        let b = ctx.bounds();
-                        ctx.show_dropdown_menu(b, list);
-                    }),
-            );
+            entries.push(MenuBarEntry::new("工具(T)", move || tools_menu(&app_t)).mnemonic('T'));
         }
         let app2 = app.clone();
-        row = row.child(
-            Element::button(title.to_string())
-                .small()
-                .outline_soft()
-                .neutral()
-                .focusable(false)
-                .on_click(move |ctx| {
-                    let list = build_menu(&app2, items);
-                    let b = ctx.bounds();
-                    ctx.show_dropdown_menu(b, list);
-                }),
-        );
+        entries
+            .push(MenuBarEntry::new(*title, move || build_menu(&app2, items)).mnemonic(*mnemonic));
     }
-    row
+    Element::menu_bar(entries)
+        .height(28)
+        .padding_xy(4, 0)
+        .bg_role(Role::Surface)
 }
 
 /// 外部工具菜单：`config.toml` 里每个 `[[tools]]` 一项，末尾附「编辑 config.toml」。
