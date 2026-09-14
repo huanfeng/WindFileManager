@@ -324,14 +324,16 @@ impl Widget for Header {
             let arrow_w = if sorted { 14 } else { 0 };
             let text_cell = Rect::new(cell.x, cell.y, cell.w - arrow_w, cell.h);
             draw_cell_text_styled(canvas, text_cell, id.title(), color, align, &ts);
-            if sorted {
-                // 箭头贴着文字末尾（左对齐列）或贴右边（右对齐列）
-                let tw = canvas.measure_text(id.title(), &ts).w;
-                let ax = if align == Align::End {
-                    cell.right() - PAD - 10
-                } else {
-                    (cell.x + PAD + tw + 4).min(cell.right() - PAD - 10)
-                };
+            // 箭头贴着文字末尾（左对齐列）或贴右边（右对齐列）；列窄到箭头会压到标题或
+            // 邻列时不画（表头文字本身已用正文色标出排序列）
+            let tw = canvas.measure_text(id.title(), &ts).w;
+            let ax = if align == Align::End {
+                cell.right() - PAD - 10
+            } else {
+                cell.x + PAD + tw + 4
+            };
+            let arrow_fits = ax + 8 <= cell.right() - PAD && ax >= cell.x + PAD;
+            if sorted && arrow_fits {
                 let cy = cell.y + cell.h / 2;
                 let up = p.sort.order == SortOrder::Asc;
                 let (y0, y1) = if up {

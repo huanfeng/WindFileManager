@@ -674,6 +674,10 @@ impl AppCtx {
         let cur = self.cur_tab[idx].get();
         let to = if cur + 1 < n { cur + 1 } else { cur - 1 };
         self.switch_tab(idx, to);
+        if self.cur_tab[idx].get() != to {
+            // 没切成（槽位异常），不能再移除——否则 cur_tab 会越界
+            return;
+        }
         // 切走后原标签的状态已回到槽里，直接移除
         self.tabs[idx].borrow_mut().remove(cur);
         if to > cur {

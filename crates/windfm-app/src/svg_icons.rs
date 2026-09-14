@@ -230,17 +230,21 @@ pub fn window_icon() -> windui::icon::IconSource {
     })
 }
 
+/// 缓存键：(图标名, RGBA 打包色, 逻辑边长)。
+type IconKey = (&'static str, u32, u32);
+
 thread_local! {
-    static CACHE: RefCell<HashMap<(String, u32, u32), Rc<Image>>> = RefCell::new(HashMap::new());
+    static CACHE: RefCell<HashMap<IconKey, Rc<Image>>> = RefCell::new(HashMap::new());
 }
 
 /// 自绘控件用：按名字取着好色、光栅到 `px` 逻辑像素边长的位图（缓存）。
 ///
 /// `px` 是逻辑边长，位图按 2× 光栅化再由 `draw_image` 缩放，高 DPI 下也够清晰；
 /// 再高的缩放比在这类 16–20 px 的图标上看不出差别。
-pub fn image(name: &str, color: Color, px: u32) -> Option<Rc<Image>> {
+pub fn image(name: &'static str, color: Color, px: u32) -> Option<Rc<Image>> {
     let packed = u32::from_be_bytes([color.r, color.g, color.b, color.a]);
-    let key = (name.to_string(), packed, px);
+    // 名字是 'static 字面量：命中路径不分配（驱动器栏 + 标签条每帧几十次查表）
+    let key = (name, packed, px);
     if let Some(img) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
         return Some(img);
     }

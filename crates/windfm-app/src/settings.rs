@@ -39,7 +39,7 @@ pub struct SettingsUi {
     profile: Signal<usize>,
     size_everything: Signal<bool>,
     theme_mode: Signal<usize>,
-    /// 强调色预设下标（`ACCENT_PRESETS`）；`accent_custom` 非空时以它为准。
+    /// 强调色预设下标（`ACCENT_PRESETS`）；等于预设数即「自定义」，此时读 `accent_custom`。
     accent: Signal<usize>,
     accent_custom: Signal<String>,
     zebra: Signal<bool>,
@@ -181,7 +181,8 @@ impl SettingsUi {
         cfg.theme = ThemeMode::ALL[self.theme_mode.get().min(ThemeMode::ALL.len() - 1)];
         let custom = self.accent_custom.get().trim().to_string();
         let accent_idx = self.accent.get();
-        cfg.accent = if accent_idx >= ACCENT_PRESETS.len() || !custom.is_empty() {
+        // 分段控件说了算：选了预设就用预设；选「自定义」才读输入框（空串 = 主题默认）
+        cfg.accent = if accent_idx >= ACCENT_PRESETS.len() {
             if !custom.is_empty() && crate::theme::parse_accent(&custom).is_none() {
                 ctx.toast_err("强调色要写成 #RRGGBB");
                 return;
@@ -215,12 +216,13 @@ impl SettingsUi {
                 return;
             }
         }
-        let note = app.reload_config();
-        // 运行期状态跟着配置走
+        // 运行期状态先跟上配置：reload_config 会重建工具栏，开关类按钮的开关态读的是
+        // 这些信号，后同步会让"显示隐藏文件"那颗图标慢一拍
         app.show_hidden.set(cfg.show_hidden);
         for i in 0..2 {
             app.pane(i).borrow_mut().sort.dirs_first = cfg.dirs_first;
         }
+        let note = app.reload_config();
         app.refresh_both();
         if !old_renderer.eq_ignore_ascii_case(&cfg.renderer) || old_titlebar != cfg.titlebar {
             app.toast("渲染后端 / 标题栏的改动下次启动生效");
@@ -309,7 +311,7 @@ fn settings_content(app: Rc<AppCtx>) -> Element {
         .child(row("强调色", Element::segmented(accent_names, s.accent)))
         .child(row(
             "自定义强调色",
-            Element::text_input(s.accent_custom, "#RRGGBB，填了就优先于上面的预设"),
+            Element::text_input(s.accent_custom, "#RRGGBB，上面选「自定义」时生效"),
         ))
         .child(Element::checkbox("列表隔行淡底（斑马纹）", s.zebra))
         .child(Element::checkbox("显示驱动器栏", s.show_drive_bar))

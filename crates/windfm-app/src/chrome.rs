@@ -5,7 +5,7 @@
 //! 底、图标着色也都由一处代码决定，两栏、明暗主题下观感一致。工具栏用 windui 的
 //! `icon_button`（每个按钮要独立的 tooltip，那是节点级能力），开关态靠重建。
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use windui::core::{EventCtx, Widget};
@@ -278,7 +278,7 @@ fn drive_icon(kind: DriveKind) -> &'static str {
     }
 }
 
-fn draw_icon(canvas: &mut dyn Canvas, name: &str, color: Color, x: i32, y: i32, px: i32) {
+fn draw_icon(canvas: &mut dyn Canvas, name: &'static str, color: Color, x: i32, y: i32, px: i32) {
     if let Some(img) = svg_icons::image(name, color, px as u32) {
         canvas.draw_image(&img, Rect::new(x, y, px, px), Fit::Contain, 0.0, 1.0);
     }
@@ -525,8 +525,6 @@ pub struct TabStrip {
     hover: Option<TabHit>,
     pressed: Option<TabHit>,
     hits: RefCell<Vec<(Rect, TabHit)>>,
-    /// 上次 paint 时的标签数，用于判定"只有一个标签时不显示"——由外层 `visible_when` 决定，这里只记账。
-    count: Cell<usize>,
 }
 
 impl TabStrip {
@@ -537,7 +535,6 @@ impl TabStrip {
             hover: None,
             pressed: None,
             hits: RefCell::new(Vec::new()),
-            count: Cell::new(0),
         }
     }
 
@@ -580,7 +577,6 @@ impl Widget for TabStrip {
         let pal = &th.palette;
         let labels: Vec<crate::app::TabLabel> =
             self.app.tab_labels[self.pane].with(|v| v.first().cloned().unwrap_or_default());
-        self.count.set(labels.len());
         let ts = TextStyle::new(TAB_FONT);
         let mut bold = TextStyle::new(TAB_FONT);
         bold.weight = 600;
@@ -725,6 +721,7 @@ impl Widget for TabStrip {
                     return true;
                 }
                 let idx = self.pane;
+                self.app.active.set(idx);
                 match hit {
                     // 中键点标签 = 关闭它（浏览器习惯）
                     Some(TabHit::Tab(k)) if p.button == MouseButton::Middle => {
