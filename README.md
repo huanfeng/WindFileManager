@@ -1,0 +1,77 @@
+# WindFM
+
+基于自研跨平台 GUI 库 [windui](../wind-ui-rust) 的双栏文件管理器：吸收 Total Commander 的
+主要优点（双栏、键盘优先、标记与光标分离、右键标记、F 功能键），界面更现代，也可切成
+资源管理器式的单栏。纯 Rust，无运行时，release 单文件约 2.3 MB。
+
+<p align="center">
+  <img src="docs/images/dual-pane.png" width="880" alt="双栏：系统图标、列排序、标记与光标">
+</p>
+
+<p align="center">
+  <img src="docs/images/quick-view.png" width="880" alt="Ctrl+Q 快速预览：另一栏显示光标文件">
+</p>
+
+## 当前能力（第一个可用版本）
+
+| 类别 | 已有 |
+|------|------|
+| 面板 | 双栏 / 单栏切换、可拖分栏、驱动器栏、地址栏、状态行（已选 / 总数 / 容量 / 卷剩余空间） |
+| 列表 | 名称 / 扩展名 / 大小 / 修改时间四列，表头点击排序、拖边界改宽，系统文件图标，自然序排序，目录优先 |
+| 选择 | TC 语义：光标与标记独立。Insert / Space / Shift+方向 / 小键盘 `+ - *` / Ctrl+A；TC 模式右键即标记、右键拖动连续标记、按住弹菜单；可切资源管理器模式 |
+| 导航 | Enter / Backspace / Alt+← → / Alt+F1 F2 驱动器菜单 / Ctrl+D 常用目录（可增删）/ Ctrl+L 跳转（支持 `~`、`%VAR%`、相对路径）/ Alt+↓ 历史 / 直接打字快速搜索 |
+| 操作 | F5 复制、F6 移动、F7 新建目录、F8 / Delete 删除到回收站、Shift+F8 永久删除、F2 重命名、Shift+F4 新建文件；全部走后台队列，底部任务条显示进度、可取消；冲突询问（覆盖 / 跳过 / 覆盖较旧 / 全部…） |
+| 剪贴板 | Ctrl+C / X / V 在栏间复制移动，Ctrl+Shift+C 复制完整路径 |
+| 查看 | F3 查看 / F4 编辑（可配置外部程序）、Ctrl+Q 快速预览（文本、PNG / SVG）、Alt+Enter 属性、F9 终端 |
+| 容量 | Space 标记目录并后台计算容量，写回大小列；Alt+Shift+Enter 计算全部 |
+| 配置 | TOML：`config.toml` / `keymap.toml`（`hybrid` / `tc` / `explorer` 三档 + 覆盖，认 TC 的 `cm_*` 名）/ `hotdirs.toml`；会话自动保存 |
+
+F1 弹出当前全部快捷键。
+
+## 构建与运行
+
+```bash
+cargo run -p windfm-app --release
+cargo test --workspace
+cargo clippy --workspace --all-targets
+
+# 离屏截图（与 windui 同一套参数：--click / --rclick / --drag / --type / --key）
+WINDFM_CONFIG_DIR=/tmp/cfg cargo run -p windfm-app -- --screenshot out.png --key Down --key Insert
+```
+
+配置目录：`WINDFM_CONFIG_DIR` 环境变量 > exe 旁的 `portable` 标记文件 > 系统配置目录
+（Windows `%APPDATA%\windfm`，macOS `~/Library/Application Support/windfm`）。
+
+## 键位
+
+默认 `hybrid` 档：TC 功能键（F3–F8）+ F2 重命名 + Ctrl+C/X/V 标准剪贴板。`keymap.toml`：
+
+```toml
+profile = "hybrid"        # hybrid | tc | explorer
+
+[bindings]                # 覆盖：值写 none 表示解绑
+"Ctrl+K" = "mkdir"
+"F5" = "cm_Copy"          # TC 命令名也认
+```
+
+## 结构
+
+```
+crates/
+├── windfm-core    领域模型：条目、排序、选择、命令、键位表、配置（不依赖 GUI，可单测）
+├── windfm-vfs     Vfs trait + 本地文件系统 + 目录遍历
+├── windfm-ops     操作引擎：后台队列、进度、冲突询问、取消
+├── windfm-shell   平台集成：驱动器、外部打开、系统图标
+└── windfm-app     windui 界面：自绘面板、命令分发、对话框、预览
+```
+
+设计与路线见 [`docs/DESIGN.md`](docs/DESIGN.md)。
+
+## 平台
+
+Windows 已验证。macOS 代码路径已写但未在真机验证（系统图标尚未实现，显示通用图标）。
+Linux 随 windui 后续支持。
+
+## 许可证
+
+MPL-2.0。
