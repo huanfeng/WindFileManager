@@ -250,11 +250,11 @@ mod tests {
         assert!(icon.width >= 16 && icon.height >= 16);
         assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
         assert!(
-            icon.rgba.chunks_exact(4).any(|p| p[3] == 0),
+            icon.rgba.as_chunks::<4>().0.iter().any(|p| p[3] == 0),
             "四角应有透明像素"
         );
         assert!(
-            icon.rgba.chunks_exact(4).any(|p| p[3] == 255),
+            icon.rgba.as_chunks::<4>().0.iter().any(|p| p[3] == 255),
             "中间应有不透明像素"
         );
         let txt = file_icon_rgba(&IconKey::Ext("txt".into()), 16).expect("txt 图标");

@@ -94,7 +94,42 @@ pub struct Config {
     /// 渲染后端：`auto`（GPU 优先，建不起来自动回退软件光栅）或 `software`。
     /// 软件光栅在 1100×700 的窗口上每次悬停重绘都要几毫秒，拖列、滚动会明显发涩。
     pub renderer: String,
+    /// 明暗：`system`（跟随系统）/ `light` / `dark`。
+    pub theme: ThemeMode,
+    /// 强调色，`#RRGGBB`；空串用主题默认（蓝）。选中行、光标、活动栏指示都由它派生。
+    pub accent: String,
+    /// 列表斑马纹（隔行淡底）。
+    pub zebra: bool,
+    /// 每栏顶部的驱动器栏。
+    pub show_drive_bar: bool,
+    /// 窗口底部的功能键栏（F2…F8）。键盘熟手可以关掉省一行。
+    pub show_fkey_bar: bool,
 }
+
+/// 明暗模式（`config.toml` 的 `theme`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    pub const ALL: [ThemeMode; 3] = [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark];
+}
+
+/// 内置强调色预设：(名字, 十六进制)。第一个是主题默认蓝。
+pub const ACCENT_PRESETS: [(&str, &str); 7] = [
+    ("蓝", ""),
+    ("青", "#0E9AA7"),
+    ("绿", "#2E9E5B"),
+    ("橙", "#E4772E"),
+    ("紫", "#7C5CD6"),
+    ("红", "#D6453D"),
+    ("灰", "#6B7280"),
+];
 
 impl Default for Config {
     fn default() -> Self {
@@ -115,6 +150,11 @@ impl Default for Config {
             size_everything: true,
             size_threads: 0,
             renderer: "auto".to_string(),
+            theme: ThemeMode::System,
+            accent: String::new(),
+            zebra: true,
+            show_drive_bar: true,
+            show_fkey_bar: true,
         }
     }
 }
@@ -149,9 +189,11 @@ pub struct ToolbarItem {
     pub kind: String,
     /// `command`：命令 id；`tool`：工具 id。
     pub id: String,
-    /// 按钮文字；空则用命令 / 工具的名字。
+    /// 按钮文字；空则用命令 / 工具的名字。有图标时文字只进提示。
     pub label: String,
     pub tooltip: String,
+    /// 内置图标名（Lucide 命名，如 `arrow-left`）。空串：命令按默认表取；`none` 强制文字按钮。
+    pub icon: String,
 }
 
 impl ToolbarItem {
@@ -161,6 +203,7 @@ impl ToolbarItem {
             id: id.into(),
             label: label.into(),
             tooltip: String::new(),
+            icon: String::new(),
         }
     }
     pub fn separator() -> Self {
@@ -187,27 +230,34 @@ impl Default for ToolbarConfig {
     fn default() -> Self {
         Self {
             items: vec![
-                ToolbarItem::command("back", "←"),
-                ToolbarItem::command("forward", "→"),
-                ToolbarItem::command("up", "↑"),
-                ToolbarItem::command("refresh", "⟳"),
+                ToolbarItem::command("back", "后退"),
+                ToolbarItem::command("forward", "前进"),
+                ToolbarItem::command("up", "上级目录"),
+                ToolbarItem::command("refresh", "刷新"),
                 ToolbarItem::separator(),
-                ToolbarItem::command("goto", "跳转"),
-                ToolbarItem::command("hotdirs.menu", "常用"),
-                ToolbarItem::command("toggle_hidden", "隐藏文件"),
-                ToolbarItem::command("view.quick", "预览"),
-                ToolbarItem::command("layout.toggle", "单栏"),
-                ToolbarItem::command("tree.toggle", "树"),
-                ToolbarItem::command("terminal", "终端"),
+                ToolbarItem::command("goto", "跳转到路径"),
+                ToolbarItem::command("hotdirs.menu", "常用目录"),
+                ToolbarItem::command("toggle_hidden", "显示隐藏文件"),
+                ToolbarItem::command("view.quick", "快速预览"),
+                ToolbarItem::command("layout.toggle", "单栏 / 双栏"),
+                ToolbarItem::command("tree.toggle", "目录树"),
+                ToolbarItem::command("terminal", "在此打开终端"),
                 ToolbarItem::spacer(),
-                ToolbarItem::command("help", "F1 帮助"),
+                ToolbarItem::command("settings", "设置"),
+                ToolbarItem::command("help", "快捷键一览"),
             ],
         }
     }
 }
 
-/// 配置目录：便携标记优先，否则系统配置目录下的 `windfm/`。
+/// 配置目录：`WINDFM_CONFIG_DIR` 环境变量 > exe 旁的 `portable` 标记 > 系统配置目录下的 `windfm/`。
+/// 环境变量主要给离屏截图与测试用——不碰用户的真实配置与会话。
 pub fn config_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("WINDFM_CONFIG_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             if dir.join("portable").exists() {
