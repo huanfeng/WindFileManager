@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+repository = "https://github.com/huanfeng/wind-filemanager"
+
+[workspace.dependencies]
+windui = { path = "../wind-ui-rust" }
+windfm-core = { path = "crates/windfm-core" }
+windfm-vfs = { path = "crates/windfm-vfs" }
+windfm-ops = { path = "crates/windfm-ops" }
+windfm-shell = { path = "crates/windfm-shell" }
+serde = { version = "1", features = ["derive"] }
+# 与 windui 同一大版本，避免依赖树里编两份。
+toml = "1.1"
+dirs = "6"
+chrono = "0.4"
+# 回收站：Windows 走 IFileOperation，macOS 走 Finder / trash 目录。
+trash = "5"
+# 平台 API 绑定与 windui 同版本，同样是为了只编一份。
+windows = "0.62"
+
+[profile.dev]
+# 文件面板逐行自绘，debug 构建也要能流畅滚动（参照 wind-setting）。
+opt-level = 1
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+# 与 cargo 默认同值，显式写出是为钉住前提：windui 开着 objc2 的 catch-all，靠它把 macOS 的
+# Objective-C 异常转成带 name/reason 的 Rust panic。改成 "abort" 会让崩溃现场退化成
+# "panic in a function that cannot unwind"。详见 windui Cargo.toml 里 objc2 依赖处的说明。
+panic = "unwind"

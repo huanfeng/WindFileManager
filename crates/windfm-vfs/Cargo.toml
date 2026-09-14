@@ -1,0 +1,9 @@
+[package]
+name = "windfm-vfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WindFM 虚拟文件系统：provider trait + 本地文件系统实现 + 目录容量遍历。"
+
+[dependencies]
+windfm-core.workspace = true

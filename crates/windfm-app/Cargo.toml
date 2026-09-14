@@ -1,0 +1,18 @@
+[package]
+name = "windfm-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WindFM 图形界面（windui）。"
+
+[[bin]]
+name = "windfm"
+path = "src/main.rs"
+
+[dependencies]
+windui.workspace = true
+windfm-core.workspace = true
+windfm-vfs.workspace = true
+windfm-ops.workspace = true
+windfm-shell.workspace = true
+serde.workspace = true

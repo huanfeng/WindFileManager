@@ -1,0 +1,21 @@
+[package]
+name = "windfm-shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WindFM 平台集成：驱动器枚举、用外部程序打开、文件图标。"
+
+[dependencies]
+windfm-core.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    # SHELLEXECUTEINFOW 的 hkeyClass 字段是 HKEY，结构体定义本身挂在这个 feature 下。
+    "Win32_System_Registry",
+] }

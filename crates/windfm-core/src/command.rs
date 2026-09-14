@@ -1,0 +1,121 @@
+//! 命令：所有可触发的动作。快捷键、菜单、工具栏、地址栏 `>cmd` 全部落到这里。
+//!
+//! 每个命令有一个稳定的字符串 id（键位表与工具栏引用它）和一个显示名。
+//! `cm_*` 是 TC 的命令名别名，让 TC 用户可以直接抄自己的键位配置。
+
+macro_rules! commands {
+    ($( $variant:ident = $id:literal, $label:literal $(, tc = $tc:literal)? ;)*) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum Command {
+            $( $variant, )*
+        }
+
+        impl Command {
+            pub const ALL: &'static [Command] = &[ $( Command::$variant, )* ];
+
+            /// 稳定 id，写进配置文件的那个名字。
+            pub fn id(self) -> &'static str {
+                match self { $( Command::$variant => $id, )* }
+            }
+
+            /// 显示名（菜单、工具栏提示）。
+            pub fn label(self) -> &'static str {
+                match self { $( Command::$variant => $label, )* }
+            }
+
+            /// 由 id 或 TC 别名（`cm_Copy`，大小写不敏感）解析。
+            pub fn from_id(s: &str) -> Option<Command> {
+                let s = s.trim();
+                $(
+                    if s.eq_ignore_ascii_case($id) { return Some(Command::$variant); }
+                    $( if s.eq_ignore_ascii_case($tc) { return Some(Command::$variant); } )?
+                )*
+                None
+            }
+        }
+    };
+}
+
+commands! {
+    // ---- 导航 ----
+    Enter = "enter", "进入 / 打开", tc = "cm_Return";
+    Back = "back", "后退", tc = "cm_GoBack";
+    Forward = "forward", "前进", tc = "cm_GoForward";
+    Up = "up", "上级目录", tc = "cm_GotoParent";
+    Root = "root", "根目录", tc = "cm_GotoRoot";
+    Refresh = "refresh", "刷新", tc = "cm_Rereadsource";
+    SwapPanes = "swap_panes", "交换两栏", tc = "cm_Exchange";
+    TargetEqualSource = "target_eq_source", "另一栏同步到本栏", tc = "cm_TargetEqSource";
+    OpenInOtherPane = "open_in_other", "在另一栏打开";
+    SwitchPane = "switch_pane", "切换活动栏";
+    DriveMenu = "drive.menu", "选择驱动器";
+    DriveMenuLeft = "drive.left", "左栏驱动器", tc = "cm_SrcDrive";
+    DriveMenuRight = "drive.right", "右栏驱动器", tc = "cm_TrgDrive";
+    HotDirs = "hotdirs.menu", "常用目录", tc = "cm_DirectoryHotlist";
+    GoTo = "goto", "跳转到路径", tc = "cm_EditPath";
+    HistoryMenu = "history.menu", "历史目录", tc = "cm_DirectoryHistory";
+    TogglePaneLayout = "layout.toggle", "切换双栏 / 单栏";
+    // ---- 标签 ----
+    TabNew = "tab.new", "新建标签", tc = "cm_OpenNewTab";
+    TabClose = "tab.close", "关闭标签", tc = "cm_CloseCurrentTab";
+    TabNext = "tab.next", "下一个标签", tc = "cm_SwitchToNextTab";
+    TabPrev = "tab.prev", "上一个标签", tc = "cm_SwitchToPreviousTab";
+    // ---- 选择 ----
+    Mark = "mark", "标记 / 取消标记";
+    MarkNext = "mark_next", "标记并下移";
+    MarkAndCalcSize = "mark_and_calc_size", "标记并计算容量", tc = "cm_CountDirContent";
+    MarkAll = "mark_all", "全部标记", tc = "cm_SelectAll";
+    UnmarkAll = "unmark_all", "取消全部标记", tc = "cm_ClearAll";
+    InvertMark = "invert_mark", "反选", tc = "cm_ExchangeSelection";
+    MarkSameExt = "mark_same_ext", "标记同扩展名", tc = "cm_SelectCurrentExtension";
+    CalcAllSizes = "calc_all_sizes", "计算全部目录容量";
+    // ---- 文件操作 ----
+    Copy = "copy", "复制", tc = "cm_Copy";
+    Move = "move", "移动", tc = "cm_RenMov";
+    Delete = "delete", "删除", tc = "cm_Delete";
+    DeletePermanent = "delete_permanent", "永久删除";
+    Rename = "rename", "重命名", tc = "cm_RenameOnly";
+    MkDir = "mkdir", "新建目录", tc = "cm_MkDir";
+    NewFile = "new_file", "新建文件";
+    ClipboardCopy = "clipboard.copy", "复制到剪贴板", tc = "cm_CopyToClipboard";
+    ClipboardCut = "clipboard.cut", "剪切到剪贴板", tc = "cm_CutToClipboard";
+    ClipboardPaste = "clipboard.paste", "从剪贴板粘贴", tc = "cm_PasteFromClipboard";
+    CopyNames = "copy_names", "复制文件名", tc = "cm_CopyNamesToClip";
+    CopyFullPaths = "copy_full_paths", "复制完整路径", tc = "cm_CopyFullNamesToClip";
+    // ---- 查看 / 工具 ----
+    View = "view", "查看 (F3)", tc = "cm_List";
+    Edit = "edit", "编辑 (F4)", tc = "cm_Edit";
+    QuickView = "view.quick", "快速预览", tc = "cm_QuickView";
+    Properties = "properties", "属性", tc = "cm_Properties";
+    OpenTerminal = "terminal", "在此打开终端", tc = "cm_RunTerm";
+    OpenWithDefault = "open_default", "用默认程序打开";
+    ToggleHidden = "toggle_hidden", "显示 / 隐藏隐藏文件", tc = "cm_SwitchHidSys";
+    ContextMenu = "context_menu", "上下文菜单", tc = "cm_ContextMenu";
+    SortByName = "sort.name", "按名称排序", tc = "cm_SrcByName";
+    SortByExt = "sort.ext", "按扩展名排序", tc = "cm_SrcByExt";
+    SortBySize = "sort.size", "按大小排序", tc = "cm_SrcBySize";
+    SortByDate = "sort.date", "按日期排序", tc = "cm_SrcByDateTime";
+    Quit = "quit", "退出", tc = "cm_Exit";
+    Help = "help", "快捷键一览";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn id_与别名都能解析() {
+        assert_eq!(Command::from_id("copy"), Some(Command::Copy));
+        assert_eq!(Command::from_id("cm_copy"), Some(Command::Copy));
+        assert_eq!(Command::from_id(" CM_MKDIR "), Some(Command::MkDir));
+        assert_eq!(Command::from_id("nope"), None);
+    }
+
+    #[test]
+    fn id_唯一() {
+        let mut seen = std::collections::HashSet::new();
+        for c in Command::ALL {
+            assert!(seen.insert(c.id()), "重复 id: {}", c.id());
+        }
+    }
+}
