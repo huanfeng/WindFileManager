@@ -352,9 +352,14 @@ impl Widget for DriveBar {
         let mut hits = Vec::with_capacity(drives.len() + 1);
         let mut x = bounds.x;
         let y = bounds.y + (DB_H - CHIP_H) / 2;
+        // 放不下的盘只截断不硬挤；末尾画个"…"提示还有，点右侧菜单能看到全部
+        let ell_w = canvas.measure_text("…", &ts).w + CHIP_PAD * 2;
+        let mut overflow = false;
         for (i, d) in drives.iter().enumerate() {
             let w = width_of(i, with_label);
-            if x + w > menu_r.x {
+            let reserve = if i + 1 < drives.len() { ell_w } else { 0 };
+            if x + w + reserve > menu_r.x {
+                overflow = true;
                 break;
             }
             let r = Rect::new(x, y, w, CHIP_H);
@@ -409,6 +414,10 @@ impl Widget for DriveBar {
             }
             hits.push((r, hit));
             x += w + CHIP_GAP;
+        }
+        if overflow {
+            let r = Rect::new(x, y, ell_w.min((menu_r.x - x).max(0)), CHIP_H);
+            canvas.draw_text("…", r, pal.text_muted, Align::Center, &ts);
         }
         // 右侧：驱动器菜单
         let mh = self.hover == Some(DriveHit::Menu);
