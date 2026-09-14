@@ -508,6 +508,11 @@ Rust 做动态插件确有不便，因此现在只做两件事，把成本推迟
   release 档 `opt-level = 3` + fat LTO（原 `z`）；预览正文改逐行 label 并把宿主换成
   `host_signal`（`list_signal` 是滚动容器，正文 `fill` 塌成 0 高的老坑）。
 - 回放丢掉的 `config_dir()` 环境变量分支已补回：截图与测试不再碰用户真实配置目录。
+- 自绘标题栏（`titlebar = "integrated"`，默认）：`App::frameless()` + `ui::title_bar`——应用图标、
+  菜单栏、拖动区、最小化 / 最大化 / 关闭合成一行 34 px。`window_drag()` 只挂在图标与中间空白上，
+  **不挂整行**：拖动裁决取父链上最近的声明，菜单栏控件不可聚焦，整行挂上会把点菜单标题判成拖窗。
+  行布局里菜单栏的 Match 宽降级为 Wrap，右侧才留得出拖动区。任务栏图标由 `svg_icons::BRAND_SVG`
+  按尺寸现光栅（`IconSource::sized`）。`titlebar = "system"` 回到系统标题栏 + 独立菜单栏行。
 | **M4 插件** | WASM 插件宿主；Windows 上 WCX/WDX 桥 | 加载一个第三方 WDX 显示内容列 |
 
 ---

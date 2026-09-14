@@ -117,7 +117,9 @@ const MENUS: &[MenuDef] = &[
     ("帮助(H)", 'H', &[Some(Command::Help), Some(Command::About)]),
 ];
 
-pub fn menu_bar(app: Rc<AppCtx>) -> Element {
+/// 菜单栏。`integrated` = 嵌在自绘标题栏那一行里（透明底、与标题栏同高），否则是
+/// 系统标题栏下面独立的一行。
+pub fn menu_bar(app: Rc<AppCtx>, integrated: bool) -> Element {
     let mut entries = Vec::with_capacity(MENUS.len() + 1);
     for (title, mnemonic, items) in MENUS {
         if *mnemonic == 'H' {
@@ -129,11 +131,21 @@ pub fn menu_bar(app: Rc<AppCtx>) -> Element {
         entries
             .push(MenuBarEntry::new(*title, move || build_menu(&app2, items)).mnemonic(*mnemonic));
     }
-    Element::menu_bar(entries)
-        .height(28)
-        .padding_xy(4, 0)
-        .bg_role(Role::Surface)
+    if integrated {
+        // 行布局里 Match 宽会降级成 Wrap：菜单栏只占标题的宽度，右边留给拖动区与窗口按钮
+        Element::menu_bar(entries)
+            .height(TITLEBAR_H)
+            .padding_xy(2, 0)
+    } else {
+        Element::menu_bar(entries)
+            .height(28)
+            .padding_xy(4, 0)
+            .bg_role(Role::Surface)
+    }
 }
+
+/// 自绘标题栏的高度（与菜单栏同高）。
+pub const TITLEBAR_H: i32 = 34;
 
 /// 外部工具菜单：`config.toml` 里每个 `[[tools]]` 一项，末尾附「编辑 config.toml」。
 fn tools_menu(app: &Rc<AppCtx>) -> Vec<MenuItem> {

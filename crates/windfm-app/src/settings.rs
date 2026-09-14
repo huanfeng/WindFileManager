@@ -10,7 +10,8 @@ use windui::core::EventCtx;
 use windui::prelude::*;
 
 use windfm_core::config::{
-    load_toml, save_toml, KeymapConfig, SelectionMode, SizeFormat, ThemeMode, ACCENT_PRESETS,
+    load_toml, save_toml, KeymapConfig, SelectionMode, SizeFormat, ThemeMode, TitlebarMode,
+    ACCENT_PRESETS,
 };
 use windfm_core::keymap::Profile;
 
@@ -44,6 +45,7 @@ pub struct SettingsUi {
     zebra: Signal<bool>,
     show_drive_bar: Signal<bool>,
     show_fkey_bar: Signal<bool>,
+    titlebar: Signal<usize>,
 }
 
 impl SettingsUi {
@@ -71,6 +73,7 @@ impl SettingsUi {
             zebra: signal(true),
             show_drive_bar: signal(true),
             show_fkey_bar: signal(true),
+            titlebar: signal(0),
         }
     }
 
@@ -126,6 +129,8 @@ impl SettingsUi {
         self.zebra.set(c.zebra);
         self.show_drive_bar.set(c.show_drive_bar);
         self.show_fkey_bar.set(c.show_fkey_bar);
+        self.titlebar
+            .set((c.titlebar == TitlebarMode::System) as usize);
         drop(c);
         let kc: KeymapConfig = load_toml(&app.config_dir.join("keymap.toml")).unwrap_or_default();
         self.profile
@@ -188,6 +193,12 @@ impl SettingsUi {
         cfg.zebra = self.zebra.get();
         cfg.show_drive_bar = self.show_drive_bar.get();
         cfg.show_fkey_bar = self.show_fkey_bar.get();
+        let old_titlebar = cfg.titlebar;
+        cfg.titlebar = if self.titlebar.get() == 1 {
+            TitlebarMode::System
+        } else {
+            TitlebarMode::Integrated
+        };
 
         let _ = std::fs::create_dir_all(&app.config_dir);
         if let Err(e) = save_toml(&app.config_dir.join("config.toml"), &cfg) {
@@ -211,8 +222,8 @@ impl SettingsUi {
             app.pane(i).borrow_mut().sort.dirs_first = cfg.dirs_first;
         }
         app.refresh_both();
-        if !old_renderer.eq_ignore_ascii_case(&cfg.renderer) {
-            app.toast("渲染后端的改动下次启动生效");
+        if !old_renderer.eq_ignore_ascii_case(&cfg.renderer) || old_titlebar != cfg.titlebar {
+            app.toast("渲染后端 / 标题栏的改动下次启动生效");
         } else {
             app.toast_ok(note);
         }
@@ -306,8 +317,12 @@ fn settings_content(app: Rc<AppCtx>) -> Element {
             "显示底部功能键栏（F2…F8）",
             s.show_fkey_bar,
         ))
+        .child(row(
+            "标题栏",
+            Element::segmented(vec!["合并菜单栏（自绘）", "系统标题栏"], s.titlebar),
+        ))
         .child(
-            Element::label("保存后立即生效；工具栏图标与按钮的着色随主题一起切换。")
+            Element::label("明暗与强调色保存后立即生效；标题栏形态下次启动生效。")
                 .width_match()
                 .fg_role(Role::TextMuted),
         );

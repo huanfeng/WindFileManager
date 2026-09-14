@@ -9,6 +9,7 @@ use windui::core::EventCtx;
 use windui::prelude::*;
 use windui::ui::split::{SplitHandle, SplitOpts};
 
+use windfm_core::config::TitlebarMode;
 use windfm_core::Command;
 use windfm_ops::Decision;
 
@@ -92,10 +93,16 @@ pub fn build(app: Rc<AppCtx>) -> Element {
             }
         }));
 
+    let integrated = app.config.borrow().titlebar == TitlebarMode::Integrated;
+    let top = if integrated {
+        title_bar(app.clone())
+    } else {
+        menubar::menu_bar(app.clone(), false)
+    };
     let main = Element::col()
         .fill()
         .bg_role(Role::Bg)
-        .child(menubar::menu_bar(app.clone()))
+        .child(top)
         .child(chrome::toolbar(app.clone()))
         .child(workspace.weight(1.0))
         .child(job_bar(app.clone()))
@@ -103,6 +110,32 @@ pub fn build(app: Rc<AppCtx>) -> Element {
 
     // 对话框不再是主窗里的浮层：都是独立的模态窗口（见下面的 open_*），能拖到主窗外。
     main
+}
+
+/// 自绘标题栏：应用图标 + 菜单栏 + 拖动区 + 最小化 / 最大化 / 关闭。
+///
+/// `window_drag()` 只挂在中间的空白拖动区和图标上，**不挂整行**：拖动裁决沿父链找最近的
+/// 声明，菜单栏控件不可聚焦，整行挂上会把点菜单标题也判成拖窗。
+fn title_bar(app: Rc<AppCtx>) -> Element {
+    let h = menubar::TITLEBAR_H;
+    let brand = Element::row()
+        .height(h)
+        .padding_xy(10, 0)
+        .cross(Align::Center)
+        .window_drag()
+        .child(Element::image_svg(crate::svg_icons::BRAND_SVG.as_bytes(), Some(18)).size(18, 18));
+    Element::row()
+        .width_match()
+        .height(h)
+        .cross(Align::Stretch)
+        .bg_role(Role::Bg)
+        .on_context_menu(windui::event::system_menu_items)
+        .child(brand)
+        .child(menubar::menu_bar(app, true))
+        .child(Element::row().weight(1.0).height(h).window_drag())
+        .child(Element::window_button(WindowButtonKind::Minimize).fg_role(Role::Text))
+        .child(Element::window_button(WindowButtonKind::Maximize).fg_role(Role::Text))
+        .child(Element::window_button(WindowButtonKind::Close).fg_role(Role::Text))
 }
 
 /// 不进 Tab 焦点环的小按钮。

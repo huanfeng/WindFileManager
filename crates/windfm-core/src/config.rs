@@ -104,6 +104,18 @@ pub struct Config {
     pub show_drive_bar: bool,
     /// 窗口底部的功能键栏（F2…F8）。键盘熟手可以关掉省一行。
     pub show_fkey_bar: bool,
+    /// 标题栏：`integrated` = 无系统标题栏，菜单栏与窗口按钮合在一行（现代桌面应用的样子）；
+    /// `system` = 系统标题栏。改动下次启动生效。
+    pub titlebar: TitlebarMode,
+}
+
+/// 标题栏形态（`config.toml` 的 `titlebar`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TitlebarMode {
+    #[default]
+    Integrated,
+    System,
 }
 
 /// 明暗模式（`config.toml` 的 `theme`）。
@@ -155,6 +167,7 @@ impl Default for Config {
             zebra: true,
             show_drive_bar: true,
             show_fkey_bar: true,
+            titlebar: TitlebarMode::Integrated,
         }
     }
 }

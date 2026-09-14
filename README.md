@@ -107,6 +107,7 @@ accent = ""            # 空 = 主题默认蓝；或 "#0E9AA7" 这样的 #RRGGBB
 zebra = true           # 列表隔行淡底
 show_drive_bar = true
 show_fkey_bar = true   # 底部 F2…F8 功能键栏
+titlebar = "integrated"  # integrated：无系统标题栏，菜单栏 + 窗口按钮合成一行；system：系统标题栏（下次启动生效）
 ```
 
 设置对话框（配置 → 设置… → 外观）有同样的开关，保存即热切换主题。

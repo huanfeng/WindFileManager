@@ -203,6 +203,33 @@ pub fn default_icon_for(cmd_id: &str) -> Option<&'static str> {
     })
 }
 
+/// 应用图标：圆角方块上两栏并排、右栏带光标条——"双栏"这个心智模型本身。
+/// 彩色图，不走模板着色；任务栏 / 标题栏 / 关于框都用它。
+pub const BRAND_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\">\
+<rect x=\"4\" y=\"4\" width=\"56\" height=\"56\" rx=\"14\" fill=\"#3B7BE8\"/>\
+<rect x=\"13\" y=\"15\" width=\"17\" height=\"34\" rx=\"3\" fill=\"#FFFFFF\" fill-opacity=\"0.92\"/>\
+<rect x=\"34\" y=\"15\" width=\"17\" height=\"34\" rx=\"3\" fill=\"#FFFFFF\" fill-opacity=\"0.92\"/>\
+<rect x=\"16\" y=\"20\" width=\"11\" height=\"3\" rx=\"1.5\" fill=\"#3B7BE8\" fill-opacity=\"0.55\"/>\
+<rect x=\"16\" y=\"27\" width=\"11\" height=\"3\" rx=\"1.5\" fill=\"#3B7BE8\" fill-opacity=\"0.55\"/>\
+<rect x=\"16\" y=\"34\" width=\"11\" height=\"3\" rx=\"1.5\" fill=\"#3B7BE8\" fill-opacity=\"0.55\"/>\
+<rect x=\"37\" y=\"20\" width=\"11\" height=\"3\" rx=\"1.5\" fill=\"#3B7BE8\" fill-opacity=\"0.55\"/>\
+<rect x=\"36\" y=\"25.5\" width=\"13\" height=\"6\" rx=\"2\" fill=\"#3B7BE8\"/>\
+<rect x=\"37\" y=\"34\" width=\"11\" height=\"3\" rx=\"1.5\" fill=\"#3B7BE8\" fill-opacity=\"0.55\"/>\
+</svg>";
+
+/// 窗口 / 任务栏图标：按平台要的尺寸现光栅，每档 1:1。
+pub fn window_icon() -> windui::icon::IconSource {
+    windui::icon::IconSource::sized(|px| {
+        let px = px.max(16);
+        Image::from_svg_bytes(BRAND_SVG.as_bytes(), Some(px))
+            .ok()
+            .and_then(|img| windui::icon::WindowIcon::from_image(&img))
+            .unwrap_or_else(|| {
+                windui::icon::WindowIcon::from_rgba(1, 1, vec![0, 0, 0, 0]).expect("1×1 透明图标")
+            })
+    })
+}
+
 thread_local! {
     static CACHE: RefCell<HashMap<(String, u32, u32), Rc<Image>>> = RefCell::new(HashMap::new());
 }
