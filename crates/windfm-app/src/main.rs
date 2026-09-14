@@ -3,6 +3,7 @@
 //! WindFM —— 基于 windui 的双栏文件管理器。
 
 mod app;
+mod chrome;
 mod commands;
 mod icons;
 mod keys;
@@ -10,6 +11,8 @@ mod menubar;
 mod panel;
 mod preview;
 mod settings;
+mod svg_icons;
+mod theme;
 mod tree;
 mod ui;
 mod watch;
@@ -34,7 +37,6 @@ fn main() {
     let session_path = cfg_dir.join("state").join("session.toml");
     let session: Session = load_or_warn(&session_path);
 
-    let dark = windui::event::system_prefers_dark();
     // 默认 GPU（Windows 走 Direct2D），建不起来自动回退软件光栅：软件光栅在这个窗口
     // 尺寸下每次重绘要几毫秒，拖列、悬停、滚动都会发涩。
     let renderer = if config.renderer.eq_ignore_ascii_case("software") {
@@ -49,11 +51,8 @@ fn main() {
     )
     .min_size(640, 400)
     .renderer(renderer)
-    .theme(if dark {
-        Theme::dark()
-    } else {
-        Theme::default()
-    });
+    .theme(theme::build(&config));
+    let theme_handle = win.theme_handle();
 
     // 通道回调要用 AppCtx，AppCtx 又要通道的 Sender：先开通道，回调从槽里取。
     let slot: Rc<RefCell<Option<Rc<AppCtx>>>> = Rc::new(RefCell::new(None));
@@ -66,6 +65,7 @@ fn main() {
     });
 
     let app = AppCtx::new(cfg_dir.clone(), config, keymap, hotdirs, &session, tx);
+    *app.theme.borrow_mut() = Some(theme_handle);
     *slot.borrow_mut() = Some(app.clone());
     for i in 0..2 {
         app.load_initial(i);

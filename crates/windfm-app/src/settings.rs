@@ -9,7 +9,9 @@ use std::rc::Rc;
 use windui::core::EventCtx;
 use windui::prelude::*;
 
-use windfm_core::config::{load_toml, save_toml, KeymapConfig, SelectionMode, SizeFormat};
+use windfm_core::config::{
+    load_toml, save_toml, KeymapConfig, SelectionMode, SizeFormat, ThemeMode, ACCENT_PRESETS,
+};
 use windfm_core::keymap::Profile;
 
 use crate::app::AppCtx;
@@ -35,6 +37,13 @@ pub struct SettingsUi {
     renderer: Signal<usize>,
     profile: Signal<usize>,
     size_everything: Signal<bool>,
+    theme_mode: Signal<usize>,
+    /// 强调色预设下标（`ACCENT_PRESETS`）；`accent_custom` 非空时以它为准。
+    accent: Signal<usize>,
+    accent_custom: Signal<String>,
+    zebra: Signal<bool>,
+    show_drive_bar: Signal<bool>,
+    show_fkey_bar: Signal<bool>,
 }
 
 impl SettingsUi {
@@ -56,6 +65,12 @@ impl SettingsUi {
             renderer: signal(0),
             profile: signal(0),
             size_everything: signal(true),
+            theme_mode: signal(0),
+            accent: signal(0),
+            accent_custom: signal(String::new()),
+            zebra: signal(true),
+            show_drive_bar: signal(true),
+            show_fkey_bar: signal(true),
         }
     }
 
@@ -88,6 +103,29 @@ impl SettingsUi {
                 .position(|r| r.eq_ignore_ascii_case(&c.renderer))
                 .unwrap_or(0),
         );
+        self.theme_mode.set(
+            ThemeMode::ALL
+                .iter()
+                .position(|m| *m == c.theme)
+                .unwrap_or(0),
+        );
+        // 强调色：命中预设就选预设、自定义框留空；否则选"自定义"并把值填进框
+        let preset = ACCENT_PRESETS
+            .iter()
+            .position(|(_, hex)| hex.eq_ignore_ascii_case(c.accent.trim()));
+        match preset {
+            Some(i) => {
+                self.accent.set(i);
+                self.accent_custom.set(String::new());
+            }
+            None => {
+                self.accent.set(ACCENT_PRESETS.len());
+                self.accent_custom.set(c.accent.clone());
+            }
+        }
+        self.zebra.set(c.zebra);
+        self.show_drive_bar.set(c.show_drive_bar);
+        self.show_fkey_bar.set(c.show_fkey_bar);
         drop(c);
         let kc: KeymapConfig = load_toml(&app.config_dir.join("keymap.toml")).unwrap_or_default();
         self.profile
@@ -135,6 +173,21 @@ impl SettingsUi {
         cfg.terminal = self.terminal.get().trim().to_string();
         cfg.renderer = RENDERERS[self.renderer.get().min(1)].to_string();
         cfg.size_everything = self.size_everything.get();
+        cfg.theme = ThemeMode::ALL[self.theme_mode.get().min(ThemeMode::ALL.len() - 1)];
+        let custom = self.accent_custom.get().trim().to_string();
+        let accent_idx = self.accent.get();
+        cfg.accent = if accent_idx >= ACCENT_PRESETS.len() || !custom.is_empty() {
+            if !custom.is_empty() && crate::theme::parse_accent(&custom).is_none() {
+                ctx.toast_err("强调色要写成 #RRGGBB");
+                return;
+            }
+            custom
+        } else {
+            ACCENT_PRESETS[accent_idx].1.to_string()
+        };
+        cfg.zebra = self.zebra.get();
+        cfg.show_drive_bar = self.show_drive_bar.get();
+        cfg.show_fkey_bar = self.show_fkey_bar.get();
 
         let _ = std::fs::create_dir_all(&app.config_dir);
         if let Err(e) = save_toml(&app.config_dir.join("config.toml"), &cfg) {
@@ -233,9 +286,37 @@ fn settings_content(app: Rc<AppCtx>) -> Element {
                 .width_match()
                 .fg_role(Role::TextMuted),
         );
-    let body = Element::tabs(s.tab, vec![("常规", general), ("程序与外观", programs)])
+    let mut accent_names: Vec<&str> = ACCENT_PRESETS.iter().map(|(n, _)| *n).collect();
+    accent_names.push("自定义");
+    let appearance = Element::col()
         .width_match()
-        .height(400);
+        .spacing(10)
+        .child(row(
+            "明暗",
+            Element::segmented(vec!["跟随系统", "浅色", "深色"], s.theme_mode),
+        ))
+        .child(row("强调色", Element::segmented(accent_names, s.accent)))
+        .child(row(
+            "自定义强调色",
+            Element::text_input(s.accent_custom, "#RRGGBB，填了就优先于上面的预设"),
+        ))
+        .child(Element::checkbox("列表隔行淡底（斑马纹）", s.zebra))
+        .child(Element::checkbox("显示驱动器栏", s.show_drive_bar))
+        .child(Element::checkbox(
+            "显示底部功能键栏（F2…F8）",
+            s.show_fkey_bar,
+        ))
+        .child(
+            Element::label("保存后立即生效；工具栏图标与按钮的着色随主题一起切换。")
+                .width_match()
+                .fg_role(Role::TextMuted),
+        );
+    let body = Element::tabs(
+        s.tab,
+        vec![("常规", general), ("外观", appearance), ("程序", programs)],
+    )
+    .width_match()
+    .height(400);
     let app_ok = app.clone();
     let footer = Element::row()
         .width_match()

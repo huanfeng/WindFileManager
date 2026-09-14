@@ -1,0 +1,313 @@
+//! 内嵌的单色线性图标（24×24 视框、2px 描边，Lucide 风格）。
+//!
+//! 图标是模板：SVG 里的颜色无意义，绘制前按主题文字色 / 强调色着色（`Image::tinted`）。
+//! 位图按（名字, 颜色, 像素边长）缓存在线程局部表里——工具栏、驱动器栏、标签条每帧
+//! 都要画它们，光栅化一次即可；换主题时颜色变了自然落到新键上，旧键留着无害（几十 KB）。
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use windui::geometry::Color;
+use windui::render::image::Image;
+use windui::ui::image::ImageContent;
+
+macro_rules! icon {
+    ($body:literal) => {
+        concat!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" ",
+            "stroke=\"#000\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">",
+            $body,
+            "</svg>"
+        )
+    };
+}
+
+/// 按名字取 SVG 文本。名字沿用 Lucide 的叫法，`toolbar.toml` 的 `icon` 字段直接写它。
+pub fn svg(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "arrow-left" => icon!("<path d=\"m12 19-7-7 7-7\"/><path d=\"M19 12H5\"/>"),
+        "arrow-right" => icon!("<path d=\"M5 12h14\"/><path d=\"m12 5 7 7-7 7\"/>"),
+        "arrow-up" => icon!("<path d=\"m5 12 7-7 7 7\"/><path d=\"M12 19V5\"/>"),
+        "refresh-cw" => icon!(
+            "<path d=\"M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8\"/><path d=\"M21 3v5h-5\"/>\
+             <path d=\"M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16\"/><path d=\"M8 16H3v5\"/>"
+        ),
+        "home" => icon!(
+            "<path d=\"M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8\"/>\
+             <path d=\"M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z\"/>"
+        ),
+        "star" => icon!(
+            "<path d=\"M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z\"/>"
+        ),
+        "compass" => icon!(
+            "<circle cx=\"12\" cy=\"12\" r=\"10\"/>\
+             <path d=\"m16.24 7.76-2.12 6.36-6.36 2.12 2.12-6.36z\"/>"
+        ),
+        "eye" => icon!(
+            "<path d=\"M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0\"/>\
+             <circle cx=\"12\" cy=\"12\" r=\"3\"/>"
+        ),
+        "eye-off" => icon!(
+            "<path d=\"M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49\"/>\
+             <path d=\"M14.084 14.158a3 3 0 0 1-4.242-4.242\"/>\
+             <path d=\"M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143\"/>\
+             <path d=\"m2 2 20 20\"/>"
+        ),
+        "file-search" => icon!(
+            "<path d=\"M14 2v4a2 2 0 0 0 2 2h4\"/>\
+             <path d=\"M4.268 21a2 2 0 0 0 1.727 1H18a2 2 0 0 0 2-2V7l-5-5H6a2 2 0 0 0-2 2v3\"/>\
+             <path d=\"m9 18-1.5-1.5\"/><circle cx=\"5\" cy=\"14\" r=\"3\"/>"
+        ),
+        "columns-2" => icon!(
+            "<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"/><path d=\"M12 3v18\"/>"
+        ),
+        "square" => icon!("<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"/>"),
+        "panel-left" => icon!(
+            "<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"/><path d=\"M9 3v18\"/>"
+        ),
+        "list-tree" => icon!(
+            "<path d=\"M21 12h-8\"/><path d=\"M21 6H8\"/><path d=\"M21 18h-8\"/>\
+             <path d=\"M3 6v4c0 1.1.9 2 2 2h3\"/><path d=\"M3 10v6c0 1.1.9 2 2 2h3\"/>"
+        ),
+        "terminal" => icon!("<path d=\"m4 17 6-6-6-6\"/><path d=\"M12 19h8\"/>"),
+        "search" => icon!("<path d=\"m21 21-4.34-4.34\"/><circle cx=\"11\" cy=\"11\" r=\"8\"/>"),
+        "settings" => icon!(
+            "<path d=\"M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z\"/>\
+             <circle cx=\"12\" cy=\"12\" r=\"3\"/>"
+        ),
+        "plus" => icon!("<path d=\"M5 12h14\"/><path d=\"M12 5v14\"/>"),
+        "x" => icon!("<path d=\"M18 6 6 18\"/><path d=\"m6 6 12 12\"/>"),
+        "chevron-down" => icon!("<path d=\"m6 9 6 6 6-6\"/>"),
+        "chevron-right" => icon!("<path d=\"m9 18 6-6-6-6\"/>"),
+        "hard-drive" => icon!(
+            "<line x1=\"22\" x2=\"2\" y1=\"12\" y2=\"12\"/>\
+             <path d=\"M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z\"/>\
+             <line x1=\"6\" x2=\"6.01\" y1=\"16\" y2=\"16\"/><line x1=\"10\" x2=\"10.01\" y1=\"16\" y2=\"16\"/>"
+        ),
+        "usb" => icon!(
+            "<circle cx=\"10\" cy=\"7\" r=\"1\"/><circle cx=\"4\" cy=\"20\" r=\"1\"/>\
+             <path d=\"M4.7 19.3 19 5\"/><path d=\"m21 3-3 1 2 2Z\"/><path d=\"M9.26 7.68 5 12l2 5\"/>\
+             <path d=\"m10 14 5 2 3.5-3.5\"/><path d=\"m18 12 1-1 1 1-1 1Z\"/>"
+        ),
+        "network" => icon!(
+            "<rect x=\"16\" y=\"16\" width=\"6\" height=\"6\" rx=\"1\"/><rect x=\"2\" y=\"16\" width=\"6\" height=\"6\" rx=\"1\"/>\
+             <rect x=\"9\" y=\"2\" width=\"6\" height=\"6\" rx=\"1\"/><path d=\"M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3\"/><path d=\"M12 12V8\"/>"
+        ),
+        "disc" => icon!("<circle cx=\"12\" cy=\"12\" r=\"10\"/><circle cx=\"12\" cy=\"12\" r=\"2\"/>"),
+        "memory-stick" => icon!(
+            "<path d=\"M6 19v-3\"/><path d=\"M10 19v-3\"/><path d=\"M14 19v-3\"/><path d=\"M18 19v-3\"/>\
+             <path d=\"M8 11V9\"/><path d=\"M16 11V9\"/><path d=\"M12 11V9\"/>\
+             <path d=\"M2 15h20\"/><path d=\"M2 7a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v1.1a2 2 0 0 0 0 3.837V17a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-5.1a2 2 0 0 0 0-3.837Z\"/>"
+        ),
+        "folder" => icon!(
+            "<path d=\"M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z\"/>"
+        ),
+        "folder-plus" => icon!(
+            "<path d=\"M12 10v6\"/><path d=\"M9 13h6\"/>\
+             <path d=\"M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z\"/>"
+        ),
+        "file" => icon!(
+            "<path d=\"M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z\"/><path d=\"M14 2v4a2 2 0 0 0 2 2h4\"/>"
+        ),
+        "file-plus" => icon!(
+            "<path d=\"M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z\"/><path d=\"M14 2v4a2 2 0 0 0 2 2h4\"/>\
+             <path d=\"M9 15h6\"/><path d=\"M12 18v-6\"/>"
+        ),
+        "copy" => icon!(
+            "<rect width=\"14\" height=\"14\" x=\"8\" y=\"8\" rx=\"2\" ry=\"2\"/>\
+             <path d=\"M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2\"/>"
+        ),
+        "move" => icon!(
+            "<path d=\"M12 2v20\"/><path d=\"m15 19-3 3-3-3\"/><path d=\"m19 9 3 3-3 3\"/>\
+             <path d=\"M2 12h20\"/><path d=\"m5 9-3 3 3 3\"/><path d=\"m9 5 3-3 3 3\"/>"
+        ),
+        "trash" => icon!(
+            "<path d=\"M3 6h18\"/><path d=\"M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6\"/>\
+             <path d=\"M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2\"/>"
+        ),
+        "pencil" => icon!(
+            "<path d=\"M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z\"/>\
+             <path d=\"m15 5 4 4\"/>"
+        ),
+        "archive" => icon!(
+            "<rect width=\"20\" height=\"5\" x=\"2\" y=\"3\" rx=\"1\"/>\
+             <path d=\"M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8\"/><path d=\"M10 12h4\"/>"
+        ),
+        "package-open" => icon!(
+            "<path d=\"M12 22v-9\"/><path d=\"M15.17 2.21a1.67 1.67 0 0 1 1.63 0L21 4.57a1.93 1.93 0 0 1 0 3.36L8.82 14.79a1.655 1.655 0 0 1-1.64 0L3 12.43a1.93 1.93 0 0 1 0-3.36z\"/>\
+             <path d=\"M20 13v3.87a2.06 2.06 0 0 1-1.11 1.83l-6 3.08a1.93 1.93 0 0 1-1.78 0l-6-3.08A2.06 2.06 0 0 1 4 16.87V13\"/>\
+             <path d=\"M21 12.43a1.93 1.93 0 0 0 0-3.36L8.83 2.2a1.64 1.64 0 0 0-1.63 0L3 4.57a1.93 1.93 0 0 0 0 3.36l12.18 6.86a1.636 1.636 0 0 0 1.63 0z\"/>"
+        ),
+        "circle-help" => icon!(
+            "<circle cx=\"12\" cy=\"12\" r=\"10\"/><path d=\"M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3\"/><path d=\"M12 17h.01\"/>"
+        ),
+        "info" => icon!(
+            "<circle cx=\"12\" cy=\"12\" r=\"10\"/><path d=\"M12 16v-4\"/><path d=\"M12 8h.01\"/>"
+        ),
+        "arrow-left-right" => icon!(
+            "<path d=\"M8 3 4 7l4 4\"/><path d=\"M4 7h16\"/><path d=\"m16 21 4-4-4-4\"/><path d=\"M20 17H4\"/>"
+        ),
+        "scissors" => icon!(
+            "<circle cx=\"6\" cy=\"6\" r=\"3\"/><path d=\"M8.12 8.12 12 12\"/><path d=\"M20 4 8.12 15.88\"/>\
+             <circle cx=\"6\" cy=\"18\" r=\"3\"/><path d=\"M14.8 14.8 20 20\"/>"
+        ),
+        "clipboard" => icon!(
+            "<rect width=\"8\" height=\"4\" x=\"8\" y=\"2\" rx=\"1\" ry=\"1\"/>\
+             <path d=\"M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2\"/>"
+        ),
+        "sigma" => icon!("<path d=\"M18 7V5a1 1 0 0 0-1-1H6.5a.5.5 0 0 0-.4.8l4.5 6a2 2 0 0 1 0 2.4l-4.5 6a.5.5 0 0 0 .4.8H17a1 1 0 0 0 1-1v-2\"/>"),
+        "filter" => icon!("<path d=\"M22 3H2l8 9.46V19l4 2v-8.54L22 3z\"/>"),
+        "sun" => icon!(
+            "<circle cx=\"12\" cy=\"12\" r=\"4\"/><path d=\"M12 2v2\"/><path d=\"M12 20v2\"/><path d=\"m4.93 4.93 1.41 1.41\"/>\
+             <path d=\"m17.66 17.66 1.41 1.41\"/><path d=\"M2 12h2\"/><path d=\"M20 12h2\"/><path d=\"m6.34 17.66-1.41 1.41\"/><path d=\"m19.07 4.93-1.41 1.41\"/>"
+        ),
+        "moon" => icon!("<path d=\"M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z\"/>"),
+        _ => return None,
+    })
+}
+
+/// 命令 id → 默认图标名。`toolbar.toml` 没写 `icon` 时按这张表取；没有的命令退回文字按钮。
+pub fn default_icon_for(cmd_id: &str) -> Option<&'static str> {
+    Some(match cmd_id {
+        "back" => "arrow-left",
+        "forward" => "arrow-right",
+        "up" => "arrow-up",
+        "root" => "home",
+        "refresh" => "refresh-cw",
+        "goto" => "compass",
+        "hotdirs.menu" => "star",
+        "toggle_hidden" => "eye-off",
+        "view.quick" => "file-search",
+        "layout.toggle" => "columns-2",
+        "tree.toggle" => "list-tree",
+        "terminal" => "terminal",
+        "help" => "circle-help",
+        "settings" => "settings",
+        "about" => "info",
+        "swap" => "arrow-left-right",
+        "copy" => "copy",
+        "move" => "move",
+        "delete" => "trash",
+        "rename" => "pencil",
+        "mkdir" => "folder-plus",
+        "newfile" => "file-plus",
+        "pack" => "archive",
+        "unpack" => "package-open",
+        "clipboard.copy" => "copy",
+        "clipboard.cut" => "scissors",
+        "clipboard.paste" => "clipboard",
+        "calc_all_sizes" => "sigma",
+        "mark_all" | "unmark_all" => "filter",
+        _ => return None,
+    })
+}
+
+thread_local! {
+    static CACHE: RefCell<HashMap<(String, u32, u32), Rc<Image>>> = RefCell::new(HashMap::new());
+}
+
+/// 自绘控件用：按名字取着好色、光栅到 `px` 逻辑像素边长的位图（缓存）。
+///
+/// `px` 是逻辑边长，位图按 2× 光栅化再由 `draw_image` 缩放，高 DPI 下也够清晰；
+/// 再高的缩放比在这类 16–20 px 的图标上看不出差别。
+pub fn image(name: &str, color: Color, px: u32) -> Option<Rc<Image>> {
+    let packed = u32::from_be_bytes([color.r, color.g, color.b, color.a]);
+    let key = (name.to_string(), packed, px);
+    if let Some(img) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return Some(img);
+    }
+    let src = svg(name)?;
+    let img = Image::from_svg_bytes(src.as_bytes(), Some(px * 2)).ok()?;
+    let img = Rc::new(img.tinted(color));
+    CACHE.with(|c| c.borrow_mut().insert(key, img.clone()));
+    Some(img)
+}
+
+/// 声明式控件（`icon_button_content` 等）用：DPI 感知的 SVG 内容，按 `color` 着色。
+pub fn content(name: &str, color: Color) -> Option<ImageContent> {
+    let src = svg(name)?;
+    Some(ImageContent::from_svg_bytes(src.as_bytes(), None).tint(color))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 默认图标表里的名字都能取到svg() {
+        for id in [
+            "back",
+            "forward",
+            "up",
+            "refresh",
+            "goto",
+            "hotdirs.menu",
+            "toggle_hidden",
+            "view.quick",
+            "layout.toggle",
+            "tree.toggle",
+            "terminal",
+            "help",
+            "settings",
+        ] {
+            let name = default_icon_for(id).unwrap_or_else(|| panic!("{id} 没有默认图标"));
+            assert!(svg(name).is_some(), "{id} → {name} 没有 SVG");
+        }
+    }
+
+    #[test]
+    fn 所有svg都能光栅化() {
+        let names = [
+            "arrow-left",
+            "arrow-right",
+            "arrow-up",
+            "refresh-cw",
+            "home",
+            "star",
+            "compass",
+            "eye",
+            "eye-off",
+            "file-search",
+            "columns-2",
+            "square",
+            "panel-left",
+            "list-tree",
+            "terminal",
+            "search",
+            "settings",
+            "plus",
+            "x",
+            "chevron-down",
+            "chevron-right",
+            "hard-drive",
+            "usb",
+            "network",
+            "disc",
+            "memory-stick",
+            "folder",
+            "folder-plus",
+            "file",
+            "file-plus",
+            "copy",
+            "move",
+            "trash",
+            "pencil",
+            "archive",
+            "package-open",
+            "circle-help",
+            "info",
+            "arrow-left-right",
+            "scissors",
+            "clipboard",
+            "sigma",
+            "filter",
+            "sun",
+            "moon",
+        ];
+        for n in names {
+            let img = Image::from_svg_bytes(svg(n).unwrap().as_bytes(), Some(32));
+            assert!(img.is_ok(), "{n} 光栅化失败");
+        }
+    }
+}

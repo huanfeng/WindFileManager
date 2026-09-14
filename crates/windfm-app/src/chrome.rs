@@ -1,0 +1,806 @@
+//! 外壳：工具栏、驱动器栏、标签条、功能键栏。
+//!
+//! 驱动器栏与标签条是自绘控件：它们的"当前项"随面板路径 / 当前标签每帧变化，用声明式
+//! 按钮做要靠 `host_signal` 整条重建，而自绘只是每帧读一下状态；hover / 当前项的圆角
+//! 底、图标着色也都由一处代码决定，两栏、明暗主题下观感一致。工具栏用 windui 的
+//! `icon_button`（每个按钮要独立的 tooltip，那是节点级能力），开关态靠重建。
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use windui::core::{EventCtx, Widget};
+use windui::event::{CursorShape, Event, MouseButton, PointerKind};
+use windui::geometry::{Color, Point, Rect, Size};
+use windui::prelude::*;
+use windui::render::image::Fit;
+use windui::render::{Canvas, Paint};
+use windui::style::Style;
+use windui::text::{TextEngine, TextStyle};
+
+use windfm_core::Command;
+use windfm_shell::DriveKind;
+
+use crate::app::AppCtx;
+use crate::commands;
+use crate::svg_icons;
+
+/// 悬停底：主题文字色的低 alpha，明暗自适应。
+const HOVER_A: f32 = 0.07;
+const PRESS_A: f32 = 0.12;
+
+// ---------------------------------------------------------------------------
+// 工具栏
+// ---------------------------------------------------------------------------
+
+/// 工具栏：内容来自 `toolbar.toml`（缺省内置一套）。重新加载配置、切主题、按开关类
+/// 命令时整条重建（`AppCtx::refresh_chrome`）——按钮的着色随主题、开关态随状态。
+pub fn toolbar(app: Rc<AppCtx>) -> Element {
+    let items_sig = app.toolbar;
+    Element::row()
+        .width_match()
+        .height(42)
+        .padding_xy(6, 4)
+        .cross(Align::Center)
+        .bg_role(Role::Bg)
+        .child(
+            Element::host_signal(
+                items_sig,
+                move |items: Vec<windfm_core::config::ToolbarItem>| {
+                    let mut row = Element::row().width_match().spacing(2).cross(Align::Center);
+                    for it in items {
+                        row = row.child(toolbar_item(&app, &it));
+                    }
+                    row
+                },
+            )
+            .weight(1.0),
+        )
+}
+
+/// 命令的提示：名字 + 快捷键。
+fn cmd_tip(app: &AppCtx, cmd: Command, label: &str) -> String {
+    let km = app.keymap.borrow();
+    let chords = km.chords_of(cmd);
+    let name = if label.is_empty() { cmd.label() } else { label };
+    if chords.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name}  {}", chords.join(" / "))
+    }
+}
+
+/// 开关类命令当前是否"开着"（图标用强调色）。
+fn toggle_state(app: &AppCtx, cmd: Command) -> Option<bool> {
+    Some(match cmd {
+        Command::ToggleHidden => app.show_hidden.get(),
+        Command::QuickView => app.quick_view.get(),
+        Command::TogglePaneLayout => app.single_layout.get(),
+        Command::ToggleTree => app.show_tree.get(),
+        _ => return None,
+    })
+}
+
+/// 不进 Tab 焦点环的文字小按钮（没有图标的命令 / 工具退回这个）。
+fn text_button(label: &str, tip: &str) -> Element {
+    Element::button(label.to_string())
+        .small()
+        .outline_soft()
+        .neutral()
+        .focusable(false)
+        .tooltip(tip)
+}
+
+/// 图标按钮：30×30 圆角，hover 淡底；开关态开着时图标与淡底用强调色。
+fn icon_button(icon: &str, tip: &str, on: Option<bool>) -> Option<Element> {
+    let th = windui::theme::current();
+    let pal = &th.palette;
+    let color = if on == Some(true) {
+        pal.accent
+    } else {
+        pal.text
+    };
+    let content = svg_icons::content(icon, color)?;
+    let mut b = Element::icon_button_content(content)
+        .size(32, 30)
+        .corner(6.0)
+        .focusable(false)
+        .tooltip(tip);
+    if on == Some(true) {
+        b = b.bg(pal.accent.scale_alpha(0.14));
+    }
+    Some(b)
+}
+
+fn toolbar_item(app: &Rc<AppCtx>, it: &windfm_core::config::ToolbarItem) -> Element {
+    match it.kind.as_str() {
+        "separator" => Element::divider().width(1).height(18).margin_xy(4, 0),
+        "spacer" => Element::flex_spacer(),
+        "tool" => {
+            let app2 = app.clone();
+            let id = it.id.clone();
+            let title = app
+                .config
+                .borrow()
+                .tools
+                .iter()
+                .find(|t| t.id == id)
+                .map(|t| {
+                    if t.title.is_empty() {
+                        t.id.clone()
+                    } else {
+                        t.title.clone()
+                    }
+                })
+                .unwrap_or_else(|| id.clone());
+            let label = if it.label.is_empty() {
+                title.clone()
+            } else {
+                it.label.clone()
+            };
+            let tip = if it.tooltip.is_empty() {
+                title
+            } else {
+                it.tooltip.clone()
+            };
+            let run = move |ctx: &mut EventCtx| {
+                commands::run_tool_by_id(&app2, ctx, &id, app2.active_pane());
+            };
+            match icon_name(&it.icon, None) {
+                Some(icon) => match icon_button(icon, &tip, None) {
+                    Some(b) => b.on_click(run),
+                    None => text_button(&label, &tip).on_click(run),
+                },
+                None => text_button(&label, &tip).on_click(run),
+            }
+        }
+        _ => match Command::from_id(&it.id) {
+            Some(cmd) => {
+                let app2 = app.clone();
+                let tip = if it.tooltip.is_empty() {
+                    cmd_tip(app, cmd, &it.label)
+                } else {
+                    it.tooltip.clone()
+                };
+                let run = move |ctx: &mut EventCtx| {
+                    let pane = app2.active_pane();
+                    commands::dispatch(&app2, ctx, cmd, pane);
+                };
+                let on = toggle_state(app, cmd);
+                match icon_name(&it.icon, Some(&it.id)) {
+                    Some(icon) => match icon_button(icon, &tip, on) {
+                        Some(b) => b.on_click(run),
+                        None => text_button(&it.label, &tip).on_click(run),
+                    },
+                    None => {
+                        let label = if it.label.is_empty() {
+                            cmd.label()
+                        } else {
+                            it.label.as_str()
+                        };
+                        text_button(label, &tip).on_click(run)
+                    }
+                }
+            }
+            None => text_button(&format!("?{}", it.id), "toolbar.toml 里无法识别的命令"),
+        },
+    }
+}
+
+/// 配置里的 `icon` 字段 → 图标名：空串按命令默认表，`none` 强制文字。
+fn icon_name<'a>(field: &'a str, cmd_id: Option<&str>) -> Option<&'a str> {
+    match field.trim() {
+        "none" => None,
+        "" => cmd_id.and_then(svg_icons::default_icon_for),
+        s => Some(s),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 驱动器栏（自绘）
+// ---------------------------------------------------------------------------
+
+const DB_H: i32 = 28;
+const CHIP_H: i32 = 24;
+const CHIP_PAD: i32 = 7;
+const CHIP_GAP: i32 = 3;
+const CHIP_ICON: i32 = 14;
+const DB_FONT: f32 = 12.5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DriveHit {
+    Drive(usize),
+    Menu,
+}
+
+pub struct DriveBar {
+    app: Rc<AppCtx>,
+    pane: usize,
+    hover: Option<DriveHit>,
+    pressed: Option<DriveHit>,
+    hits: RefCell<Vec<(Rect, DriveHit)>>,
+}
+
+impl DriveBar {
+    pub fn new(app: Rc<AppCtx>, pane: usize) -> Self {
+        Self {
+            app,
+            pane,
+            hover: None,
+            pressed: None,
+            hits: RefCell::new(Vec::new()),
+        }
+    }
+
+    pub fn element(app: Rc<AppCtx>, pane: usize) -> Element {
+        let app_v = app.clone();
+        Element::leaf()
+            .widget(DriveBar::new(app, pane))
+            .width_match()
+            .margin_xy(4, 0)
+            .visible_when(move || app_v.config.borrow().show_drive_bar)
+    }
+
+    fn hit_at(&self, pos: Point) -> Option<DriveHit> {
+        self.hits
+            .borrow()
+            .iter()
+            .find(|(r, _)| r.contains(pos))
+            .map(|(_, h)| *h)
+    }
+
+    /// 面板当前路径所在的驱动器（最长前缀匹配）。
+    fn active_drive(&self, drives: &[windfm_shell::Drive]) -> Option<usize> {
+        let path = self.app.pane(self.pane).borrow().path.clone();
+        let p = path.to_string_lossy().to_lowercase().replace('/', "\\");
+        let mut best: Option<(usize, usize)> = None;
+        for (i, d) in drives.iter().enumerate() {
+            let root = d.path.to_string_lossy().to_lowercase().replace('/', "\\");
+            let root_t = root.trim_end_matches('\\');
+            let matches = p == root_t
+                || p.starts_with(&root)
+                || (p.starts_with(root_t) && p[root_t.len()..].starts_with('\\'));
+            if matches && best.is_none_or(|(_, l)| root_t.len() > l) {
+                best = Some((i, root_t.len()));
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+}
+
+fn drive_icon(kind: DriveKind) -> &'static str {
+    match kind {
+        DriveKind::Fixed => "hard-drive",
+        DriveKind::Removable => "usb",
+        DriveKind::Network => "network",
+        DriveKind::Optical => "disc",
+        DriveKind::RamDisk => "memory-stick",
+        DriveKind::Unknown => "hard-drive",
+    }
+}
+
+fn draw_icon(canvas: &mut dyn Canvas, name: &str, color: Color, x: i32, y: i32, px: i32) {
+    if let Some(img) = svg_icons::image(name, color, px as u32) {
+        canvas.draw_image(&img, Rect::new(x, y, px, px), Fit::Contain, 0.0, 1.0);
+    }
+}
+
+fn chip_bg(canvas: &mut dyn Canvas, r: Rect, color: Color, radius: f32) {
+    canvas.fill_round_rect(
+        r.x as f32,
+        r.y as f32,
+        r.w as f32,
+        r.h as f32,
+        radius,
+        &Paint::fill(color),
+    );
+}
+
+impl Widget for DriveBar {
+    fn measure(&self, avail: Size, _style: &Style, _text: &mut dyn TextEngine) -> Size {
+        Size::new(avail.w, DB_H)
+    }
+
+    fn paint(
+        &self,
+        bounds: Rect,
+        _content: Rect,
+        _focused: bool,
+        _enabled: bool,
+        canvas: &mut dyn Canvas,
+        _style: &Style,
+    ) {
+        let th = windui::theme::current();
+        let pal = &th.palette;
+        let drives = self.app.drives.borrow();
+        let active = self.active_drive(&drives);
+        let ts = TextStyle::new(DB_FONT);
+        let mut bold = TextStyle::new(DB_FONT);
+        bold.weight = 600;
+
+        // 菜单按钮固定在最右
+        let menu_r = Rect::new(
+            bounds.right() - CHIP_H,
+            bounds.y + (DB_H - CHIP_H) / 2,
+            CHIP_H,
+            CHIP_H,
+        );
+        let avail = menu_r.x - bounds.x - CHIP_GAP;
+
+        // 先量"带卷标"的总宽，放得下就显示卷标，否则只显示盘符
+        let short_w: Vec<i32> = drives
+            .iter()
+            .map(|d| canvas.measure_text(&d.short, &bold).w)
+            .collect();
+        let label_w: Vec<i32> = drives
+            .iter()
+            .map(|d| {
+                if d.label.is_empty() {
+                    0
+                } else {
+                    canvas.measure_text(&d.label, &ts).w + 5
+                }
+            })
+            .collect();
+        let width_of = |i: usize, with_label: bool| -> i32 {
+            CHIP_PAD * 2 + CHIP_ICON + 4 + short_w[i] + if with_label { label_w[i] } else { 0 }
+        };
+        let total_with: i32 = (0..drives.len())
+            .map(|i| width_of(i, true) + CHIP_GAP)
+            .sum();
+        let with_label = total_with <= avail;
+
+        let mut hits = Vec::with_capacity(drives.len() + 1);
+        let mut x = bounds.x;
+        let y = bounds.y + (DB_H - CHIP_H) / 2;
+        for (i, d) in drives.iter().enumerate() {
+            let w = width_of(i, with_label);
+            if x + w > menu_r.x {
+                break;
+            }
+            let r = Rect::new(x, y, w, CHIP_H);
+            let is_active = active == Some(i);
+            let hit = DriveHit::Drive(i);
+            let hovered = self.hover == Some(hit);
+            let pressed = self.pressed == Some(hit);
+            if is_active {
+                chip_bg(
+                    canvas,
+                    r,
+                    pal.accent.scale_alpha(if hovered { 0.22 } else { 0.15 }),
+                    6.0,
+                );
+            } else if pressed {
+                chip_bg(canvas, r, pal.text.scale_alpha(PRESS_A), 6.0);
+            } else if hovered {
+                chip_bg(canvas, r, pal.text.scale_alpha(HOVER_A), 6.0);
+            }
+            let fg = if is_active { pal.accent } else { pal.text };
+            let icon_c = if is_active {
+                pal.accent
+            } else {
+                pal.text_muted
+            };
+            let mut cx = x + CHIP_PAD;
+            draw_icon(
+                canvas,
+                drive_icon(d.kind),
+                icon_c,
+                cx,
+                y + (CHIP_H - CHIP_ICON) / 2,
+                CHIP_ICON,
+            );
+            cx += CHIP_ICON + 4;
+            let tr = Rect::new(cx, y, short_w[i], CHIP_H);
+            canvas.draw_text(&d.short, tr, fg, Align::Start, &bold);
+            cx += short_w[i];
+            if with_label && !d.label.is_empty() {
+                let lr = Rect::new(cx + 5, y, label_w[i], CHIP_H);
+                canvas.draw_text(
+                    &d.label,
+                    lr,
+                    if is_active {
+                        pal.accent
+                    } else {
+                        pal.text_muted
+                    },
+                    Align::Start,
+                    &ts,
+                );
+            }
+            hits.push((r, hit));
+            x += w + CHIP_GAP;
+        }
+        // 右侧：驱动器菜单
+        let mh = self.hover == Some(DriveHit::Menu);
+        if self.pressed == Some(DriveHit::Menu) {
+            chip_bg(canvas, menu_r, pal.text.scale_alpha(PRESS_A), 6.0);
+        } else if mh {
+            chip_bg(canvas, menu_r, pal.text.scale_alpha(HOVER_A), 6.0);
+        }
+        draw_icon(
+            canvas,
+            "chevron-down",
+            pal.text_muted,
+            menu_r.x + (CHIP_H - CHIP_ICON) / 2,
+            menu_r.y + (CHIP_H - CHIP_ICON) / 2,
+            CHIP_ICON,
+        );
+        hits.push((menu_r, DriveHit::Menu));
+        *self.hits.borrow_mut() = hits;
+    }
+
+    fn on_event(&mut self, ctx: &mut EventCtx, ev: &Event) -> bool {
+        let Event::Pointer(p) = ev else {
+            return false;
+        };
+        match p.kind {
+            PointerKind::Move | PointerKind::Enter => {
+                let h = self.hit_at(p.pos);
+                if h != self.hover {
+                    self.hover = h;
+                    ctx.mark_dirty();
+                }
+                true
+            }
+            PointerKind::Leave => {
+                if self.hover.is_some() {
+                    self.hover = None;
+                    ctx.mark_dirty();
+                }
+                true
+            }
+            PointerKind::Down if p.button == MouseButton::Left => {
+                self.pressed = self.hit_at(p.pos);
+                ctx.capture();
+                ctx.mark_dirty();
+                true
+            }
+            PointerKind::Up if p.button == MouseButton::Left => {
+                ctx.release_capture();
+                let pressed = self.pressed.take();
+                ctx.mark_dirty();
+                let hit = self.hit_at(p.pos);
+                if pressed.is_some() && hit == pressed {
+                    let idx = self.pane;
+                    self.app.active.set(idx);
+                    match hit {
+                        Some(DriveHit::Drive(i)) => {
+                            let path = self.app.drives.borrow().get(i).map(|d| d.path.clone());
+                            if let Some(path) = path {
+                                self.app.navigate(idx, path, None, true);
+                            }
+                        }
+                        Some(DriveHit::Menu) => {
+                            commands::dispatch(&self.app, ctx, Command::DriveMenu, idx);
+                        }
+                        None => {}
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn cursor(&self) -> CursorShape {
+        if self.hover.is_some() {
+            CursorShape::Hand
+        } else {
+            CursorShape::Arrow
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 标签条（自绘）
+// ---------------------------------------------------------------------------
+
+const TS_H: i32 = 30;
+const TAB_H: i32 = 26;
+const TAB_PAD: i32 = 10;
+const TAB_GAP: i32 = 2;
+const TAB_CLOSE: i32 = 16;
+const TAB_FONT: f32 = 12.5;
+const TAB_MAX_W: i32 = 180;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabHit {
+    Tab(usize),
+    Close(usize),
+    New,
+}
+
+pub struct TabStrip {
+    app: Rc<AppCtx>,
+    pane: usize,
+    hover: Option<TabHit>,
+    pressed: Option<TabHit>,
+    hits: RefCell<Vec<(Rect, TabHit)>>,
+    /// 上次 paint 时的标签数，用于判定"只有一个标签时不显示"——由外层 `visible_when` 决定，这里只记账。
+    count: Cell<usize>,
+}
+
+impl TabStrip {
+    pub fn new(app: Rc<AppCtx>, pane: usize) -> Self {
+        Self {
+            app,
+            pane,
+            hover: None,
+            pressed: None,
+            hits: RefCell::new(Vec::new()),
+            count: Cell::new(0),
+        }
+    }
+
+    /// 只有一个标签时整条隐藏（TC 的默认行为）。
+    pub fn element(app: Rc<AppCtx>, pane: usize) -> Element {
+        let labels = app.tab_labels[pane];
+        Element::leaf()
+            .widget(TabStrip::new(app, pane))
+            .width_match()
+            .margin_xy(4, 0)
+            .visible_when(move || labels.with(|v| v.first().map(|l| l.len() > 1).unwrap_or(false)))
+    }
+
+    fn hit_at(&self, pos: Point) -> Option<TabHit> {
+        // 关闭钮压在标签之上：先找它
+        let hits = self.hits.borrow();
+        hits.iter()
+            .filter(|(_, h)| matches!(h, TabHit::Close(_)))
+            .chain(hits.iter().filter(|(_, h)| !matches!(h, TabHit::Close(_))))
+            .find(|(r, _)| r.contains(pos))
+            .map(|(_, h)| *h)
+    }
+}
+
+impl Widget for TabStrip {
+    fn measure(&self, avail: Size, _style: &Style, _text: &mut dyn TextEngine) -> Size {
+        Size::new(avail.w, TS_H)
+    }
+
+    fn paint(
+        &self,
+        bounds: Rect,
+        _content: Rect,
+        _focused: bool,
+        _enabled: bool,
+        canvas: &mut dyn Canvas,
+        _style: &Style,
+    ) {
+        let th = windui::theme::current();
+        let pal = &th.palette;
+        let labels: Vec<crate::app::TabLabel> =
+            self.app.tab_labels[self.pane].with(|v| v.first().cloned().unwrap_or_default());
+        self.count.set(labels.len());
+        let ts = TextStyle::new(TAB_FONT);
+        let mut bold = TextStyle::new(TAB_FONT);
+        bold.weight = 600;
+        let y = bounds.y + (TS_H - TAB_H) / 2;
+        let new_r = Rect::new(bounds.right() - TAB_H, y, TAB_H, TAB_H);
+        let avail = new_r.x - bounds.x - TAB_GAP;
+
+        // 每个标签：文字 + 内边距 + 关闭钮位（活动或悬停时才画，但宽度恒占，标签不抖）
+        let widths: Vec<i32> = labels
+            .iter()
+            .map(|l| {
+                let style = if l.active { &bold } else { &ts };
+                (canvas.measure_text(&l.title, style).w + TAB_PAD * 2 + TAB_CLOSE + 4)
+                    .min(TAB_MAX_W)
+            })
+            .collect();
+        let total: i32 = widths.iter().map(|w| w + TAB_GAP).sum();
+        // 放不下就等比压缩到可用宽
+        let scale = if total > avail && total > 0 {
+            avail as f32 / total as f32
+        } else {
+            1.0
+        };
+
+        let mut hits = Vec::with_capacity(labels.len() * 2 + 1);
+        let mut x = bounds.x;
+        for (i, l) in labels.iter().enumerate() {
+            let w = ((widths[i] as f32) * scale) as i32;
+            let r = Rect::new(x, y, w, TAB_H);
+            let hit = TabHit::Tab(i);
+            let hovered = matches!(self.hover, Some(TabHit::Tab(k) | TabHit::Close(k)) if k == i);
+            if l.active {
+                chip_bg(canvas, r, pal.surface, 6.0);
+                canvas.stroke_round_rect(
+                    r.x as f32 + 0.5,
+                    r.y as f32 + 0.5,
+                    r.w as f32 - 1.0,
+                    r.h as f32 - 1.0,
+                    6.0,
+                    1.0,
+                    &Paint::fill(pal.border),
+                );
+            } else if self.pressed == Some(hit) {
+                chip_bg(canvas, r, pal.text.scale_alpha(PRESS_A), 6.0);
+            } else if hovered {
+                chip_bg(canvas, r, pal.text.scale_alpha(HOVER_A), 6.0);
+            }
+            let show_close = l.active || hovered;
+            let text_w = (w - TAB_PAD * 2 - if show_close { TAB_CLOSE + 4 } else { 0 }).max(0);
+            let tr = Rect::new(x + TAB_PAD, y, text_w, TAB_H);
+            canvas.save();
+            canvas.clip_rect(tr);
+            canvas.draw_text(
+                &l.title,
+                Rect::new(tr.x, tr.y, 1 << 15, tr.h),
+                if l.active { pal.text } else { pal.text_muted },
+                Align::Start,
+                if l.active { &bold } else { &ts },
+            );
+            canvas.restore();
+            if show_close {
+                let cr = Rect::new(
+                    x + w - TAB_PAD - TAB_CLOSE + 2,
+                    y + (TAB_H - TAB_CLOSE) / 2,
+                    TAB_CLOSE,
+                    TAB_CLOSE,
+                );
+                let close_hover = self.hover == Some(TabHit::Close(i));
+                if close_hover {
+                    chip_bg(canvas, cr, pal.text.scale_alpha(0.12), 4.0);
+                }
+                draw_icon(
+                    canvas,
+                    "x",
+                    if close_hover {
+                        pal.text
+                    } else {
+                        pal.text_muted
+                    },
+                    cr.x + 2,
+                    cr.y + 2,
+                    TAB_CLOSE - 4,
+                );
+                hits.push((cr, TabHit::Close(i)));
+            }
+            hits.push((r, hit));
+            x += w + TAB_GAP;
+        }
+        // 新建标签
+        let nh = self.hover == Some(TabHit::New);
+        if self.pressed == Some(TabHit::New) {
+            chip_bg(canvas, new_r, pal.text.scale_alpha(PRESS_A), 6.0);
+        } else if nh {
+            chip_bg(canvas, new_r, pal.text.scale_alpha(HOVER_A), 6.0);
+        }
+        draw_icon(
+            canvas,
+            "plus",
+            pal.text_muted,
+            new_r.x + (TAB_H - 14) / 2,
+            new_r.y + (TAB_H - 14) / 2,
+            14,
+        );
+        hits.push((new_r, TabHit::New));
+        *self.hits.borrow_mut() = hits;
+    }
+
+    fn on_event(&mut self, ctx: &mut EventCtx, ev: &Event) -> bool {
+        let Event::Pointer(p) = ev else {
+            return false;
+        };
+        match p.kind {
+            PointerKind::Move | PointerKind::Enter => {
+                let h = self.hit_at(p.pos);
+                if h != self.hover {
+                    self.hover = h;
+                    ctx.mark_dirty();
+                }
+                true
+            }
+            PointerKind::Leave => {
+                if self.hover.is_some() {
+                    self.hover = None;
+                    ctx.mark_dirty();
+                }
+                true
+            }
+            PointerKind::Down
+                if p.button == MouseButton::Left || p.button == MouseButton::Middle =>
+            {
+                self.pressed = self.hit_at(p.pos);
+                ctx.capture();
+                ctx.mark_dirty();
+                true
+            }
+            PointerKind::Up if p.button == MouseButton::Left || p.button == MouseButton::Middle => {
+                ctx.release_capture();
+                let pressed = self.pressed.take();
+                ctx.mark_dirty();
+                let hit = self.hit_at(p.pos);
+                if pressed.is_none() || hit != pressed {
+                    return true;
+                }
+                let idx = self.pane;
+                match hit {
+                    // 中键点标签 = 关闭它（浏览器习惯）
+                    Some(TabHit::Tab(k)) if p.button == MouseButton::Middle => {
+                        self.app.switch_tab(idx, k);
+                        self.app.close_tab(idx);
+                    }
+                    Some(TabHit::Tab(k)) => self.app.switch_tab(idx, k),
+                    Some(TabHit::Close(k)) => {
+                        self.app.switch_tab(idx, k);
+                        self.app.close_tab(idx);
+                    }
+                    Some(TabHit::New) => self.app.new_tab(idx, None),
+                    None => {}
+                }
+                ctx.mark_dirty_all();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn cursor(&self) -> CursorShape {
+        if self.hover.is_some() {
+            CursorShape::Hand
+        } else {
+            CursorShape::Arrow
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 功能键栏
+// ---------------------------------------------------------------------------
+
+/// 底部功能键栏：键名徽标 + 动作名的可点击条目，等分整行。可在设置里关掉。
+pub fn fkey_bar(app: Rc<AppCtx>) -> Element {
+    let items = [
+        ("F2", "重命名", Command::Rename),
+        ("F3", "查看", Command::View),
+        ("F4", "编辑", Command::Edit),
+        ("F5", "复制", Command::Copy),
+        ("F6", "移动", Command::Move),
+        ("F7", "新建目录", Command::MkDir),
+        ("F8", "删除", Command::Delete),
+        ("Alt+F4", "退出", Command::Quit),
+    ];
+    let app_v = app.clone();
+    let mut row = Element::row()
+        .width_match()
+        .height(34)
+        .padding_xy(6, 4)
+        .spacing(4)
+        .cross(Align::Center)
+        .bg_role(Role::Bg)
+        .border_edges(Edges::TOP)
+        .visible_when(move || app_v.config.borrow().show_fkey_bar);
+    for (key, label, cmd) in items {
+        let app2 = app.clone();
+        row = row.child(
+            Element::row()
+                .weight(1.0)
+                .height(26)
+                .spacing(6)
+                .cross(Align::Center)
+                .corner(6.0)
+                .clickable()
+                .focusable(false)
+                .on_click(move |ctx| {
+                    let pane = app2.active_pane();
+                    commands::dispatch(&app2, ctx, cmd, pane);
+                })
+                .child(Element::flex_spacer())
+                .child(
+                    Element::label(key)
+                        .font_size(11.0)
+                        .font_weight(600)
+                        .fg_role(Role::TextMuted)
+                        .bg_role(Role::Surface)
+                        .border_role(Role::Divider, 1)
+                        .corner(4.0)
+                        .padding_xy(5, 1),
+                )
+                .child(Element::label(label).font_size(12.5))
+                .child(Element::flex_spacer()),
+        );
+    }
+    row
+}

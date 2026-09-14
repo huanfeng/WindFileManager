@@ -347,6 +347,8 @@ pub struct AppCtx {
     /// 系统菜单关掉之后待执行的动作。
     pub pending_ui: RefCell<Option<PendingUi>>,
     pub settings: crate::settings::SettingsUi,
+    /// 宿主的主题句柄：设置里改明暗 / 强调色时热切换。`main` 建好窗口后放进来。
+    pub theme: RefCell<Option<ThemeHandle>>,
 }
 
 impl AppCtx {
@@ -451,6 +453,7 @@ impl AppCtx {
             pane_nodes: [Cell::new(None), Cell::new(None)],
             pending_ui: RefCell::new(None),
             settings: crate::settings::SettingsUi::new(),
+            theme: RefCell::new(None),
         });
         for i in 0..2 {
             let p = app.panes[i].borrow().path.clone();
@@ -773,11 +776,28 @@ impl AppCtx {
             Err(e) => notes.push(e),
         }
         self.toolbar.set(vec![load_toolbar(&self.config_dir)]);
+        self.apply_theme();
         if notes.is_empty() {
             "配置已重新加载".to_string()
         } else {
             notes.join("；")
         }
+    }
+
+    /// 重建随状态着色的外壳（工具栏图标的开关态、着色随主题）。工具栏是 `host_signal`
+    /// 整条建的，重设一次同样的配置就是一次重建。
+    pub fn refresh_chrome(&self) {
+        let items = self.toolbar.get();
+        self.toolbar.set(items);
+    }
+
+    /// 按当前配置热切换主题（明暗 + 强调色），并重建按主题着色的外壳。
+    pub fn apply_theme(&self) {
+        let t = crate::theme::build(&self.config.borrow());
+        if let Some(h) = self.theme.borrow().as_ref() {
+            h.set(t);
+        }
+        self.refresh_chrome();
     }
 
     /// 冲突窗口被 Esc / 标题栏 × 关掉而没按按钮时，工作线程还在等回信：替用户回一个

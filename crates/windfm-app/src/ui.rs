@@ -13,6 +13,7 @@ use windfm_core::Command;
 use windfm_ops::Decision;
 
 use crate::app::{AppCtx, ConfirmKind, InputKind};
+use crate::chrome;
 use crate::commands;
 use crate::menubar;
 use crate::panel::{Body, Header};
@@ -95,10 +96,10 @@ pub fn build(app: Rc<AppCtx>) -> Element {
         .fill()
         .bg_role(Role::Bg)
         .child(menubar::menu_bar(app.clone()))
-        .child(toolbar(app.clone()))
+        .child(chrome::toolbar(app.clone()))
         .child(workspace.weight(1.0))
         .child(job_bar(app.clone()))
-        .child(fkey_bar(app.clone()));
+        .child(chrome::fkey_bar(app.clone()));
 
     // 对话框不再是主窗里的浮层：都是独立的模态窗口（见下面的 open_*），能拖到主窗外。
     main
@@ -108,105 +109,10 @@ pub fn build(app: Rc<AppCtx>) -> Element {
 fn tool_button(label: &str, tip: &str) -> Element {
     Element::button(label.to_string())
         .small()
-        .outline()
+        .outline_soft()
         .neutral()
         .focusable(false)
         .tooltip(tip)
-}
-
-fn cmd_button(app: &Rc<AppCtx>, label: &str, cmd: Command) -> Element {
-    let app2 = app.clone();
-    let tip = {
-        let km = app.keymap.borrow();
-        let chords = km.chords_of(cmd);
-        if chords.is_empty() {
-            cmd.label().to_string()
-        } else {
-            format!("{}  {}", cmd.label(), chords.join(" / "))
-        }
-    };
-    tool_button(label, &tip).on_click(move |ctx| {
-        let pane = app2.active_pane();
-        commands::dispatch(&app2, ctx, cmd, pane);
-    })
-}
-
-/// 工具栏：内容来自 `toolbar.toml`（缺省内置一套），重新加载配置时整条重建。
-fn toolbar(app: Rc<AppCtx>) -> Element {
-    let items_sig = app.toolbar;
-    Element::row()
-        .width_match()
-        .height(38)
-        .padding_xy(8, 4)
-        .cross(Align::Center)
-        .bg_role(Role::Surface)
-        .border_edges(Edges::BOTTOM)
-        .child(
-            Element::host_signal(
-                items_sig,
-                move |items: Vec<windfm_core::config::ToolbarItem>| {
-                    let mut row = Element::row().width_match().spacing(4).cross(Align::Center);
-                    for it in items {
-                        row = row.child(toolbar_item(&app, &it));
-                    }
-                    row
-                },
-            )
-            .weight(1.0),
-        )
-}
-
-fn toolbar_item(app: &Rc<AppCtx>, it: &windfm_core::config::ToolbarItem) -> Element {
-    match it.kind.as_str() {
-        "separator" => Element::divider().width(1).height(20),
-        "spacer" => Element::flex_spacer(),
-        "tool" => {
-            let app2 = app.clone();
-            let id = it.id.clone();
-            let title = app
-                .config
-                .borrow()
-                .tools
-                .iter()
-                .find(|t| t.id == id)
-                .map(|t| {
-                    if t.title.is_empty() {
-                        t.id.clone()
-                    } else {
-                        t.title.clone()
-                    }
-                })
-                .unwrap_or_else(|| id.clone());
-            let label = if it.label.is_empty() {
-                title.clone()
-            } else {
-                it.label.clone()
-            };
-            let tip = if it.tooltip.is_empty() {
-                title
-            } else {
-                it.tooltip.clone()
-            };
-            tool_button(&label, &tip).on_click(move |ctx| {
-                commands::run_tool_by_id(&app2, ctx, &id, app2.active_pane());
-            })
-        }
-        _ => match Command::from_id(&it.id) {
-            Some(cmd) => {
-                let label = if it.label.is_empty() {
-                    cmd.label()
-                } else {
-                    it.label.as_str()
-                };
-                let mut b = cmd_button(app, label, cmd);
-                if !it.tooltip.is_empty() {
-                    b = b.tooltip(it.tooltip.clone());
-                }
-                b
-            }
-            None => tool_button(&format!("?{}", it.id), "toolbar.toml 里无法识别的命令"),
-        },
-    }
 }
 
 fn pane_area(app: Rc<AppCtx>, idx: usize) -> Element {
@@ -252,17 +158,21 @@ fn pane_column(app: Rc<AppCtx>, idx: usize) -> Element {
     let app_drop = app.clone();
     Element::col()
         .fill()
-        .spacing(0)
+        .spacing(2)
         .on_drop_files(move |ctx, paths| commands::drop_external(&app_drop, ctx, idx, paths))
-        .child(drive_bar(app.clone(), idx))
+        .child(chrome::DriveBar::element(app.clone(), idx))
         .child(address)
-        .child(tab_strip(app.clone(), idx))
+        .child(chrome::TabStrip::element(app.clone(), idx))
         .child(
+            // 面板本体：一块圆角的表面卡片，边线用最淡的分隔色——两栏之间靠留白与卡片
+            // 边界区分，不再画深色框线。
             Element::col()
                 .fill()
                 .weight(1.0)
                 .margin_xy(4, 0)
-                .border_role(Role::Border, 1)
+                .bg_role(Role::Surface)
+                .border_role(Role::Divider, 1)
+                .corner(6.0)
                 .child(header)
                 .child(body),
         )
@@ -270,81 +180,10 @@ fn pane_column(app: Rc<AppCtx>, idx: usize) -> Element {
             Element::label_signal(status)
                 .width_match()
                 .height(22)
-                .padding_xy(8, 0)
+                .padding_xy(10, 0)
                 .font_size(12.0)
                 .fg_role(Role::TextMuted),
         )
-}
-
-/// 标签条：只有一个标签时隐藏（TC 的默认行为）。点标签切换，"+" 新开，"×" 关当前。
-fn tab_strip(app: Rc<AppCtx>, idx: usize) -> Element {
-    let labels = app.tab_labels[idx];
-    let app_row = app.clone();
-    let app_new = app.clone();
-    let app_close = app.clone();
-    Element::row()
-        .width_match()
-        .height(28)
-        .padding_xy(4, 2)
-        .spacing(2)
-        .cross(Align::Center)
-        .visible_when(move || labels.with(|v| v.first().map(|l| l.len() > 1).unwrap_or(false)))
-        .child(
-            Element::host_signal(labels, move |list: Vec<crate::app::TabLabel>| {
-                let mut row = Element::row().spacing(2).cross(Align::Center);
-                for (k, l) in list.into_iter().enumerate() {
-                    let app2 = app_row.clone();
-                    let mut b = Element::button(l.title)
-                        .small()
-                        .focusable(false)
-                        .on_click(move |_ctx| app2.switch_tab(idx, k));
-                    b = if l.active {
-                        b.outline()
-                    } else {
-                        b.outline_soft().neutral()
-                    };
-                    row = row.child(b);
-                }
-                row
-            })
-            .weight(1.0),
-        )
-        .child(tool_button("+", "新建标签（Ctrl+T）").on_click(move |_| app_new.new_tab(idx, None)))
-        .child(tool_button("×", "关闭标签（Ctrl+W）").on_click(move |_| app_close.close_tab(idx)))
-}
-
-fn drive_bar(app: Rc<AppCtx>, idx: usize) -> Element {
-    let mut row = Element::row()
-        .width_match()
-        .height(30)
-        .padding_xy(4, 3)
-        .spacing(3)
-        .cross(Align::Center);
-    let drives = app.drives.borrow().clone();
-    for d in drives {
-        let app2 = app.clone();
-        let path = d.path.clone();
-        let tip = if d.total > 0 {
-            format!(
-                "{}  可用 {} / {}",
-                d.display(),
-                windfm_core::format::human_size(d.free),
-                windfm_core::format::human_size(d.total)
-            )
-        } else {
-            d.display()
-        };
-        row = row.child(tool_button(&d.short, &tip).on_click(move |_ctx| {
-            app2.navigate(idx, path.clone(), None, true);
-        }));
-    }
-    let app3 = app.clone();
-    row = row
-        .child(Element::flex_spacer())
-        .child(tool_button("▾", "选择驱动器").on_click(move |ctx| {
-            commands::dispatch(&app3, ctx, Command::DriveMenu, idx);
-        }));
-    row
 }
 
 fn job_bar(app: Rc<AppCtx>) -> Element {
@@ -383,43 +222,6 @@ fn job_bar(app: Rc<AppCtx>) -> Element {
                 app2.engine.cancel(id);
             }
         }))
-}
-
-fn fkey_bar(app: Rc<AppCtx>) -> Element {
-    let items = [
-        ("F2 重命名", Command::Rename),
-        ("F3 查看", Command::View),
-        ("F4 编辑", Command::Edit),
-        ("F5 复制", Command::Copy),
-        ("F6 移动", Command::Move),
-        ("F7 新建目录", Command::MkDir),
-        ("F8 删除", Command::Delete),
-        ("Alt+F4 退出", Command::Quit),
-    ];
-    let mut row = Element::row()
-        .width_match()
-        .height(34)
-        .padding_xy(6, 4)
-        .spacing(4)
-        .cross(Align::Center)
-        .bg_role(Role::Surface)
-        .border_edges(Edges::TOP);
-    for (label, cmd) in items {
-        let app2 = app.clone();
-        row = row.child(
-            Element::button(label)
-                .small()
-                .outline()
-                .neutral()
-                .focusable(false)
-                .weight(1.0)
-                .on_click(move |ctx| {
-                    let pane = app2.active_pane();
-                    commands::dispatch(&app2, ctx, cmd, pane);
-                }),
-        );
-    }
-    row
 }
 
 // ── 对话框：独立的模态窗口 ─────────────────────────────────────────────────

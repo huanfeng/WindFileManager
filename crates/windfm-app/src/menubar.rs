@@ -333,12 +333,14 @@ impl windui::core::Widget for Breadcrumb {
         use windui::text::TextStyle;
         let th = windui::theme::current();
         let pal = &th.palette;
+        // 地址栏是一块圆角淡底；活动栏描一圈强调色细边——一眼看出命令落到哪一栏。
+        let is_active = self.app.active.get() == self.idx;
         canvas.fill_round_rect(
             bounds.x as f32,
             bounds.y as f32,
             bounds.w as f32,
             bounds.h as f32,
-            th.metrics.corner_sm,
+            th.metrics.corner_md,
             &Paint::fill(pal.surface),
         );
         canvas.stroke_round_rect(
@@ -346,9 +348,13 @@ impl windui::core::Widget for Breadcrumb {
             bounds.y as f32 + 0.5,
             bounds.w as f32 - 1.0,
             bounds.h as f32 - 1.0,
-            th.metrics.corner_sm,
+            th.metrics.corner_md,
             1.0,
-            &Paint::fill(pal.border),
+            &Paint::fill(if is_active {
+                pal.accent.scale_alpha(0.75)
+            } else {
+                pal.divider
+            }),
         );
         let path = self.app.pane(self.idx).borrow().path.clone();
         let crumbs = crumbs_of(&path);

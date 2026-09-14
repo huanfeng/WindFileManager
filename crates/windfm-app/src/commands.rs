@@ -96,6 +96,7 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
         Command::TogglePaneLayout => {
             let v = !app.single_layout.get();
             app.single_layout.set(v);
+            app.refresh_chrome();
             ctx.mark_layout_dirty();
             ctx.mark_dirty_all();
         }
@@ -433,6 +434,7 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
             let on = !app.quick_view.get();
             app.quick_view.set(on);
             crate::preview::refresh(app);
+            app.refresh_chrome();
             ctx.mark_layout_dirty();
             ctx.mark_dirty_all();
         }
@@ -464,6 +466,7 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
             let v = !app.show_hidden.get();
             app.show_hidden.set(v);
             app.refresh_both();
+            app.refresh_chrome();
             ctx.toast(if v {
                 "显示隐藏文件"
             } else {
@@ -495,6 +498,7 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
         Command::ToggleTree => {
             let v = !app.show_tree.get();
             app.show_tree.set(v);
+            app.refresh_chrome();
             ctx.mark_layout_dirty();
         }
         Command::Settings => app.settings.open(app, ctx),

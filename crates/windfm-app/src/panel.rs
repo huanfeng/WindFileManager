@@ -167,16 +167,27 @@ fn text_style() -> TextStyle<'static> {
 /// 挤出行高。这里给它一个远宽于单元格的排版矩形（对齐端贴着单元格边）让它永远排成
 /// 一行，再用裁剪矩形挡住溢出；超宽的先按字符二分找能放下的前缀。
 fn draw_cell_text(canvas: &mut dyn Canvas, cell: Rect, text: &str, color: Color, align: Align) {
+    draw_cell_text_styled(canvas, cell, text, color, align, &text_style());
+}
+
+/// 同 [`draw_cell_text`]，字体样式由调用方给（表头用小半号字）。
+fn draw_cell_text_styled(
+    canvas: &mut dyn Canvas,
+    cell: Rect,
+    text: &str,
+    color: Color,
+    align: Align,
+    ts: &TextStyle<'_>,
+) {
     if text.is_empty() || cell.w <= 0 {
         return;
     }
     let inner = Rect::new(cell.x + PAD, cell.y, (cell.w - PAD * 2).max(0), cell.h);
-    let ts = text_style();
     let shown;
-    let text = if canvas.measure_text(text, &ts).w <= inner.w {
+    let text = if canvas.measure_text(text, ts).w <= inner.w {
         text
     } else {
-        shown = ellipsize(text, inner.w, |s| canvas.measure_text(s, &ts).w);
+        shown = ellipsize(text, inner.w, |s| canvas.measure_text(s, ts).w);
         shown.as_str()
     };
     const WIDE: i32 = 1 << 16;
@@ -186,7 +197,7 @@ fn draw_cell_text(canvas: &mut dyn Canvas, cell: Rect, text: &str, color: Color,
     };
     canvas.save();
     canvas.clip_rect(inner);
-    canvas.draw_text(text, line, color, align, &ts);
+    canvas.draw_text(text, line, color, align, ts);
     canvas.restore();
 }
 
@@ -224,6 +235,8 @@ pub struct Header {
     on_border: Cell<bool>,
     /// 按下时落在哪一列（松开时若没拖动就切排序）。
     pressed_col: Option<usize>,
+    /// 指针悬停的列（淡底提示"可点击排序"）。
+    hover_col: Cell<Option<usize>>,
 }
 
 impl Header {
@@ -234,6 +247,7 @@ impl Header {
             drag: None,
             on_border: Cell::new(false),
             pressed_col: None,
+            hover_col: Cell::new(None),
         }
     }
 
@@ -280,37 +294,64 @@ impl Widget for Header {
     ) {
         let th = windui::theme::current();
         let pal = &th.palette;
-        canvas.fill_rect(
-            bounds.x as f32,
-            bounds.y as f32,
-            bounds.w as f32,
-            bounds.h as f32,
-            &Paint::fill(pal.surface_alt),
-        );
+        // 表头不铺底色：与正文同一块表面，只靠底边分隔线和淡字区分。
         let p = self.app.pane(self.pane).borrow();
         let rects = column_rects(&p.columns, bounds.x, bounds.w);
-        for (id, x, w) in rects {
+        let hover_col = self.hover_col.get();
+        let mut ts = text_style();
+        ts.size = FONT - 0.5;
+        for (i, (id, x, w)) in rects.iter().enumerate() {
+            let (id, x, w) = (*id, *x, *w);
             let cell = Rect::new(x, bounds.y, w, bounds.h);
-            let mut title = id.title().to_string();
-            if p.sort.key == id.sort_key() {
-                title.push(' ');
-                title.push(match p.sort.order {
-                    SortOrder::Asc => '▲',
-                    SortOrder::Desc => '▼',
-                });
+            let sorted = p.sort.key == id.sort_key();
+            if hover_col == Some(i) && self.drag.is_none() {
+                canvas.fill_round_rect(
+                    (cell.x + 2) as f32,
+                    (cell.y + 3) as f32,
+                    (cell.w - 4) as f32,
+                    (cell.h - 6) as f32,
+                    4.0,
+                    &Paint::fill(pal.text.scale_alpha(0.06)),
+                );
             }
             let align = if id.right_aligned() {
                 Align::End
             } else {
                 Align::Start
             };
-            draw_cell_text(canvas, cell, &title, pal.text_muted, align);
+            // 排序列：文字用正文色、右侧留出箭头位；其余列淡字。
+            let color = if sorted { pal.text } else { pal.text_muted };
+            let arrow_w = if sorted { 14 } else { 0 };
+            let text_cell = Rect::new(cell.x, cell.y, cell.w - arrow_w, cell.h);
+            draw_cell_text_styled(canvas, text_cell, id.title(), color, align, &ts);
+            if sorted {
+                // 箭头贴着文字末尾（左对齐列）或贴右边（右对齐列）
+                let tw = canvas.measure_text(id.title(), &ts).w;
+                let ax = if align == Align::End {
+                    cell.right() - PAD - 10
+                } else {
+                    (cell.x + PAD + tw + 4).min(cell.right() - PAD - 10)
+                };
+                let cy = cell.y + cell.h / 2;
+                let up = p.sort.order == SortOrder::Asc;
+                let (y0, y1) = if up {
+                    (cy + 2, cy - 2)
+                } else {
+                    (cy - 2, cy + 2)
+                };
+                let pts = [
+                    (ax as f32, y0 as f32),
+                    ((ax + 4) as f32, y1 as f32),
+                    ((ax + 8) as f32, y0 as f32),
+                ];
+                canvas.draw_polyline(&pts, 1.5, &Paint::fill(pal.accent));
+            }
             if id != ColumnId::Name {
                 canvas.fill_rect(
                     x as f32,
-                    (bounds.y + 5) as f32,
+                    (bounds.y + 7) as f32,
                     1.0,
-                    (bounds.h - 10) as f32,
+                    (bounds.h - 14) as f32,
                     &Paint::fill(pal.divider),
                 );
             }
@@ -347,6 +388,15 @@ impl Widget for Header {
                 if on != self.on_border.get() {
                     self.on_border.set(on);
                 }
+                let col = if on {
+                    None
+                } else {
+                    self.col_at(bounds, p.pos.x)
+                };
+                if col != self.hover_col.get() {
+                    self.hover_col.set(col);
+                    ctx.mark_dirty();
+                }
                 true
             }
             PointerKind::Down if p.button == MouseButton::Left => {
@@ -381,6 +431,10 @@ impl Widget for Header {
             }
             PointerKind::Leave => {
                 self.on_border.set(false);
+                if self.hover_col.get().is_some() {
+                    self.hover_col.set(None);
+                    ctx.mark_dirty();
+                }
                 true
             }
             _ => false,
@@ -1086,12 +1140,14 @@ impl Widget for Body {
         let last = (((cull.bottom() - bounds.y) / ROW_H) as usize + 1).min(n);
         let cols = column_rects(&p.columns, bounds.x, bounds.w);
         let has_ext_col = p.columns.iter().any(|c| c.id == ColumnId::Ext);
-        let (date_fmt, size_fmt) = {
+        let (date_fmt, size_fmt, zebra) = {
             let c = self.app.config.borrow();
-            (c.date_format.clone(), c.size_format)
+            (c.date_format.clone(), c.size_format, c.zebra)
         };
         let cursor_row = p.sel.cursor;
         let mut icons = self.app.icons.borrow_mut();
+        // 高亮底缩进两边、圆角——现代列表的"胶囊行"，而不是通栏色块；斑马纹仍通栏。
+        let inset = |r: Rect| Rect::new(r.x + 3, r.y + 1, r.w - 6, r.h - 2);
 
         for i in first..last {
             let e: &Entry = &p.entries[i];
@@ -1099,40 +1155,52 @@ impl Widget for Body {
             let row = Rect::new(bounds.x, y, bounds.w, ROW_H);
             let marked = p.sel.is_marked(&e.name);
             let is_cursor = i == cursor_row;
-            // 底色：斑马纹 → 悬停 → 标记 → 光标
-            let mut bg: Option<Color> = if i % 2 == 1 {
-                Some(pal.surface_alt.scale_alpha(0.55))
-            } else {
-                None
-            };
-            if self.hover == Some(i) {
-                bg = Some(pal.surface_alt);
-            }
-            if marked {
-                bg = Some(pal.accent.scale_alpha(0.16));
-            }
-            if is_cursor && focused {
-                bg = Some(pal.accent.scale_alpha(if marked { 0.30 } else { 0.22 }));
-            }
-            if let Some(c) = bg {
+            if zebra && i % 2 == 1 {
                 canvas.fill_rect(
                     row.x as f32,
                     row.y as f32,
                     row.w as f32,
                     row.h as f32,
+                    &Paint::fill(pal.surface_alt.scale_alpha(0.45)),
+                );
+            }
+            // 高亮：悬停 → 标记 → 光标（聚焦栏用强调色，非聚焦栏用中性淡底）
+            let mut bg: Option<Color> = None;
+            if self.hover == Some(i) {
+                bg = Some(pal.text.scale_alpha(0.06));
+            }
+            if marked {
+                bg = Some(pal.accent.scale_alpha(0.16));
+            }
+            if is_cursor {
+                bg = Some(if focused {
+                    pal.accent.scale_alpha(if marked { 0.30 } else { 0.20 })
+                } else if marked {
+                    pal.accent.scale_alpha(0.16)
+                } else {
+                    pal.text.scale_alpha(0.08)
+                });
+            }
+            let hi = inset(row);
+            if let Some(c) = bg {
+                canvas.fill_round_rect(
+                    hi.x as f32,
+                    hi.y as f32,
+                    hi.w as f32,
+                    hi.h as f32,
+                    4.0,
                     &Paint::fill(c),
                 );
             }
-            if is_cursor {
-                let c = if focused { pal.accent } else { pal.border };
+            if is_cursor && focused {
                 canvas.stroke_round_rect(
-                    row.x as f32 + 0.5,
-                    row.y as f32 + 0.5,
-                    row.w as f32 - 1.0,
-                    row.h as f32 - 1.0,
-                    2.0,
+                    hi.x as f32 + 0.5,
+                    hi.y as f32 + 0.5,
+                    hi.w as f32 - 1.0,
+                    hi.h as f32 - 1.0,
+                    4.0,
                     1.0,
-                    &Paint::fill(c),
+                    &Paint::fill(pal.accent.scale_alpha(0.9)),
                 );
             }
             let fg = if marked {
