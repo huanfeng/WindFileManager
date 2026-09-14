@@ -97,6 +97,8 @@ const MENUS: &[MenuDef] = &[
     (
         "配置",
         &[
+            Some(Command::Settings),
+            None,
             Some(Command::EditConfig),
             Some(Command::EditKeymap),
             Some(Command::EditHotDirs),

@@ -11,7 +11,7 @@ use windfm_core::format::human_size;
 use windfm_core::{Command, EntryKind, HotDir};
 use windfm_ops::{Decision, JobKind, JobSpec};
 
-use crate::app::{PendingUi, AppCtx, ConfirmKind, InputKind};
+use crate::app::{AppCtx, ConfirmKind, InputKind, PendingUi};
 
 /// 执行命令。返回是否消费了触发它的按键（`SwitchPane` 刻意返回 false，让宿主的
 /// Tab 焦点导航把焦点真正移到另一栏）。
@@ -487,6 +487,7 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
         Command::Quit => ctx.request_close(),
         Command::Help => app.dialogs.help_show.set(true),
         Command::About => app.dialogs.about_show.set(true),
+        Command::Settings => app.settings.open(app),
         Command::OpenConfigDir => {
             let _ = std::fs::create_dir_all(&app.config_dir);
             if let Err(e) = windfm_shell::open_default(&app.config_dir) {
@@ -657,9 +658,19 @@ const X_WINDFM_MENU: u32 = 9;
 
 /// 右键 / 菜单键：按配置弹系统原生菜单或 WindFM 自己的菜单。
 /// `background` = 点在空白处（目录级菜单）。
-pub fn open_context_menu(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize, pos: Point, background: bool) {
+pub fn open_context_menu(
+    app: &Rc<AppCtx>,
+    ctx: &mut EventCtx,
+    pane: usize,
+    pos: Point,
+    background: bool,
+) {
     let dir = app.pane(pane).borrow().path.clone();
-    let use_shell = app.config.borrow().context_menu.eq_ignore_ascii_case("shell")
+    let use_shell = app
+        .config
+        .borrow()
+        .context_menu
+        .eq_ignore_ascii_case("shell")
         && windfm_vfs::split_archive_path(&dir).is_none();
     let hwnd = windui::platform::native_window_handle();
     let (Some(hwnd), true) = (hwnd, use_shell) else {

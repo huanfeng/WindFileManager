@@ -9,6 +9,7 @@ mod keys;
 mod menubar;
 mod panel;
 mod preview;
+mod settings;
 mod ui;
 mod watch;
 

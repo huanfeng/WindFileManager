@@ -1,0 +1,240 @@
+//! 设置对话框：把 `config.toml` 与 `keymap.toml` 里最常改的开关搬到界面上。
+//!
+//! 打开时从当前配置填信号，确定时写回文件再走 `reload_config`——文件仍是唯一的真相，
+//! 界面只是编辑器，手改 TOML 与这里改互不打架。工具、工具栏、常用目录这些列表型
+//! 配置仍走文件（菜单栏「配置」里能直接打开）。
+
+use std::rc::Rc;
+
+use windui::core::EventCtx;
+use windui::prelude::*;
+
+use windfm_core::config::{load_toml, save_toml, KeymapConfig, SelectionMode};
+use windfm_core::keymap::Profile;
+
+use crate::app::AppCtx;
+
+const RENDERERS: [&str; 2] = ["auto", "software"];
+const PROFILES: [Profile; 3] = [Profile::Hybrid, Profile::Tc, Profile::Explorer];
+
+/// 对话框绑定的信号，全是 `Copy` 句柄。
+pub struct SettingsUi {
+    pub show: Signal<bool>,
+    tab: Signal<usize>,
+    sel_mode: Signal<usize>,
+    ctx_menu: Signal<usize>,
+    show_hidden: Signal<bool>,
+    dirs_first: Signal<bool>,
+    confirm_delete: Signal<bool>,
+    confirm_copy: Signal<bool>,
+    right_delay: Signal<String>,
+    date_format: Signal<String>,
+    viewer: Signal<String>,
+    editor: Signal<String>,
+    terminal: Signal<String>,
+    renderer: Signal<usize>,
+    profile: Signal<usize>,
+}
+
+impl SettingsUi {
+    pub fn new() -> Self {
+        Self {
+            show: signal(false),
+            tab: signal(0),
+            sel_mode: signal(0),
+            ctx_menu: signal(0),
+            show_hidden: signal(false),
+            dirs_first: signal(true),
+            confirm_delete: signal(true),
+            confirm_copy: signal(true),
+            right_delay: signal(String::new()),
+            date_format: signal(String::new()),
+            viewer: signal(String::new()),
+            editor: signal(String::new()),
+            terminal: signal(String::new()),
+            renderer: signal(0),
+            profile: signal(0),
+        }
+    }
+
+    /// 用当前配置填表并打开。
+    pub fn open(&self, app: &AppCtx) {
+        let c = app.config.borrow();
+        self.sel_mode
+            .set(matches!(c.selection_mode, SelectionMode::Explorer) as usize);
+        self.ctx_menu
+            .set(c.context_menu.eq_ignore_ascii_case("windfm") as usize);
+        self.show_hidden.set(c.show_hidden);
+        self.dirs_first.set(c.dirs_first);
+        self.confirm_delete.set(c.confirm_delete);
+        self.confirm_copy.set(c.confirm_copy);
+        self.right_delay.set(c.right_menu_delay_ms.to_string());
+        self.date_format.set(c.date_format.clone());
+        self.viewer.set(c.viewer.clone());
+        self.editor.set(c.editor.clone());
+        self.terminal.set(c.terminal.clone());
+        self.renderer.set(
+            RENDERERS
+                .iter()
+                .position(|r| r.eq_ignore_ascii_case(&c.renderer))
+                .unwrap_or(0),
+        );
+        drop(c);
+        let kc: KeymapConfig = load_toml(&app.config_dir.join("keymap.toml")).unwrap_or_default();
+        self.profile
+            .set(PROFILES.iter().position(|p| *p == kc.profile).unwrap_or(0));
+        self.show.set(true);
+    }
+
+    /// 确定：写回两个文件、重新加载、把运行期状态同步过去。
+    pub fn apply(&self, app: &Rc<AppCtx>, ctx: &mut EventCtx) {
+        self.show.set(false);
+        let mut cfg = app.config.borrow().clone();
+        let old_renderer = cfg.renderer.clone();
+        cfg.selection_mode = if self.sel_mode.get() == 1 {
+            SelectionMode::Explorer
+        } else {
+            SelectionMode::Tc
+        };
+        cfg.context_menu = if self.ctx_menu.get() == 1 {
+            "windfm".into()
+        } else {
+            "shell".into()
+        };
+        cfg.show_hidden = self.show_hidden.get();
+        cfg.dirs_first = self.dirs_first.get();
+        cfg.confirm_delete = self.confirm_delete.get();
+        cfg.confirm_copy = self.confirm_copy.get();
+        if let Ok(ms) = self.right_delay.get().trim().parse::<u64>() {
+            cfg.right_menu_delay_ms = ms;
+        }
+        let fmt = self.date_format.get().trim().to_string();
+        if !fmt.is_empty() {
+            cfg.date_format = fmt;
+        }
+        cfg.viewer = self.viewer.get().trim().to_string();
+        cfg.editor = self.editor.get().trim().to_string();
+        cfg.terminal = self.terminal.get().trim().to_string();
+        cfg.renderer = RENDERERS[self.renderer.get().min(1)].to_string();
+
+        let _ = std::fs::create_dir_all(&app.config_dir);
+        if let Err(e) = save_toml(&app.config_dir.join("config.toml"), &cfg) {
+            ctx.toast_err(format!("保存 config.toml 失败: {e}"));
+            return;
+        }
+        let km_path = app.config_dir.join("keymap.toml");
+        let mut kc: KeymapConfig = load_toml(&km_path).unwrap_or_default();
+        let profile = PROFILES[self.profile.get().min(2)];
+        if kc.profile != profile {
+            kc.profile = profile;
+            if let Err(e) = save_toml(&km_path, &kc) {
+                ctx.toast_err(format!("保存 keymap.toml 失败: {e}"));
+                return;
+            }
+        }
+        let note = app.reload_config();
+        // 运行期状态跟着配置走
+        app.show_hidden.set(cfg.show_hidden);
+        for i in 0..2 {
+            app.pane(i).borrow_mut().sort.dirs_first = cfg.dirs_first;
+        }
+        app.refresh_both();
+        ctx.mark_layout_dirty();
+        if !old_renderer.eq_ignore_ascii_case(&cfg.renderer) {
+            ctx.toast("渲染后端的改动下次启动生效");
+        } else {
+            ctx.toast_ok(note);
+        }
+    }
+}
+
+fn row(label: &str, control: Element) -> Element {
+    Element::row()
+        .width_match()
+        .spacing(10)
+        .cross(Align::Center)
+        .child(Element::label(label.to_string()).width(120))
+        .child(control.weight(1.0))
+}
+
+pub fn settings_dialog(app: Rc<AppCtx>) -> Element {
+    let s = &app.settings;
+    let show = s.show;
+    let general = Element::col()
+        .width_match()
+        .spacing(10)
+        .child(row(
+            "鼠标模式",
+            Element::segmented(vec!["TC（右键标记）", "资源管理器（左键选中）"], s.sel_mode),
+        ))
+        .child(row(
+            "右键菜单",
+            Element::segmented(vec!["系统菜单", "WindFM 菜单"], s.ctx_menu),
+        ))
+        .child(row(
+            "右键按住阈值",
+            Element::text_input(s.right_delay, "毫秒，TC 模式下超过它弹菜单而不是标记"),
+        ))
+        .child(row("键位档", {
+            Element::segmented(vec!["混合", "TC", "资源管理器"], s.profile)
+        }))
+        .child(Element::checkbox("显示隐藏 / 系统文件", s.show_hidden))
+        .child(Element::checkbox("目录始终排在文件前", s.dirs_first))
+        .child(Element::checkbox("删除前确认", s.confirm_delete))
+        .child(Element::checkbox("复制 / 移动前确认目标", s.confirm_copy))
+        .child(row(
+            "日期格式",
+            Element::text_input(s.date_format, "%Y-%m-%d %H:%M"),
+        ));
+    let programs = Element::col()
+        .width_match()
+        .spacing(10)
+        .child(
+            Element::label("留空用系统默认程序。命令行里可带参数，路径含空格请加引号。")
+                .width_match()
+                .fg_role(Role::TextMuted),
+        )
+        .child(row("F3 查看器", Element::text_input(s.viewer, "")))
+        .child(row("F4 编辑器", Element::text_input(s.editor, "")))
+        .child(row("F9 终端", Element::text_input(s.terminal, "")))
+        .child(row(
+            "渲染后端",
+            Element::segmented(vec!["自动（GPU 优先）", "软件光栅"], s.renderer),
+        ))
+        .child(
+            Element::label("外部工具、工具栏、常用目录仍在 TOML 里编辑（菜单栏「配置」）。")
+                .width_match()
+                .fg_role(Role::TextMuted),
+        );
+    let body = Element::tabs(s.tab, vec![("常规", general), ("程序与外观", programs)])
+        .width_match()
+        .height(400);
+    let app_ok = app.clone();
+    let footer = Element::row()
+        .width_match()
+        .spacing(8)
+        .child(Element::flex_spacer())
+        .child(
+            Element::button("取消")
+                .small()
+                .outline()
+                .neutral()
+                .on_click(move |_| show.set(false)),
+        )
+        .child(
+            Element::button("保存")
+                .small()
+                .on_click(move |ctx| app_ok.settings.apply(&app_ok, ctx)),
+        );
+    let col = Element::col()
+        .width(560)
+        .padding(20)
+        .spacing(12)
+        .bg_role(Role::Surface)
+        .border_role(Role::Border, 1)
+        .corner(10.0)
+        .child(Element::label("设置").font_size(15.0).width_match())
+        .child(body)
+        .child(footer);
+    Element::dialog(show, col)
+}

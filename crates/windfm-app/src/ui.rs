@@ -68,6 +68,7 @@ pub fn build(app: Rc<AppCtx>) -> Element {
         .child(confirm_dialog(app.clone()))
         .child(conflict_dialog(app.clone()))
         .child(help_dialog(app.clone()))
+        .child(crate::settings::settings_dialog(app.clone()))
         .child(about_dialog(app))
 }
 

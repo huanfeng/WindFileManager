@@ -48,10 +48,10 @@ pub fn show_shell_menu(
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
-        DefSubclassProc, IContextMenu, IContextMenu2, IContextMenu3, IShellFolder, ILFindLastID,
-        ILFree, RemoveWindowSubclass, SHBindToObject, SHBindToParent, SHParseDisplayName,
-        SetWindowSubclass, CMF_EXPLORE, CMF_NORMAL, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX,
-        CMIC_MASK_PTINVOKE,
+        DefSubclassProc, IContextMenu, IContextMenu2, IContextMenu3, ILFindLastID, ILFree,
+        IShellFolder, RemoveWindowSubclass, SHBindToObject, SHBindToParent, SHParseDisplayName,
+        SetWindowSubclass, CMF_EXPLORE, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFO,
+        CMINVOKECOMMANDINFOEX,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreatePopupMenu, DestroyMenu, InsertMenuW, TrackPopupMenuEx, MF_BYPOSITION, MF_SEPARATOR,
@@ -138,8 +138,8 @@ pub fn show_shell_menu(
         let pidls: Vec<Pidl> = items.iter().map(|p| parse(p)).collect::<Result<_, _>>()?;
         let menu: IContextMenu = if pidls.is_empty() {
             let dir_pidl = parse(dir)?;
-            let folder: IShellFolder =
-                SHBindToObject(None::<&IShellFolder>, dir_pidl.0, None).map_err(|e| e.to_string())?;
+            let folder: IShellFolder = SHBindToObject(None::<&IShellFolder>, dir_pidl.0, None)
+                .map_err(|e| e.to_string())?;
             folder.CreateViewObject(hwnd).map_err(|e| e.to_string())?
         } else {
             let mut last: *mut ITEMIDLIST = std::ptr::null_mut();
@@ -176,11 +176,18 @@ pub fn show_shell_menu(
                 index += 1;
             }
             if !extra.is_empty() {
-                InsertMenuW(hmenu, index, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null())
-                    .map_err(|e| e.to_string())?;
+                InsertMenuW(
+                    hmenu,
+                    index,
+                    MF_BYPOSITION | MF_SEPARATOR,
+                    0,
+                    PCWSTR::null(),
+                )
+                .map_err(|e| e.to_string())?;
                 index += 1;
             }
-            let hr = menu.QueryContextMenu(hmenu, index, 1, CUSTOM_BASE - 1, CMF_NORMAL | CMF_EXPLORE);
+            let hr =
+                menu.QueryContextMenu(hmenu, index, 1, CUSTOM_BASE - 1, CMF_NORMAL | CMF_EXPLORE);
             if hr.is_err() {
                 return Err(format!("QueryContextMenu 失败: {hr}"));
             }

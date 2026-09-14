@@ -293,6 +293,7 @@ pub struct AppCtx {
     pub pane_nodes: [Cell<Option<windui::core::NodeId>>; 2],
     /// 系统菜单关掉之后待执行的动作。
     pub pending_ui: RefCell<Option<PendingUi>>,
+    pub settings: crate::settings::SettingsUi,
 }
 
 impl AppCtx {
@@ -382,6 +383,7 @@ impl AppCtx {
             drag: RefCell::new(None),
             pane_nodes: [Cell::new(None), Cell::new(None)],
             pending_ui: RefCell::new(None),
+            settings: crate::settings::SettingsUi::new(),
         });
         for i in 0..2 {
             let p = app.panes[i].borrow().path.clone();
