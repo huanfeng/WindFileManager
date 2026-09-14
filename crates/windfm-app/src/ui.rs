@@ -131,7 +131,9 @@ fn preview_column(app: Rc<AppCtx>) -> Element {
         .bg_role(Role::Surface)
         .border_role(Role::Border, 1)
         .child(
-            Element::list_signal(app.preview, |_p| 0usize, preview::build)
+            // host_signal 是普通列容器：`list_signal` 是滚动容器，按无限高测子元素，
+            // 预览正文的 `fill` 会塌成 0 高（只剩标题一行）。
+            Element::host_signal(app.preview, preview::build)
                 .fill()
                 .weight(1.0),
         )

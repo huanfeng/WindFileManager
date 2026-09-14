@@ -1,22 +1,24 @@
 # WindFM
 
 基于自研跨平台 GUI 库 [windui](../wind-ui-rust) 的双栏文件管理器：吸收 Total Commander 的
-主要优点（双栏、键盘优先、标记与光标分离、右键标记、F 功能键），界面更现代，也可切成
-资源管理器式的单栏。纯 Rust，无运行时，release 单文件约 2.3 MB。
+主要优点（双栏、键盘优先、标记与光标分离、右键标记、F 功能键），界面按现代桌面应用
+重做（图标工具栏、圆角胶囊行、明暗主题与强调色），也可切成资源管理器式的单栏。
+纯 Rust，无运行时，release 单文件。
 
 <p align="center">
-  <img src="docs/images/dual-pane.png" width="880" alt="双栏：系统图标、列排序、标记与光标">
+  <img src="docs/images/dual-pane.png" width="880" alt="双栏：图标工具栏、驱动器芯片、系统图标、列排序、标记与光标">
 </p>
 
 <p align="center">
-  <img src="docs/images/quick-view.png" width="880" alt="Ctrl+Q 快速预览：另一栏显示光标文件">
+  <img src="docs/images/dark.png" width="880" alt="深色主题 + 青色强调色">
 </p>
 
 ## 当前能力（第一个可用版本）
 
 | 类别 | 已有 |
 |------|------|
-| 面板 | 双栏 / 单栏切换、可拖分栏、驱动器栏、地址栏、状态行（已选 / 总数 / 容量 / 卷剩余空间） |
+| 面板 | 双栏 / 单栏切换、可拖分栏、驱动器栏（圆角芯片、当前盘高亮、按类型图标、窄窗自动收起卷标）、面包屑地址栏（活动栏描强调色）、胶囊标签条（中键关闭）、状态行（已选 / 总数 / 容量 / 卷剩余空间） |
+| 外观 | 图标工具栏（内嵌 SVG，随主题着色，开关态用强调色）、明暗主题（跟随系统 / 浅 / 深）、七个强调色预设或任意 `#RRGGBB`、斑马纹、驱动器栏 / 功能键栏可隐藏；设置里改完立即生效 |
 | 列表 | 名称 / 扩展名 / 大小 / 修改时间四列，每格一行、放不下加省略号；大小按量级自动挑单位（`1.5 KB` / `360.7 MB`），也可固定为字节 / KB / MB；表头点击排序、拖边界改宽、右键显隐列，系统文件图标（后台线程取、到了再补上，列表不等它），自然序排序，目录优先；读目录、查卷容量、建目录监视全在后台线程，慢盘上界面不卡 |
 | 选择 | TC 语义：光标与标记独立。Insert / Space / Shift+方向 / 小键盘 `+ - *` / Ctrl+A / Ctrl+点击 / Shift+点击；TC 模式右键即标记、右键拖动连续标记、按住弹菜单；可切资源管理器模式 |
 | 导航 | Enter / Backspace（进目录光标落在 `..`，退回来落在刚离开的子目录上）/ Alt+← →（历史带回离开时的光标）/ Alt+F1 F2 驱动器菜单 / Ctrl+D 常用目录（可增删）/ Ctrl+L 跳转（支持 `~`、`%VAR%`、相对路径）/ Alt+↓ 历史 / 直接打字快速搜索 |
@@ -87,13 +89,27 @@ args = "%P"          # %P 源目录 %T 目标目录 %N 光标文件名 %F 光标
 # toolbar.toml —— kind: command | tool | separator | spacer
 [[items]]
 kind = "command"
-id = "back"
-label = "←"
+id = "back"            # 图标按命令默认表取（back → arrow-left）
+label = "后退"         # 有图标时文字只进提示
 
 [[items]]
 kind = "tool"
 id = "vscode"
+icon = "terminal"      # 内置图标名（Lucide 命名）；写 none 强制文字按钮
 ```
+
+## 外观
+
+```toml
+# config.toml
+theme = "system"       # system | light | dark
+accent = ""            # 空 = 主题默认蓝；或 "#0E9AA7" 这样的 #RRGGBB
+zebra = true           # 列表隔行淡底
+show_drive_bar = true
+show_fkey_bar = true   # 底部 F2…F8 功能键栏
+```
+
+设置对话框（配置 → 设置… → 外观）有同样的开关，保存即热切换主题。
 
 ## 结构
 
@@ -113,6 +129,15 @@ crates/
 
 Windows 已验证。macOS 代码路径已写但未在真机验证（系统图标尚未实现，显示通用图标）。
 Linux 随 windui 后续支持。
+
+release 单文件约 4.4 MB（`opt-level = 3` + fat LTO；改回 `"z"` 可压到 2.3 MB 左右，代价是
+排序与自绘列表这类纯 CPU 路径慢一截）。
+
+## 恢复
+
+2026-09-14 硬盘损坏丢失了整个工作区与 git 历史。现在的源码是按 Claude Code 会话记录里的
+写入 / 编辑 / 补丁调用顺序回放重建的，回放缺的几处按记录中的补丁原文手工补齐，全部测试
+与离屏截图核过后才继续开发。自此仓库托管在 GitHub 私有仓库，每完成一个阶段就推送。
 
 ## 许可证
 

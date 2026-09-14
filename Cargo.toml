@@ -30,8 +30,10 @@ windows = "0.62"
 opt-level = 1
 
 [profile.release]
-opt-level = "z"
-lto = true
+# 文件管理器的热点是排序、自绘列表与图标解码，都是纯 CPU 路径；`z` 省下的一两 MB
+# 换不来这里的手感，用 3 + fat LTO。体积仍靠 strip 与单 codegen unit 压着。
+opt-level = 3
+lto = "fat"
 codegen-units = 1
 strip = true
 # 与 cargo 默认同值，显式写出是为钉住前提：windui 开着 objc2 的 catch-all，靠它把 macOS 的

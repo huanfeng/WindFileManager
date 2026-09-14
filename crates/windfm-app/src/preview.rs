@@ -184,19 +184,39 @@ pub fn build(p: Preview) -> Element {
                         .font_size(th.metrics.font_sm),
                 );
             }
+            // 一行一个 label：多行 label 在滚动容器里量出的高度与实际绘制对不上（内容被
+            // 推到中间、末尾裁掉），逐行的高度是确定的，滚动条也才准。行数封顶，
+            // 24 KB 的文本头最多也就几百行，超出的部分本来就在"只显示前 24 KB"之外。
+            const MAX_LINES: usize = 600;
+            let mut lines = Element::col().width_match().padding(8).spacing(0);
+            for (n, line) in body.lines().enumerate() {
+                if n >= MAX_LINES {
+                    lines = lines.child(
+                        Element::label("…")
+                            .fg_role(Role::TextMuted)
+                            .font_family(mono)
+                            .font_size(12.5),
+                    );
+                    break;
+                }
+                // 空行也要占一行高，给个空格撑住
+                let text = if line.is_empty() { " " } else { line };
+                lines = lines.child(
+                    Element::label(text.to_string())
+                        .width_match()
+                        .max_lines(1)
+                        .font_family(mono)
+                        .font_size(12.5),
+                );
+            }
             col.child(
                 Element::scroll()
                     .fill()
                     .weight(1.0)
                     .bg_role(Role::Surface)
-                    .border_role(Role::Border, 1)
-                    .child(
-                        Element::label(body)
-                            .width_match()
-                            .padding(8)
-                            .font_family(mono)
-                            .font_size(12.5),
-                    ),
+                    .border_role(Role::Divider, 1)
+                    .corner(6.0)
+                    .child(lines),
             )
         }
         Preview::Image { title, path } => Element::col()

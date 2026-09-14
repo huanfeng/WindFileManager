@@ -66,17 +66,21 @@ impl SortSpec {
 /// 自然序比较：大小写不敏感，连续数字按数值比较（`file2` < `file10`）。
 /// 数值相等时短的在前（`01` < `1`？不——按位数少的在前，`1` < `01`），
 /// 全部相等时回退到区分大小写的字节序以保证全序。
+///
+/// 整个比较不分配：数字段用字节下标切出 `&str` 子串。排一个十万条目的目录要做上百万次
+/// 比较，每次比较分配两个 String 的版本在这种目录上能差出几十毫秒。
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let mut ai = a.chars().peekable();
-    let mut bi = b.chars().peekable();
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0usize, 0usize);
     loop {
-        match (ai.peek().copied(), bi.peek().copied()) {
+        match (a[i..].chars().next(), b[j..].chars().next()) {
             (None, None) => break,
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
             (Some(ca), Some(cb)) if ca.is_ascii_digit() && cb.is_ascii_digit() => {
-                let na = take_digits(&mut ai);
-                let nb = take_digits(&mut bi);
+                let ea = digits_end(ab, i);
+                let eb = digits_end(bb, j);
+                let (na, nb) = (&a[i..ea], &b[j..eb]);
                 // 去掉前导零后按长度再按字典序比较，等价于比数值且不受位数上限约束。
                 let ta = na.trim_start_matches('0');
                 let tb = nb.trim_start_matches('0');
@@ -89,6 +93,8 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
                 if ord != Ordering::Equal {
                     return ord;
                 }
+                i = ea;
+                j = eb;
             }
             (Some(ca), Some(cb)) => {
                 let la = fold(ca);
@@ -96,25 +102,21 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
                 if la != lb {
                     return la.cmp(&lb);
                 }
-                ai.next();
-                bi.next();
+                i += ca.len_utf8();
+                j += cb.len_utf8();
             }
         }
     }
     a.cmp(b)
 }
 
-fn take_digits(it: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
-    let mut s = String::new();
-    while let Some(c) = it.peek() {
-        if c.is_ascii_digit() {
-            s.push(*c);
-            it.next();
-        } else {
-            break;
-        }
+/// 从 `from` 起连续 ASCII 数字的结束下标。
+fn digits_end(s: &[u8], from: usize) -> usize {
+    let mut k = from;
+    while k < s.len() && s[k].is_ascii_digit() {
+        k += 1;
     }
-    s
+    k
 }
 
 /// 大小写折叠：ASCII 走小写；其他字符按 `to_lowercase` 首个字符（够用且不分配）。
@@ -213,6 +215,11 @@ mod tests {
         assert_eq!(natural_cmp("1", "01"), Ordering::Less);
         assert_eq!(natural_cmp("abc", "abc"), Ordering::Equal);
         assert_eq!(natural_cmp("v1.10", "v1.9"), Ordering::Greater);
+        // 多字节字符与数字混排：字节下标切数字段不能切到字符中间
+        assert_eq!(natural_cmp("文件9", "文件10"), Ordering::Less);
+        assert_eq!(natural_cmp("Ärger2", "ärger10"), Ordering::Less);
+        assert_eq!(natural_cmp("a007b", "a7b"), Ordering::Greater);
+        assert_eq!(natural_cmp("a7b", "a07c"), Ordering::Less);
     }
 
     #[test]

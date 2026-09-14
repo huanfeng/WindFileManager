@@ -252,6 +252,78 @@ mod tests {
     }
 
     /// 组合 provider：整棵树复制进 zip（打包）、冲突覆盖、再从包里移出、包内自底向上删除。
+    /// 组合 provider：复制 / 移动 / 删除 **zip 文件本身**必须按文件走——拖一个 zip 到
+    /// 另一栏曾经得到一个同名目录（包被展开），移动还会把源包逐条掏空。
+    #[test]
+    fn 压缩包文件本身按文件复制移动删除() {
+        use std::io::Write as _;
+        let d = temp("zipfile");
+        let z = d.join("a.zip");
+        {
+            let f = fs::File::create(&z).unwrap();
+            let mut w = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("src/main.rs", opts).unwrap();
+            w.write_all(b"fn main() {}").unwrap();
+            w.finish().unwrap();
+        }
+        let raw = fs::read(&z).unwrap();
+        fs::create_dir(d.join("out")).unwrap();
+        fs::create_dir(d.join("moved")).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let e = Engine::new(windfm_vfs::composite(), move |ev| {
+            let _ = tx.send(ev);
+        });
+
+        // 复制：目标是同名文件、字节一致，不是目录
+        e.submit(JobSpec {
+            kind: JobKind::Copy,
+            sources: vec![z.clone()],
+            dest_dir: Some(d.join("out")),
+        });
+        let (_, n, errs) = drain(&rx, |_| (Decision::Skip, false));
+        assert_eq!(n, 0, "{errs:?}");
+        let copied = d.join("out/a.zip");
+        assert!(copied.is_file(), "复制 zip 得到的应是文件，不是目录");
+        assert_eq!(fs::read(&copied).unwrap(), raw);
+
+        // 覆盖同名 zip：仍是文件替换
+        fs::write(&z, b"PK\x05\x06junk").unwrap();
+        e.submit(JobSpec {
+            kind: JobKind::Copy,
+            sources: vec![z.clone()],
+            dest_dir: Some(d.join("out")),
+        });
+        let (_, n, errs) = drain(&rx, |_| (Decision::Overwrite, true));
+        assert_eq!(n, 0, "{errs:?}");
+        assert_eq!(fs::read(&copied).unwrap(), b"PK\x05\x06junk");
+        fs::write(&z, &raw).unwrap();
+
+        // 移动：走 rename，源消失、目标完整
+        e.submit(JobSpec {
+            kind: JobKind::Move,
+            sources: vec![z.clone()],
+            dest_dir: Some(d.join("moved")),
+        });
+        let (_, n, errs) = drain(&rx, |_| (Decision::Skip, false));
+        assert_eq!(n, 0, "{errs:?}");
+        assert!(!z.exists());
+        let moved = d.join("moved/a.zip");
+        assert!(moved.is_file());
+        assert_eq!(fs::read(&moved).unwrap(), raw);
+
+        // 永久删除：删文件，不是钻进去逐条删
+        e.submit(JobSpec {
+            kind: JobKind::DeletePermanent,
+            sources: vec![moved.clone()],
+            dest_dir: None,
+        });
+        let (_, n, errs) = drain(&rx, |_| (Decision::Skip, false));
+        assert_eq!(n, 0, "{errs:?}");
+        assert!(!moved.exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn 复制进压缩包再移出与删除() {
         let d = temp("zipw");
