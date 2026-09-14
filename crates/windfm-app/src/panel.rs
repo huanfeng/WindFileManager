@@ -630,8 +630,7 @@ impl Body {
     }
 
     fn context_menu(&self, ctx: &mut EventCtx, pos: Point) {
-        let items = commands::context_menu_items(&self.app, self.pane);
-        ctx.show_context_menu(pos, items);
+        commands::open_context_menu(&self.app, ctx, self.pane, pos, false);
     }
 
     fn on_pointer(&mut self, ctx: &mut EventCtx, p: &windui::event::PointerEvent) -> bool {
@@ -755,8 +754,7 @@ impl Body {
                 ctx.request_focus();
                 let Some(r) = row else {
                     // 空白区：目录级菜单（新建、粘贴、刷新）
-                    let items = commands::background_menu_items(&self.app, self.pane);
-                    ctx.show_context_menu(p.pos, items);
+                    commands::open_context_menu(&self.app, ctx, self.pane, p.pos, true);
                     ctx.mark_dirty();
                     return true;
                 };
@@ -927,6 +925,7 @@ impl Widget for Body {
 
     fn on_update(&mut self, ctx: &mut EventCtx) {
         self.app.tick();
+        commands::run_pending(&self.app, ctx);
         if let Some((_, h)) = self.scroll_parent(ctx) {
             if h != self.view_h.get() {
                 self.view_h.set(h);

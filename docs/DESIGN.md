@@ -459,8 +459,8 @@ Rust 做动态插件确有不便，因此现在只做两件事，把成本推迟
 | M0 | F1–F12 / Insert / 小键盘 `+ - *` / Apps 键 | 落进 `Key::Other(vk)`，是平台原始码，两平台不一致 | `Key` 增加 `F(u8)`、`Insert`、`NumpadAdd/Subtract/Multiply/Divide`、`ContextMenu`，两平台映射表 + 互逆测试 |
 | M0 | 可拖拽分栏容器 | 无；`weight` 在构建期固定 | `Element::split(a, b, ratio: Signal<f32>)` 带拖拽把手，或允许 `weight_signal` |
 | M1 | 原生窗口句柄暴露 | `EventCtx` 无 | `ctx.native_handle()`（HWND / NSView），供 Shell 菜单、缩略图、拖出使用 |
-| M2 | 拖出（本应用 → 外部 / 面板 → 面板） | 只有 `on_drop_files` 接收 | `ctx.begin_drag(paths, effect)`；内部拖拽先用 capture + 顶层浮层实现。**面板 → 面板已做**：正文按下捕获指针，落点用 `Tree::abs_bounds` 读两栏滚动容器的窗口矩形；外部 → 面板用 `on_drop_files`。待上游：拖出 OLE；`on_drop_files` 带落点坐标（好落到目录行上） |
-| M2 | 原生弹出菜单（HMENU / NSMenu） | 托盘已有原生右键菜单 | 复用托盘那条路，开放 `ctx.show_native_menu` |
+| M2 | 拖出（本应用 → 外部 / 面板 → 面板） | 只有 `on_drop_files` 接收 | `ctx.begin_drag(paths, effect)`；内部拖拽先用 capture + 顶层浮层实现。**面板 → 面板已做**：正文按下捕获指针，落点用 `Tree::abs_bounds` 读两栏滚动容器的窗口矩形；外部 → 面板用 `on_drop_files`；**拖出已做**：指针出窗即 `ctx.defer_blocking(platform::drag_files)`（windui 上游新增，OLE `DoDragDrop` + CF_HDROP）。待上游：`on_drop_files` 带落点坐标（好落到目录行上）；macOS 拖出 |
+| M2 | 原生弹出菜单（HMENU / NSMenu） | 托盘已有原生右键菜单 | **已绕开**：windui 只新增 `platform::native_window_handle()`，`windfm-shell::show_shell_menu` 自己建 HMENU + `IContextMenu` + `TrackPopupMenuEx`（`defer_blocking` 里弹，子类化窗口转发 `WM_INITMENUPOPUP` 等给 `IContextMenu3` 以填"发送到"子菜单）；选中的自定义项记进 `pending_ui`，下一帧 `on_update` 拿 ctx 执行 |
 | M3 | 子 HWND/NSView 宿主 | 无 | 仅 WLX 桥与嵌入式终端需要，可长期不做 |
 
 以上都是缝合层的小改动，控件层与核心层不动；可作为 windui 0.16 的一组 issue 一起提。

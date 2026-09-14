@@ -138,6 +138,19 @@ pub enum InputKind {
     },
 }
 
+/// 系统菜单关掉之后要做的事：菜单在 `defer_blocking` 里弹，那时没有 `EventCtx`，
+/// 选中的自定义项只能记下来，下一帧由面板正文的 `on_update` 拿着 ctx 执行。
+#[derive(Clone, Debug)]
+pub enum PendingUi {
+    Command(windfm_core::Command, usize),
+    /// 弹 WindFM 自己的菜单（系统菜单里的「WindFM 菜单…」，或系统菜单弹不出来时的回退）。
+    Menu {
+        pane: usize,
+        pos: Point,
+        background: bool,
+    },
+}
+
 /// 正在进行的面板内拖放。由按下的那个面板正文持有指针捕获并更新；两个面板绘制时
 /// 都读它来画落点高亮与角标。
 #[derive(Clone, Debug)]
@@ -278,6 +291,8 @@ pub struct AppCtx {
     pub drag: RefCell<Option<DragState>>,
     /// 每栏正文控件的节点 id：拖放时据此从节点树读当前几何算落点。
     pub pane_nodes: [Cell<Option<windui::core::NodeId>>; 2],
+    /// 系统菜单关掉之后待执行的动作。
+    pub pending_ui: RefCell<Option<PendingUi>>,
 }
 
 impl AppCtx {
@@ -366,6 +381,7 @@ impl AppCtx {
             preview: signal(Vec::new()),
             drag: RefCell::new(None),
             pane_nodes: [Cell::new(None), Cell::new(None)],
+            pending_ui: RefCell::new(None),
         });
         for i in 0..2 {
             let p = app.panes[i].borrow().path.clone();

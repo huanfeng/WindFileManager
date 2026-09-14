@@ -20,4 +20,7 @@ windows = { workspace = true, features = [
     "Win32_System_Registry",
     # 外部程序拖入文件时 WM_DROPFILES 不带修饰键，得自己问一下 Shift 是否按着。
     "Win32_UI_Input_KeyboardAndMouse",
+    # 系统上下文菜单：ITEMIDLIST 在 Shell_Common，窗口 DPI 在 HiDpi。
+    "Win32_UI_Shell_Common",
+    "Win32_UI_HiDpi",
 ] }

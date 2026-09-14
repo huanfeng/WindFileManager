@@ -11,7 +11,7 @@ use windfm_core::format::human_size;
 use windfm_core::{Command, EntryKind, HotDir};
 use windfm_ops::{Decision, JobKind, JobSpec};
 
-use crate::app::{AppCtx, ConfirmKind, InputKind};
+use crate::app::{PendingUi, AppCtx, ConfirmKind, InputKind};
 
 /// 执行命令。返回是否消费了触发它的按键（`SwitchPane` 刻意返回 false，让宿主的
 /// Tab 焦点导航把焦点真正移到另一栏）。
@@ -468,14 +468,11 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
         Command::ContextMenu => {
             let pos = ctx.bounds();
             let row = app.pane(pane).borrow().sel.cursor as i32;
-            let items = context_menu_items(app, pane);
-            ctx.show_context_menu(
-                Point::new(
-                    pos.x + 40,
-                    pos.y + row * crate::panel::ROW_H + crate::panel::ROW_H,
-                ),
-                items,
+            let at = Point::new(
+                pos.x + 40,
+                pos.y + row * crate::panel::ROW_H + crate::panel::ROW_H,
             );
+            open_context_menu(app, ctx, pane, at, false);
         }
         Command::SortByName | Command::SortByExt | Command::SortBySize | Command::SortByDate => {
             let key = match cmd {
@@ -648,6 +645,103 @@ fn materialize(app: &Rc<AppCtx>, ctx: &mut EventCtx, path: &Path) -> Option<Path
             ctx.toast_err(format!("解压失败: {e}"));
             None
         }
+    }
+}
+
+/// 系统菜单里附加的 WindFM 项的 id。
+const X_PACK: u32 = 1;
+const X_UNPACK: u32 = 2;
+const X_CALC: u32 = 3;
+const X_NEW_FILE: u32 = 4;
+const X_WINDFM_MENU: u32 = 9;
+
+/// 右键 / 菜单键：按配置弹系统原生菜单或 WindFM 自己的菜单。
+/// `background` = 点在空白处（目录级菜单）。
+pub fn open_context_menu(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize, pos: Point, background: bool) {
+    let dir = app.pane(pane).borrow().path.clone();
+    let use_shell = app.config.borrow().context_menu.eq_ignore_ascii_case("shell")
+        && windfm_vfs::split_archive_path(&dir).is_none();
+    let hwnd = windui::platform::native_window_handle();
+    let (Some(hwnd), true) = (hwnd, use_shell) else {
+        windfm_menu(app, ctx, pane, pos, background);
+        return;
+    };
+    let targets = if background {
+        Vec::new()
+    } else {
+        app.pane(pane).borrow().target_paths()
+    };
+    let mut extra: Vec<(u32, String)> = Vec::new();
+    if background {
+        extra.push((X_NEW_FILE, "新建文件\tShift+F4".into()));
+    } else {
+        extra.push((X_PACK, "打包到 zip\tAlt+F5".into()));
+        let has_archive = targets.iter().any(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(windfm_vfs::is_archive_name)
+        });
+        if has_archive {
+            extra.push((X_UNPACK, "解包到目标栏\tAlt+F9".into()));
+        }
+        if targets.iter().any(|p| p.is_dir()) {
+            extra.push((X_CALC, "计算容量\tSpace".into()));
+        }
+    }
+    extra.push((X_WINDFM_MENU, "WindFM 菜单…".into()));
+    let app2 = app.clone();
+    // 弹菜单自带消息泵、阻塞到关闭，必须排到本次事件分发返回之后
+    ctx.defer_blocking(move || {
+        let r = windfm_shell::show_shell_menu(hwnd, &dir, &targets, (pos.x, pos.y), &extra);
+        let pending = match r {
+            Ok(windfm_shell::MenuChoice::Custom(id)) => match id {
+                X_PACK => Some(PendingUi::Command(Command::Pack, pane)),
+                X_UNPACK => Some(PendingUi::Command(Command::Unpack, pane)),
+                X_CALC => Some(PendingUi::Command(Command::MarkAndCalcSize, pane)),
+                X_NEW_FILE => Some(PendingUi::Command(Command::NewFile, pane)),
+                _ => Some(PendingUi::Menu {
+                    pane,
+                    pos,
+                    background,
+                }),
+            },
+            Ok(_) => None,
+            Err(e) => {
+                eprintln!("[windfm] 系统菜单: {e}");
+                Some(PendingUi::Menu {
+                    pane,
+                    pos,
+                    background,
+                })
+            }
+        };
+        *app2.pending_ui.borrow_mut() = pending;
+    });
+}
+
+/// WindFM 自己的菜单。
+fn windfm_menu(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize, pos: Point, background: bool) {
+    let items = if background {
+        background_menu_items(app, pane)
+    } else {
+        context_menu_items(app, pane)
+    };
+    ctx.show_context_menu(pos, items);
+}
+
+/// 系统菜单关掉之后的待办：由面板正文每帧调一次。
+pub fn run_pending(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
+    let pending = app.pending_ui.borrow_mut().take();
+    match pending {
+        Some(PendingUi::Command(cmd, pane)) => {
+            dispatch(app, ctx, cmd, pane);
+        }
+        Some(PendingUi::Menu {
+            pane,
+            pos,
+            background,
+        }) => windfm_menu(app, ctx, pane, pos, background),
+        None => {}
     }
 }
 

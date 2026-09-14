@@ -50,6 +50,9 @@ pub struct Config {
     pub confirm_copy: bool,
     /// TC 模式下右键按住多久算"要菜单"而不是"要标记"（毫秒）。
     pub right_menu_delay_ms: u64,
+    /// 右键菜单：`shell` = 系统原生菜单（打开方式、发送到、第三方扩展…，最前面附几项
+    /// WindFM 的）；`windfm` = 只用 WindFM 自己的菜单。压缩包内与不支持的平台总是后者。
+    pub context_menu: String,
     pub date_format: String,
     /// F3 查看器。空串 = 用系统默认程序打开。
     pub viewer: String,
@@ -72,6 +75,7 @@ impl Default for Config {
             confirm_delete: true,
             confirm_copy: true,
             right_menu_delay_ms: 500,
+            context_menu: "shell".to_string(),
             date_format: "%Y-%m-%d %H:%M".to_string(),
             viewer: String::new(),
             editor: String::new(),
