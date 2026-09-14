@@ -56,6 +56,15 @@ pub type ConflictReply = mpsc::Sender<(Decision, bool)>;
 
 #[derive(Debug)]
 pub enum JobEvent {
+    /// 任务开始执行、正在展开源目录树。大目录扫描要几秒，这段时间 UI 也得有指示。
+    Scanning {
+        id: JobId,
+        kind: JobKind,
+        /// 已扫完的源个数 / 总源个数。
+        sources_done: usize,
+        sources_total: usize,
+        items_found: u64,
+    },
     Started {
         id: JobId,
         kind: JobKind,
@@ -191,9 +200,19 @@ impl<'a> Run<'a> {
     }
 
     /// 扫描所有源，累计总数。返回每个源展开后的列表。
-    fn scan(&mut self, sources: &[PathBuf]) -> Vec<(PathBuf, Vec<WalkItem>)> {
+    fn scan(&mut self, kind: JobKind, sources: &[PathBuf]) -> Vec<(PathBuf, Vec<WalkItem>)> {
         let mut out = Vec::new();
-        for src in sources {
+        let scanning = |run: &Run<'_>, done: usize| {
+            (run.report)(JobEvent::Scanning {
+                id: run.id,
+                kind,
+                sources_done: done,
+                sources_total: sources.len(),
+                items_found: run.total_items,
+            });
+        };
+        scanning(self, 0);
+        for (i, src) in sources.iter().enumerate() {
             match walk::walk(self.vfs, src, self.cancel) {
                 Ok(items) => {
                     self.total_items += items.len() as u64;
@@ -201,6 +220,9 @@ impl<'a> Run<'a> {
                     out.push((src.clone(), items));
                 }
                 Err(e) => self.error(src, &e),
+            }
+            if sources.len() > 1 {
+                scanning(self, i + 1);
             }
         }
         out
@@ -273,6 +295,12 @@ impl<'a> Run<'a> {
             }
             let from = src_base.join(&item.rel);
             let to = dest_dir.join(&item.rel);
+            if same_path(&from, &to) {
+                self.error(&from, &io::Error::other("源与目标是同一路径，已跳过"));
+                self.items_done += 1;
+                self.bytes_done += item.size;
+                continue;
+            }
             if item.is_dir {
                 if !self.vfs.exists(&to) {
                     if let Err(e) = self.vfs.mkdir(&to) {
@@ -341,6 +369,23 @@ fn dest_inside_source(src: &Path, dest_dir: &Path) -> bool {
     dest_dir.starts_with(src)
 }
 
+/// 两个路径是否指同一文件（Windows 大小写不敏感、`/` 与 `\` 等价）。
+///
+/// 复制到自己所在目录时源与目标同路径：`open_read(from)` 之后 `create(to)` 会把正在
+/// 读的文件截断成空——用户按"覆盖"就是数据丢失。必须在打开之前拦住。
+fn same_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        let s = p.to_string_lossy().replace('/', "\\");
+        let s = s.trim_end_matches('\\').to_string();
+        if cfg!(windows) {
+            s.to_lowercase()
+        } else {
+            s
+        }
+    };
+    norm(a) == norm(b)
+}
+
 pub(crate) fn run_job(run: &mut Run<'_>, spec: &JobSpec) {
     match spec.kind {
         JobKind::Copy | JobKind::Move => run_copy_move(run, spec),
@@ -360,12 +405,19 @@ fn run_copy_move(run: &mut Run<'_>, spec: &JobSpec) {
     // 移动：先试直接 rename（同卷瞬间完成），只有失败的才走复制+删除。
     let mut pending: Vec<PathBuf> = Vec::new();
     if is_move {
+        (run.report)(JobEvent::Scanning {
+            id: run.id,
+            kind: spec.kind,
+            sources_done: 0,
+            sources_total: spec.sources.len(),
+            items_found: 0,
+        });
         for src in &spec.sources {
             let Some(name) = src.file_name() else {
                 continue;
             };
             let to = dest_dir.join(name);
-            if src == &to {
+            if same_path(src, &to) {
                 continue;
             }
             if run.vfs.exists(&to) {
@@ -414,7 +466,7 @@ fn run_copy_move(run: &mut Run<'_>, spec: &JobSpec) {
         pending = spec.sources.clone();
     }
 
-    let trees = run.scan(&pending);
+    let trees = run.scan(spec.kind, &pending);
     run.started(spec.kind);
     let mut cancelled = false;
     for (src, items) in &trees {
@@ -439,7 +491,7 @@ fn run_copy_move(run: &mut Run<'_>, spec: &JobSpec) {
 }
 
 fn run_delete(run: &mut Run<'_>, spec: &JobSpec) {
-    let trees = run.scan(&spec.sources);
+    let trees = run.scan(spec.kind, &spec.sources);
     run.started(spec.kind);
     let mut cancelled = false;
     for (src, items) in &trees {

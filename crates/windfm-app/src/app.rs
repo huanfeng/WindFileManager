@@ -32,6 +32,10 @@ pub enum UiMsg {
         result: Result<Vec<Entry>, String>,
     },
     Job(JobEvent),
+    /// 当前目录有变化（监视器合并后的通知）。
+    DirChanged {
+        pane: usize,
+    },
 }
 
 /// 单个面板的全部状态。被面板控件（表头、正文）与命令分发共享。
@@ -51,6 +55,9 @@ pub struct PaneState {
     pub error: Option<String>,
     /// 读完目录后把光标放到这个名字上（上级返回时停在来处）。
     pub pending_cursor: Option<String>,
+    /// 正在读取的目标目录（`path` 要等读完才更新）。刷新、新建标签以它为准，否则会把
+    /// 一次尚未完成的导航顶掉。
+    pub pending_path: Option<PathBuf>,
     /// 下一帧把光标滚进视口。
     pub ensure_visible: bool,
     /// 所在卷 (总量, 可用)。
@@ -58,7 +65,7 @@ pub struct PaneState {
 }
 
 impl PaneState {
-    fn new(path: PathBuf, sort: SortSpec, columns: Vec<Column>) -> Self {
+    pub fn new(path: PathBuf, sort: SortSpec, columns: Vec<Column>) -> Self {
         Self {
             path,
             entries: Vec::new(),
@@ -71,6 +78,7 @@ impl PaneState {
             loading: false,
             error: None,
             pending_cursor: None,
+            pending_path: None,
             ensure_visible: false,
             volume: None,
         }
@@ -141,6 +149,7 @@ pub struct Dialogs {
     pub conflict_text: Signal<String>,
     pub conflict_reply: RefCell<Option<windfm_ops::ops::ConflictReply>>,
     pub help_show: Signal<bool>,
+    pub about_show: Signal<bool>,
 }
 
 impl Dialogs {
@@ -159,6 +168,7 @@ impl Dialogs {
             conflict_text: signal(String::new()),
             conflict_reply: RefCell::new(None),
             help_show: signal(false),
+            about_show: signal(false),
         }
     }
 
@@ -183,6 +193,8 @@ pub struct JobUi {
     pub visible: Signal<bool>,
     pub text: Signal<String>,
     pub progress: Signal<f32>,
+    /// 扫描阶段：进度未知，任务条显示不确定进度条。
+    pub scanning: Signal<bool>,
     pub current: Cell<Option<JobId>>,
     /// 容量计算任务 → (面板, 目录路径, 条目名)，结果回来写进列表。
     pub size_jobs: RefCell<Vec<(JobId, usize, PathBuf, String)>>,
@@ -195,8 +207,28 @@ pub struct Clipboard {
     pub cut: bool,
 }
 
+/// 标签条上的一项。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabLabel {
+    pub title: String,
+    pub active: bool,
+}
+
 pub struct AppCtx {
+    /// 每栏**当前**标签的状态。所有控件只持有这一个 Rc，切换标签是把状态换进换出，
+    /// 界面树不重建。
     pub panes: [PaneRef; 2],
+    /// 每栏的标签槽：当前标签那一格是 `None`（它的状态在 `panes` 里）。
+    pub tabs: [RefCell<Vec<Option<PaneState>>>; 2],
+    pub cur_tab: [Cell<usize>; 2],
+    /// 标签条内容（外层 Vec 恒一个元素，`host_signal` 按元素建节点、标签条要整条建）。
+    pub tab_labels: [Signal<Vec<Vec<TabLabel>>>; 2],
+    /// 目录读取的代际号发号器：全局唯一，切换标签后旧标签的结果不会误落到新标签上。
+    pub gen_counter: Cell<u64>,
+    /// 工具栏配置（外层 Vec 恒一个元素，整条重建）。重新加载配置时换掉。
+    pub toolbar: Signal<Vec<Vec<windfm_core::config::ToolbarItem>>>,
+    /// 每栏的目录监视器。
+    pub watchers: [RefCell<crate::watch::PaneWatcher>; 2],
     pub active: Cell<usize>,
     pub config: RefCell<Config>,
     pub keymap: RefCell<Keymap>,
@@ -229,7 +261,7 @@ impl AppCtx {
         session: &Session,
         tx: Sender<UiMsg>,
     ) -> Rc<AppCtx> {
-        let vfs = windfm_vfs::local();
+        let vfs = windfm_vfs::composite();
         let tx_engine = tx.clone();
         let engine = Engine::new(vfs.clone(), move |ev| {
             let _ = tx_engine.send(UiMsg::Job(ev));
@@ -238,17 +270,45 @@ impl AppCtx {
         for b in bad {
             eprintln!("[windfm] keymap: {b}");
         }
-        let mk_pane = |i: usize| {
+        let mut slots: [Vec<Option<PaneState>>; 2] = [Vec::new(), Vec::new()];
+        let mut curs = [0usize; 2];
+        let mut mk_pane = |i: usize, slots: &mut Vec<Option<PaneState>>| {
             let ps = &session.panes[i];
-            let columns = Column::from_session(&ps.column_widths);
+            let columns = Column::from_session(&ps.column_widths, &ps.columns);
+            let (tabs, cur) = session.resolved_tabs(i);
+            for (k, path) in tabs.iter().enumerate() {
+                if k == cur {
+                    slots.push(None);
+                } else {
+                    slots.push(Some(PaneState::new(path.clone(), ps.sort, columns.clone())));
+                }
+            }
+            curs[i] = cur;
             Rc::new(RefCell::new(PaneState::new(
-                session.resolved_path(i),
+                tabs[cur].clone(),
                 ps.sort,
                 columns,
             )))
         };
+        let pane0 = mk_pane(0, &mut slots[0]);
+        let pane1 = mk_pane(1, &mut slots[1]);
+        let [s0, s1] = slots;
         let app = Rc::new(AppCtx {
-            panes: [mk_pane(0), mk_pane(1)],
+            panes: [pane0, pane1],
+            tabs: [RefCell::new(s0), RefCell::new(s1)],
+            cur_tab: [Cell::new(curs[0]), Cell::new(curs[1])],
+            tab_labels: [signal(Vec::new()), signal(Vec::new())],
+            gen_counter: Cell::new(1),
+            toolbar: signal(vec![load_toolbar(&config_dir)]),
+            watchers: {
+                let mk = |pane: usize| {
+                    let tx = tx.clone();
+                    RefCell::new(crate::watch::PaneWatcher::new(pane, move || {
+                        tx.send(UiMsg::DirChanged { pane }).is_ok()
+                    }))
+                };
+                [mk(0), mk(1)]
+            },
             active: Cell::new(session.active.min(1)),
             show_hidden: Cell::new(config.show_hidden || session.show_hidden),
             config: RefCell::new(config),
@@ -264,6 +324,7 @@ impl AppCtx {
                 visible: signal(false),
                 text: signal(String::new()),
                 progress: signal(0.0),
+                scanning: signal(false),
                 current: Cell::new(None),
                 size_jobs: RefCell::new(Vec::new()),
             },
@@ -278,9 +339,15 @@ impl AppCtx {
         });
         for i in 0..2 {
             let p = app.panes[i].borrow().path.clone();
-            app.addr[i].set(p.to_string_lossy().into_owned());
+            app.set_addr(i, &p);
+            app.update_tab_labels(i);
         }
         app
+    }
+
+    /// 地址文本随路径同步（面包屑控件直接读面板路径绘制，不需要额外信号）。
+    pub fn set_addr(&self, idx: usize, path: &Path) {
+        self.addr[idx].set(path.to_string_lossy().into_owned());
     }
 
     pub fn pane(&self, idx: usize) -> &PaneRef {
@@ -310,8 +377,11 @@ impl AppCtx {
                 let leaving = p.path.clone();
                 p.history.visit(leaving);
             }
-            p.gen += 1;
+            let g = self.gen_counter.get() + 1;
+            self.gen_counter.set(g);
+            p.gen = g;
             p.loading = true;
+            p.pending_path = Some(path.clone());
             p.pending_cursor = cursor_on;
             p.quick_search.clear();
             if p.path != path {
@@ -342,7 +412,10 @@ impl AppCtx {
     pub fn refresh(&self, idx: usize) {
         let (path, name) = {
             let p = self.pane(idx).borrow();
-            (p.path.clone(), p.cursor_entry().map(|e| e.name.clone()))
+            (
+                p.pending_path.clone().unwrap_or_else(|| p.path.clone()),
+                p.cursor_entry().map(|e| e.name.clone()),
+            )
         };
         self.navigate(idx, path, name, false);
     }
@@ -400,6 +473,182 @@ impl AppCtx {
         }
     }
 
+    // ---- 标签页 ----
+
+    /// 各标签的路径（含当前，按标签顺序）。
+    pub fn tab_paths(&self, idx: usize) -> Vec<PathBuf> {
+        let cur = self.cur_tab[idx].get();
+        self.tabs[idx]
+            .borrow()
+            .iter()
+            .enumerate()
+            .map(|(k, slot)| match slot {
+                Some(st) => st.path.clone(),
+                None => {
+                    debug_assert_eq!(k, cur);
+                    self.pane(idx).borrow().path.clone()
+                }
+            })
+            .collect()
+    }
+
+    pub fn tab_count(&self, idx: usize) -> usize {
+        self.tabs[idx].borrow().len()
+    }
+
+    pub fn update_tab_labels(&self, idx: usize) {
+        let cur = self.cur_tab[idx].get();
+        let labels: Vec<TabLabel> = self
+            .tab_paths(idx)
+            .iter()
+            .enumerate()
+            .map(|(k, p)| TabLabel {
+                title: tab_title(p),
+                active: k == cur,
+            })
+            .collect();
+        self.tab_labels[idx].set(vec![labels]);
+    }
+
+    /// 切换到第 `to` 个标签：把状态换进换出，界面树不动。切过去顺手刷新一次——
+    /// 后台标签没人监视，目录可能已经变了。
+    pub fn switch_tab(self: &Rc<Self>, idx: usize, to: usize) {
+        let n = self.tab_count(idx);
+        if n == 0 || to >= n {
+            return;
+        }
+        let cur = self.cur_tab[idx].get();
+        if to == cur {
+            return;
+        }
+        {
+            let mut slots = self.tabs[idx].borrow_mut();
+            let Some(incoming) = slots[to].take() else {
+                return;
+            };
+            let outgoing = std::mem::replace(&mut *self.pane(idx).borrow_mut(), incoming);
+            slots[cur] = Some(outgoing);
+        }
+        self.cur_tab[idx].set(to);
+        let path = self.pane(idx).borrow().path.clone();
+        self.set_addr(idx, &path);
+        self.update_tab_labels(idx);
+        self.update_status(idx);
+        self.refresh(idx);
+    }
+
+    /// 在当前标签旁新开一个标签（复制当前目录、排序与列宽），并切过去。
+    pub fn new_tab(self: &Rc<Self>, idx: usize, path: Option<PathBuf>) {
+        let (path, sort, columns) = {
+            let p = self.pane(idx).borrow();
+            let cur = p.pending_path.clone().unwrap_or_else(|| p.path.clone());
+            (path.unwrap_or(cur), p.sort, p.columns.clone())
+        };
+        let cur = self.cur_tab[idx].get();
+        self.tabs[idx]
+            .borrow_mut()
+            .insert(cur + 1, Some(PaneState::new(path, sort, columns)));
+        self.switch_tab(idx, cur + 1);
+    }
+
+    /// 关闭当前标签；只剩一个时不关。
+    pub fn close_tab(self: &Rc<Self>, idx: usize) {
+        let n = self.tab_count(idx);
+        if n <= 1 {
+            return;
+        }
+        let cur = self.cur_tab[idx].get();
+        let to = if cur + 1 < n { cur + 1 } else { cur - 1 };
+        self.switch_tab(idx, to);
+        // 切走后原标签的状态已回到槽里，直接移除
+        self.tabs[idx].borrow_mut().remove(cur);
+        if to > cur {
+            self.cur_tab[idx].set(to - 1);
+        }
+        self.update_tab_labels(idx);
+    }
+
+    pub fn next_tab(self: &Rc<Self>, idx: usize, delta: isize) {
+        let n = self.tab_count(idx) as isize;
+        if n <= 1 {
+            return;
+        }
+        let cur = self.cur_tab[idx].get() as isize;
+        let to = (cur + delta).rem_euclid(n) as usize;
+        self.switch_tab(idx, to);
+    }
+
+    /// 显示 / 隐藏某列（名称列不可隐藏）。列顺序固定为定义顺序。
+    pub fn toggle_column(&self, idx: usize, id: crate::panel::ColumnId) {
+        if id == crate::panel::ColumnId::Name {
+            return;
+        }
+        let mut p = self.pane(idx).borrow_mut();
+        if let Some(pos) = p.columns.iter().position(|c| c.id == id) {
+            p.columns.remove(pos);
+        } else {
+            let col = Column {
+                id,
+                width: id.default_width(),
+            };
+            let order = |c: crate::panel::ColumnId| {
+                crate::panel::ColumnId::ALL
+                    .iter()
+                    .position(|x| *x == c)
+                    .unwrap_or(0)
+            };
+            let at = p
+                .columns
+                .iter()
+                .position(|c| order(c.id) > order(id))
+                .unwrap_or(p.columns.len());
+            p.columns.insert(at, col);
+        }
+    }
+
+    /// 路径是否目录——经 vfs 判定，压缩包内的目录 `std::fs` 看不见。
+    pub fn is_dir(&self, p: &Path) -> bool {
+        self.vfs.metadata(p).map(|m| m.is_dir).unwrap_or(false)
+    }
+
+    /// 任务条后缀：队列里还排着几个。
+    fn queue_suffix(&self) -> String {
+        let n = self.engine.pending();
+        if n > 1 {
+            format!("（队列中还有 {} 个）", n - 1)
+        } else {
+            String::new()
+        }
+    }
+
+    /// 重新读取配置文件（键位、常用目录、通用选项）。返回提示文本。
+    pub fn reload_config(&self) -> String {
+        use windfm_core::config::{load_toml, HotDirsConfig, KeymapConfig};
+        let mut notes = Vec::new();
+        match load_toml::<Config>(&self.config_dir.join("config.toml")) {
+            Ok(c) => *self.config.borrow_mut() = c,
+            Err(e) => notes.push(e),
+        }
+        match load_toml::<KeymapConfig>(&self.config_dir.join("keymap.toml")) {
+            Ok(kc) => {
+                let (km, bad) = kc.build();
+                *self.keymap.borrow_mut() = km;
+                notes.extend(bad);
+            }
+            Err(e) => notes.push(e),
+        }
+        match load_toml::<HotDirsConfig>(&self.config_dir.join("hotdirs.toml")) {
+            Ok(h) => *self.hotdirs.borrow_mut() = h.dirs,
+            Err(e) => notes.push(e),
+        }
+        self.toolbar.set(vec![load_toolbar(&self.config_dir)]);
+        if notes.is_empty() {
+            "配置已重新加载".to_string()
+        } else {
+            notes.join("；")
+        }
+    }
+
     /// 每帧一次的收尾：冲突框被 Esc / 遮罩外点击关掉而没按按钮时，工作线程还在等回信，
     /// 替用户回一个"取消"，否则任务卡死。
     pub fn tick(&self) {
@@ -435,7 +684,8 @@ impl AppCtx {
                 Err(e) => p.error = Some(e.to_string()),
             }
         }
-        self.addr[idx].set(path.to_string_lossy().into_owned());
+        self.set_addr(idx, &path);
+        self.watchers[idx].borrow_mut().watch(&path);
         self.update_status(idx);
     }
 
@@ -454,6 +704,7 @@ impl AppCtx {
                         return;
                     }
                     p.loading = false;
+                    p.pending_path = None;
                     match result {
                         Ok(entries) => {
                             p.error = None;
@@ -484,17 +735,49 @@ impl AppCtx {
                 if let Some(e) = err {
                     ctx.toast_err(format!("无法打开 {}: {e}", path.display()));
                 }
-                self.addr[pane].set(self.pane(pane).borrow().path.to_string_lossy().into_owned());
+                let cur = self.pane(pane).borrow().path.clone();
+                self.set_addr(pane, &cur);
+                self.watchers[pane].borrow_mut().watch(&cur);
+                self.update_tab_labels(pane);
                 self.update_status(pane);
                 ctx.mark_layout_dirty();
                 ctx.mark_dirty_all();
             }
             UiMsg::Job(ev) => self.on_job(ctx, ev),
+            UiMsg::DirChanged { pane } => {
+                // 正在读的话，读完的结果本就是新的；否则静默刷新（光标与标记按名字保留）。
+                if !self.pane(pane).borrow().loading {
+                    self.refresh(pane);
+                }
+            }
         }
     }
 
     fn on_job(self: &Rc<Self>, ctx: &mut EventCtx, ev: JobEvent) {
         match ev {
+            JobEvent::Scanning {
+                id,
+                kind,
+                sources_done,
+                sources_total,
+                items_found,
+            } => {
+                if kind != JobKind::CalcSize {
+                    self.job.current.set(Some(id));
+                    self.job.visible.set(true);
+                    self.job.scanning.set(true);
+                    self.job.progress.set(0.0);
+                    let mut t = format!("{}：正在扫描…", kind.label());
+                    if sources_total > 1 {
+                        t.push_str(&format!(" {sources_done} / {sources_total} 个源"));
+                    }
+                    if items_found > 0 {
+                        t.push_str(&format!("，已找到 {items_found} 项"));
+                    }
+                    t.push_str(&self.queue_suffix());
+                    self.job.text.set(t);
+                }
+            }
             JobEvent::Started {
                 id,
                 kind,
@@ -504,10 +787,13 @@ impl AppCtx {
                 if kind != JobKind::CalcSize {
                     self.job.current.set(Some(id));
                     self.job.visible.set(true);
+                    self.job.scanning.set(false);
                     self.job.progress.set(0.0);
-                    self.job
-                        .text
-                        .set(format!("{}：共 {total_items} 项", kind.label()));
+                    self.job.text.set(format!(
+                        "{}：共 {total_items} 项{}",
+                        kind.label(),
+                        self.queue_suffix()
+                    ));
                 }
             }
             JobEvent::Progress {
@@ -532,9 +818,10 @@ impl AppCtx {
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
                     self.job.text.set(format!(
-                        "{items_done} / {total_items} 项  {} / {}  {name}",
+                        "{items_done} / {total_items} 项  {} / {}  {name}{}",
                         human_size(bytes_done),
-                        human_size(total_bytes)
+                        human_size(total_bytes),
+                        self.queue_suffix()
                     ));
                 }
             }
@@ -572,7 +859,11 @@ impl AppCtx {
                 }
                 if self.job.current.get() == Some(id) {
                     self.job.current.set(None);
-                    self.job.visible.set(false);
+                    self.job.scanning.set(false);
+                    // 队列里还有别的任务时条不收起，下一条 Scanning 会接着更新它。
+                    if self.engine.pending() <= 1 {
+                        self.job.visible.set(false);
+                    }
                 }
                 let label = kind.label();
                 if cancelled {
@@ -660,12 +951,15 @@ impl AppCtx {
         for i in 0..2 {
             let p = self.pane(i).borrow();
             s.panes[i].path = p.path.clone();
+            s.panes[i].tabs = self.tab_paths(i);
+            s.panes[i].tab = self.cur_tab[i].get();
             s.panes[i].sort = p.sort;
             s.panes[i].column_widths = p
                 .columns
                 .iter()
                 .map(|c| (c.id.id().to_string(), c.width))
                 .collect();
+            s.panes[i].columns = p.columns.iter().map(|c| c.id.id().to_string()).collect();
         }
         s
     }
@@ -687,6 +981,36 @@ impl AppCtx {
             .cursor_entry()
             .filter(|e| !e.is_parent())
             .map(|e| e.name.clone())
+    }
+}
+
+/// 读工具栏配置；文件不存在或坏了都用内置默认。
+fn load_toolbar(dir: &Path) -> Vec<windfm_core::config::ToolbarItem> {
+    match windfm_core::config::load_toml::<windfm_core::config::ToolbarConfig>(
+        &dir.join("toolbar.toml"),
+    ) {
+        Ok(t) if !t.items.is_empty() => t.items,
+        Ok(_) => windfm_core::config::ToolbarConfig::default().items,
+        Err(e) => {
+            eprintln!("[windfm] {e}，使用默认工具栏");
+            windfm_core::config::ToolbarConfig::default().items
+        }
+    }
+}
+
+/// 标签标题：目录名，根目录用盘符 / `/`。
+fn tab_title(p: &Path) -> String {
+    match p.file_name() {
+        Some(n) => n.to_string_lossy().into_owned(),
+        None => {
+            let s = p.to_string_lossy();
+            let t = s.trim_end_matches(['\\', '/']);
+            if t.is_empty() {
+                "/".into()
+            } else {
+                t.to_string()
+            }
+        }
     }
 }
 

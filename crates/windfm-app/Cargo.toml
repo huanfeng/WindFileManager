@@ -16,3 +16,5 @@ windfm-vfs.workspace = true
 windfm-ops.workspace = true
 windfm-shell.workspace = true
 serde.workspace = true
+# 目录监视自动刷新。
+notify = "8"

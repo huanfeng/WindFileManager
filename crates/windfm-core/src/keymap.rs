@@ -26,6 +26,8 @@ pub enum Profile {
 #[derive(Clone, Debug, Default)]
 pub struct Keymap {
     map: HashMap<String, Command>,
+    /// 绑到外部工具的和弦：值是 `config.toml` 里工具的 id（键位表写 `tool:<id>`）。
+    tools: HashMap<String, String>,
 }
 
 /// 把用户写法规范成查表键。`None` 表示写法无法识别（空键名）。
@@ -216,7 +218,25 @@ impl Keymap {
     pub fn unbind(&mut self, chord: &str) {
         if let Some(k) = normalize_chord(chord) {
             self.map.remove(&k);
+            self.tools.remove(&k);
         }
+    }
+
+    /// 查外部工具绑定。
+    pub fn lookup_tool(&self, chord: &str) -> Option<&str> {
+        self.tools.get(chord).map(String::as_str)
+    }
+
+    /// 某工具绑定的和弦（显示用）。
+    pub fn chords_of_tool(&self, tool_id: &str) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .tools
+            .iter()
+            .filter(|(_, t)| *t == tool_id)
+            .map(|(k, _)| display_chord(k))
+            .collect();
+        v.sort();
+        v
     }
 
     /// 叠加用户覆盖：值为空串或 `none` 表示解除绑定；命令名认 id 与 TC 别名。
@@ -230,6 +250,16 @@ impl Keymap {
             let cmd = cmd.trim();
             if cmd.is_empty() || cmd.eq_ignore_ascii_case("none") {
                 self.unbind(chord);
+                continue;
+            }
+            if let Some(tool) = cmd.strip_prefix("tool:") {
+                match normalize_chord(chord) {
+                    Some(k) => {
+                        self.map.remove(&k);
+                        self.tools.insert(k, tool.trim().to_string());
+                    }
+                    None => bad.push(format!("无法识别的按键: {chord}")),
+                }
                 continue;
             }
             match Command::from_id(cmd) {
@@ -249,7 +279,8 @@ impl Keymap {
         self.map.get(chord).copied()
     }
 
-    /// 某命令当前绑定的所有和弦（用于菜单里显示快捷键、帮助页）。
+    /// 某命令当前绑定的所有和弦（用于菜单里显示快捷键、帮助页）。修饰键少的在前——
+    /// 菜单只显示第一个，`F2` 比 `Ctrl+Shift+F6` 更该露脸。
     pub fn chords_of(&self, cmd: Command) -> Vec<String> {
         let mut v: Vec<String> = self
             .map
@@ -257,7 +288,7 @@ impl Keymap {
             .filter(|(_, c)| **c == cmd)
             .map(|(k, _)| display_chord(k))
             .collect();
-        v.sort();
+        v.sort_by_key(|s| (s.matches('+').count(), s.clone()));
         v
     }
 
@@ -344,6 +375,17 @@ mod tests {
         assert_eq!(km.lookup("ctrl+k"), Some(Command::MkDir));
         assert_eq!(bad.len(), 1);
         assert!(bad[0].contains("bogus"));
+    }
+
+    #[test]
+    fn 外部工具绑定() {
+        let mut km = Keymap::profile(Profile::Hybrid);
+        let bad = km.apply_overrides([("Ctrl+1", "tool:vscode"), ("F5", "tool:x")]);
+        assert!(bad.is_empty());
+        assert_eq!(km.lookup_tool("ctrl+1"), Some("vscode"));
+        assert_eq!(km.lookup("f5"), None, "绑成工具后原命令解除");
+        assert_eq!(km.lookup_tool("f5"), Some("x"));
+        assert_eq!(km.chords_of_tool("vscode"), vec!["Ctrl+1"]);
     }
 
     #[test]

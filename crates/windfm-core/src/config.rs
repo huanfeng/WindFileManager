@@ -58,6 +58,9 @@ pub struct Config {
     /// F9 终端。空串 = 平台默认。
     pub terminal: String,
     pub tools: Vec<Tool>,
+    /// 渲染后端：`auto`（GPU 优先，建不起来自动回退软件光栅）或 `software`。
+    /// 软件光栅在 1100×700 的窗口上每次悬停重绘都要几毫秒，拖列、滚动会明显发涩。
+    pub renderer: String,
 }
 
 impl Default for Config {
@@ -74,6 +77,7 @@ impl Default for Config {
             editor: String::new(),
             terminal: String::new(),
             tools: Vec::new(),
+            renderer: "auto".to_string(),
         }
     }
 }
@@ -99,6 +103,69 @@ impl KeymapConfig {
 #[serde(default)]
 pub struct HotDirsConfig {
     pub dirs: Vec<HotDir>,
+}
+
+/// 工具栏的一项。`kind` 取 `command` / `tool` / `separator` / `spacer`。
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct ToolbarItem {
+    pub kind: String,
+    /// `command`：命令 id；`tool`：工具 id。
+    pub id: String,
+    /// 按钮文字；空则用命令 / 工具的名字。
+    pub label: String,
+    pub tooltip: String,
+}
+
+impl ToolbarItem {
+    pub fn command(id: &str, label: &str) -> Self {
+        Self {
+            kind: "command".into(),
+            id: id.into(),
+            label: label.into(),
+            tooltip: String::new(),
+        }
+    }
+    pub fn separator() -> Self {
+        Self {
+            kind: "separator".into(),
+            ..Default::default()
+        }
+    }
+    pub fn spacer() -> Self {
+        Self {
+            kind: "spacer".into(),
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ToolbarConfig {
+    pub items: Vec<ToolbarItem>,
+}
+
+impl Default for ToolbarConfig {
+    fn default() -> Self {
+        Self {
+            items: vec![
+                ToolbarItem::command("back", "←"),
+                ToolbarItem::command("forward", "→"),
+                ToolbarItem::command("up", "↑"),
+                ToolbarItem::command("refresh", "⟳"),
+                ToolbarItem::separator(),
+                ToolbarItem::command("goto", "跳转"),
+                ToolbarItem::command("hotdirs.menu", "常用"),
+                ToolbarItem::command("toggle_hidden", "隐藏文件"),
+                ToolbarItem::command("view.quick", "预览"),
+                ToolbarItem::command("layout.toggle", "单栏"),
+                ToolbarItem::command("terminal", "终端"),
+                ToolbarItem::spacer(),
+                ToolbarItem::command("help", "F1 帮助"),
+            ],
+        }
+    }
 }
 
 /// 配置目录：便携标记优先，否则系统配置目录下的 `windfm/`。

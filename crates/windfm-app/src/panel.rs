@@ -112,7 +112,7 @@ impl Column {
             .collect()
     }
 
-    pub fn from_session(widths: &[(String, i32)]) -> Vec<Column> {
+    pub fn from_session(widths: &[(String, i32)], visible: &[String]) -> Vec<Column> {
         let mut cols = Column::defaults();
         for (id, w) in widths {
             if let Some(c) = ColumnId::from_id(id) {
@@ -122,6 +122,13 @@ impl Column {
                     }
                 }
             }
+        }
+        if !visible.is_empty() {
+            let keep: Vec<ColumnId> = visible
+                .iter()
+                .filter_map(|s| ColumnId::from_id(s))
+                .collect();
+            cols.retain(|c| c.id == ColumnId::Name || keep.contains(&c.id));
         }
         cols
     }
@@ -327,12 +334,21 @@ impl Widget for Header {
                 }
                 true
             }
+            PointerKind::Down if p.button == MouseButton::Right => {
+                let items = commands::columns_menu_items(&self.app, self.pane);
+                ctx.show_context_menu(p.pos, items);
+                true
+            }
             PointerKind::Leave => {
                 self.on_border.set(false);
                 true
             }
             _ => false,
         }
+    }
+
+    fn wants_right_click(&self) -> bool {
+        true
     }
 
     fn cursor(&self) -> CursorShape {
@@ -359,6 +375,9 @@ struct RightDrag {
 pub struct Body {
     app: Rc<AppCtx>,
     pane: usize,
+    /// 上一帧滚动容器的视口高：正文至少撑到这么高，行下方的空白才归正文（点空白聚焦、
+    /// 右键背景菜单）。`measure` 拿到的可用高是无限的，只能从上一帧取。
+    view_h: Cell<i32>,
     hover: Option<usize>,
     right: Option<RightDrag>,
     /// 资源管理器模式：右键按下后等松开再弹菜单。
@@ -370,6 +389,7 @@ impl Body {
         Self {
             app,
             pane,
+            view_h: Cell::new(0),
             hover: None,
             right: None,
             explorer_menu_pending: false,
@@ -516,8 +536,17 @@ impl Body {
                     return true;
                 }
                 if self.hover != row {
+                    let old = self.hover;
                     self.hover = row;
-                    ctx.mark_dirty();
+                    // 只重绘新旧两行：整个正文重绘在软件光栅下每次要几毫秒，鼠标一划就是几十次。
+                    for r in [old, row].into_iter().flatten() {
+                        ctx.mark_dirty_rect(Rect::new(
+                            bounds.x,
+                            bounds.y + r as i32 * ROW_H,
+                            bounds.w,
+                            ROW_H,
+                        ));
+                    }
                 }
                 true
             }
@@ -530,25 +559,37 @@ impl Body {
                 self.app.active.set(self.pane);
                 ctx.request_focus();
                 if let Some(r) = row {
+                    let with_mods = p.mods.ctrl || p.mods.shift;
                     {
                         let mut ps = self.app.pane(self.pane).borrow_mut();
                         let entries = std::mem::take(&mut ps.entries);
-                        // windui 的指针事件不带修饰键（上游待补）；范围 / 切换标记走键盘
-                        // （Shift+方向 / Insert）与右键。左键在 TC 模式只移光标；资源管理器
-                        // 模式单击即选中。
-                        match mode {
-                            SelectionMode::Tc => {}
-                            SelectionMode::Explorer => {
+                        if p.mods.ctrl {
+                            // Ctrl+点击：切换该行标记，锚点跟过来
+                            ps.sel.toggle(&entries[r]);
+                            ps.sel.anchor = Some(r);
+                        } else if p.mods.shift {
+                            // Shift+点击：锚点到该行整段标记；资源管理器模式先清旧标记
+                            let a = ps.sel.anchor.unwrap_or(ps.sel.cursor);
+                            if mode == SelectionMode::Explorer {
                                 ps.sel.clear();
-                                ps.sel.set(&entries[r], true);
                             }
+                            ps.sel.set_range(&entries, a, r, true);
+                        } else {
+                            // 裸点击：TC 模式只移光标；资源管理器模式单击即选中
+                            match mode {
+                                SelectionMode::Tc => {}
+                                SelectionMode::Explorer => {
+                                    ps.sel.clear();
+                                    ps.sel.set(&entries[r], true);
+                                }
+                            }
+                            ps.sel.anchor = Some(r);
                         }
                         ps.sel.cursor = r;
-                        ps.sel.anchor = Some(r);
                         ps.entries = entries;
                     }
                     self.app.update_status(self.pane);
-                    if p.click_count >= 2 {
+                    if p.click_count >= 2 && !with_mods {
                         commands::activate(&self.app, ctx, self.pane);
                     }
                 }
@@ -559,6 +600,9 @@ impl Body {
                 self.app.active.set(self.pane);
                 ctx.request_focus();
                 let Some(r) = row else {
+                    // 空白区：目录级菜单（新建、粘贴、刷新）
+                    let items = commands::background_menu_items(&self.app, self.pane);
+                    ctx.show_context_menu(p.pos, items);
                     ctx.mark_dirty();
                     return true;
                 };
@@ -688,7 +732,21 @@ impl Body {
         let cmd = self.app.keymap.borrow().lookup(&chord);
         match cmd {
             Some(cmd) => commands::dispatch(&self.app, ctx, cmd, self.pane),
-            None => false,
+            None => {
+                let tool = self
+                    .app
+                    .keymap
+                    .borrow()
+                    .lookup_tool(&chord)
+                    .map(String::from);
+                match tool {
+                    Some(id) => {
+                        commands::run_tool_by_id(&self.app, ctx, &id, self.pane);
+                        true
+                    }
+                    None => false,
+                }
+            }
         }
     }
 }
@@ -696,11 +754,17 @@ impl Body {
 impl Widget for Body {
     fn measure(&self, avail: Size, _style: &Style, _text: &mut dyn TextEngine) -> Size {
         let n = self.app.pane(self.pane).borrow().entries.len().max(1) as i32;
-        Size::new(avail.w, n * ROW_H)
+        Size::new(avail.w, (n * ROW_H).max(self.view_h.get()))
     }
 
     fn on_update(&mut self, ctx: &mut EventCtx) {
         self.app.tick();
+        if let Some((_, h)) = self.scroll_parent(ctx) {
+            if h != self.view_h.get() {
+                self.view_h.set(h);
+                ctx.mark_layout_dirty();
+            }
+        }
         let pending = {
             let mut p = self.app.pane(self.pane).borrow_mut();
             std::mem::replace(&mut p.ensure_visible, false)

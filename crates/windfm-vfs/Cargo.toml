@@ -7,3 +7,6 @@ description = "WindFM 虚拟文件系统：provider trait + 本地文件系统�
 
 [dependencies]
 windfm-core.workspace = true
+chrono.workspace = true
+# 只要 deflate 解压；默认 feature 会拉进 aes / bzip2 / lzma / zstd / xz 一整串。
+zip = { version = "8", default-features = false, features = ["deflate-flate2-zlib-rs"] }

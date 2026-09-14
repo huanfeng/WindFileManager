@@ -221,6 +221,24 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// 复制到自己所在目录：源与目标同路径，必须跳过而不是把源截断成空。
+    #[test]
+    fn 复制到同一路径不会截断源文件() {
+        let d = temp("same");
+        fs::write(d.join("a.txt"), b"keep me").unwrap();
+        let (e, rx) = engine();
+        e.submit(JobSpec {
+            kind: JobKind::Copy,
+            sources: vec![d.join("a.txt")],
+            dest_dir: Some(d.clone()),
+        });
+        let (_, n, errs) = drain(&rx, |_| (Decision::Overwrite, true));
+        assert_eq!(n, 1, "{errs:?}");
+        assert!(errs[0].contains("同一路径"));
+        assert_eq!(fs::read(d.join("a.txt")).unwrap(), b"keep me");
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn 容量计算汇总() {
         let d = temp("calc");

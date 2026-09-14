@@ -97,6 +97,12 @@ commands! {
     SortByDate = "sort.date", "按日期排序", tc = "cm_SrcByDateTime";
     Quit = "quit", "退出", tc = "cm_Exit";
     Help = "help", "快捷键一览";
+    About = "about", "关于 WindFM";
+    OpenConfigDir = "config.dir", "打开配置目录";
+    EditConfig = "config.edit", "编辑 config.toml";
+    EditKeymap = "config.keymap", "编辑 keymap.toml";
+    EditHotDirs = "config.hotdirs", "编辑 hotdirs.toml";
+    ReloadConfig = "config.reload", "重新加载配置";
 }
 
 #[cfg(test)]

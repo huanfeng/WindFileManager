@@ -1,0 +1,554 @@
+//! 菜单栏与面包屑地址栏。
+//!
+//! 菜单栏是一排按钮，点击时用 windui 的锚定下拉浮层（`show_dropdown_menu`）展开；
+//! 菜单项每次点开现建，`enabled` 因此总反映当前状态。面包屑把路径拆成可点击的段，
+//! 每段旁一个小箭头展开该目录的子目录——资源管理器的地址栏手感。
+
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use windui::core::EventCtx;
+use windui::event::MenuItem;
+use windui::prelude::*;
+
+use windfm_core::Command;
+
+use crate::app::AppCtx;
+use crate::commands;
+
+// ---------------------------------------------------------------------------
+// 菜单栏
+// ---------------------------------------------------------------------------
+
+/// 一组菜单：(标题, 项模板)。`None` 是分隔线。
+type MenuDef = (&'static str, &'static [Option<Command>]);
+
+const MENUS: &[MenuDef] = &[
+    (
+        "文件",
+        &[
+            Some(Command::Enter),
+            Some(Command::View),
+            Some(Command::Edit),
+            None,
+            Some(Command::Copy),
+            Some(Command::Move),
+            Some(Command::Rename),
+            Some(Command::MkDir),
+            Some(Command::NewFile),
+            Some(Command::Delete),
+            Some(Command::DeletePermanent),
+            None,
+            Some(Command::ClipboardCopy),
+            Some(Command::ClipboardCut),
+            Some(Command::ClipboardPaste),
+            Some(Command::CopyNames),
+            Some(Command::CopyFullPaths),
+            None,
+            Some(Command::Properties),
+            Some(Command::Quit),
+        ],
+    ),
+    (
+        "标记",
+        &[
+            Some(Command::Mark),
+            Some(Command::MarkAll),
+            Some(Command::UnmarkAll),
+            Some(Command::InvertMark),
+            Some(Command::MarkSameExt),
+            None,
+            Some(Command::MarkAndCalcSize),
+            Some(Command::CalcAllSizes),
+        ],
+    ),
+    (
+        "命令",
+        &[
+            Some(Command::GoTo),
+            Some(Command::HotDirs),
+            Some(Command::HistoryMenu),
+            Some(Command::DriveMenuLeft),
+            Some(Command::DriveMenuRight),
+            None,
+            Some(Command::SwapPanes),
+            Some(Command::TargetEqualSource),
+            Some(Command::OpenInOtherPane),
+            None,
+            Some(Command::OpenTerminal),
+            Some(Command::Refresh),
+        ],
+    ),
+    (
+        "显示",
+        &[
+            Some(Command::SortByName),
+            Some(Command::SortByExt),
+            Some(Command::SortBySize),
+            Some(Command::SortByDate),
+            None,
+            Some(Command::ToggleHidden),
+            Some(Command::QuickView),
+            Some(Command::TogglePaneLayout),
+        ],
+    ),
+    (
+        "配置",
+        &[
+            Some(Command::EditConfig),
+            Some(Command::EditKeymap),
+            Some(Command::EditHotDirs),
+            Some(Command::OpenConfigDir),
+            None,
+            Some(Command::ReloadConfig),
+        ],
+    ),
+    ("帮助", &[Some(Command::Help), Some(Command::About)]),
+];
+
+pub fn menu_bar(app: Rc<AppCtx>) -> Element {
+    let mut row = Element::row()
+        .width_match()
+        .height(28)
+        .padding_xy(4, 0)
+        .spacing(0)
+        .cross(Align::Center)
+        .bg_role(Role::Surface);
+    for (title, items) in MENUS {
+        if *title == "帮助" {
+            // 「工具」是动态菜单（config.toml 的 [[tools]]），排在帮助之前
+            let app_t = app.clone();
+            row = row.child(
+                Element::button("工具")
+                    .small()
+                    .outline_soft()
+                    .neutral()
+                    .focusable(false)
+                    .on_click(move |ctx| {
+                        let list = tools_menu(&app_t);
+                        let b = ctx.bounds();
+                        ctx.show_dropdown_menu(b, list);
+                    }),
+            );
+        }
+        let app2 = app.clone();
+        row = row.child(
+            Element::button(title.to_string())
+                .small()
+                .outline_soft()
+                .neutral()
+                .focusable(false)
+                .on_click(move |ctx| {
+                    let list = build_menu(&app2, items);
+                    let b = ctx.bounds();
+                    ctx.show_dropdown_menu(b, list);
+                }),
+        );
+    }
+    row
+}
+
+/// 外部工具菜单：`config.toml` 里每个 `[[tools]]` 一项，末尾附「编辑 config.toml」。
+fn tools_menu(app: &Rc<AppCtx>) -> Vec<MenuItem> {
+    let tools = app.config.borrow().tools.clone();
+    let km = app.keymap.borrow();
+    let mut items: Vec<MenuItem> = tools
+        .iter()
+        .map(|t| {
+            let app2 = app.clone();
+            let id = t.id.clone();
+            let label = if t.title.is_empty() {
+                t.id.clone()
+            } else {
+                t.title.clone()
+            };
+            let mut mi = MenuItem::run(
+                label,
+                move |ctx| commands::run_tool_by_id(&app2, ctx, &id, app2.active_pane()),
+                false,
+            );
+            if let Some(k) = km.chords_of_tool(&t.id).first() {
+                mi = mi.shortcut(k.clone());
+            }
+            mi
+        })
+        .collect();
+    if items.is_empty() {
+        items.push(
+            MenuItem::run("（config.toml 里还没有 [[tools]]）", |_| {}, false).enabled(false),
+        );
+    }
+    items.push(MenuItem::separator());
+    let app3 = app.clone();
+    items.push(MenuItem::run(
+        "编辑 config.toml…",
+        move |ctx| {
+            commands::dispatch(&app3, ctx, Command::EditConfig, app3.active_pane());
+        },
+        false,
+    ));
+    items
+}
+
+/// 按模板现建菜单项：带当前绑定的快捷键，按状态置灰。
+fn build_menu(app: &Rc<AppCtx>, items: &[Option<Command>]) -> Vec<MenuItem> {
+    let pane = app.active_pane();
+    let has_target = !app.pane(pane).borrow().target_paths().is_empty();
+    let clipboard_has = !app.clipboard.borrow().paths.is_empty();
+    let km = app.keymap.borrow();
+    items
+        .iter()
+        .map(|it| match it {
+            None => MenuItem::separator(),
+            Some(cmd) => {
+                let cmd = *cmd;
+                let app2 = app.clone();
+                let mut mi = MenuItem::run(
+                    cmd.label(),
+                    move |ctx| {
+                        commands::dispatch(&app2, ctx, cmd, app2.active_pane());
+                    },
+                    false,
+                );
+                if let Some(k) = km.chords_of(cmd).first() {
+                    mi = mi.shortcut(k.clone());
+                }
+                let enabled = match cmd {
+                    Command::Copy
+                    | Command::Move
+                    | Command::Rename
+                    | Command::Delete
+                    | Command::DeletePermanent
+                    | Command::ClipboardCopy
+                    | Command::ClipboardCut
+                    | Command::CopyNames
+                    | Command::CopyFullPaths => has_target,
+                    Command::ClipboardPaste => clipboard_has,
+                    _ => true,
+                };
+                let checked = match cmd {
+                    Command::ToggleHidden => app.show_hidden.get(),
+                    Command::QuickView => app.quick_view.get(),
+                    Command::TogglePaneLayout => app.single_layout.get(),
+                    _ => false,
+                };
+                mi.enabled(enabled).check(checked)
+            }
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// 面包屑
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Crumb {
+    pub label: String,
+    pub path: PathBuf,
+}
+
+/// 把路径拆成段：`D:\a\b` → `[D:, a, b]`；Unix `/usr/bin` → `[/, usr, bin]`。
+pub fn crumbs_of(path: &Path) -> Vec<Crumb> {
+    let mut out = Vec::new();
+    for anc in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        let label = match anc.file_name() {
+            Some(n) => n.to_string_lossy().into_owned(),
+            None => {
+                // 根：Windows 盘符 `D:\`、Unix `/`
+                let s = anc.to_string_lossy();
+                let t = s.trim_end_matches(['\\', '/']);
+                if t.is_empty() {
+                    "/".to_string()
+                } else {
+                    t.to_string()
+                }
+            }
+        };
+        if label.is_empty() {
+            continue;
+        }
+        out.push(Crumb {
+            label,
+            path: anc.to_path_buf(),
+        });
+    }
+    out
+}
+
+/// 面包屑地址栏：自绘控件。按钮拼行没法知道可用宽度，窗口一窄末段就被挤出；自绘可以
+/// 按实际宽度从末段往前放，放不下的前缀折成"…"。每段右侧一小块箭头区展开子目录，
+/// 点空白处进入编辑（跳转对话框）。
+pub fn breadcrumb(app: Rc<AppCtx>, idx: usize) -> Element {
+    Element::leaf()
+        .widget(Breadcrumb::new(app, idx))
+        .width_match()
+        .margin_xy(4, 2)
+}
+
+const BC_H: i32 = 26;
+const BC_PAD: i32 = 8;
+const BC_ARROW_W: i32 = 16;
+const BC_FONT: f32 = 13.0;
+
+/// 命中区：段本体或段旁的箭头。
+#[derive(Clone, Debug)]
+struct Hit {
+    rect: windui::geometry::Rect,
+    path: PathBuf,
+    arrow: bool,
+}
+
+pub struct Breadcrumb {
+    app: Rc<AppCtx>,
+    idx: usize,
+    /// 上一次 paint 算出的命中区（paint 是 &self，故用 RefCell）。
+    hits: std::cell::RefCell<Vec<Hit>>,
+    hover: Option<usize>,
+}
+
+impl Breadcrumb {
+    pub fn new(app: Rc<AppCtx>, idx: usize) -> Self {
+        Self {
+            app,
+            idx,
+            hits: std::cell::RefCell::new(Vec::new()),
+            hover: None,
+        }
+    }
+
+    fn hit_at(&self, pos: windui::geometry::Point) -> Option<usize> {
+        self.hits.borrow().iter().position(|h| h.rect.contains(pos))
+    }
+}
+
+impl windui::core::Widget for Breadcrumb {
+    fn measure(
+        &self,
+        avail: windui::geometry::Size,
+        _style: &windui::style::Style,
+        _text: &mut dyn windui::text::TextEngine,
+    ) -> windui::geometry::Size {
+        windui::geometry::Size::new(avail.w, BC_H)
+    }
+
+    fn paint(
+        &self,
+        bounds: windui::geometry::Rect,
+        _content: windui::geometry::Rect,
+        _focused: bool,
+        _enabled: bool,
+        canvas: &mut dyn windui::render::Canvas,
+        _style: &windui::style::Style,
+    ) {
+        use windui::geometry::Rect;
+        use windui::render::Paint;
+        use windui::text::TextStyle;
+        let th = windui::theme::current();
+        let pal = &th.palette;
+        canvas.fill_round_rect(
+            bounds.x as f32,
+            bounds.y as f32,
+            bounds.w as f32,
+            bounds.h as f32,
+            th.metrics.corner_sm,
+            &Paint::fill(pal.surface),
+        );
+        canvas.stroke_round_rect(
+            bounds.x as f32 + 0.5,
+            bounds.y as f32 + 0.5,
+            bounds.w as f32 - 1.0,
+            bounds.h as f32 - 1.0,
+            th.metrics.corner_sm,
+            1.0,
+            &Paint::fill(pal.border),
+        );
+        let path = self.app.pane(self.idx).borrow().path.clone();
+        let crumbs = crumbs_of(&path);
+        let ts = TextStyle::new(BC_FONT);
+        let mut bold = TextStyle::new(BC_FONT);
+        bold.weight = 600;
+        // 每段宽 = 文字 + 内边距，再加箭头区
+        let widths: Vec<i32> = crumbs
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let style = if i + 1 == crumbs.len() { &bold } else { &ts };
+                canvas.measure_text(&c.label, style).w + BC_PAD * 2 + BC_ARROW_W
+            })
+            .collect();
+        let ell_w = canvas.measure_text("…", &ts).w + BC_PAD * 2;
+        let avail = bounds.w - 4;
+        // 从末段往前放；放不下就停，前面折成省略号
+        let mut first = crumbs.len();
+        let mut used = 0;
+        while first > 0 {
+            let w = widths[first - 1];
+            let need = if first - 1 > 0 { ell_w } else { 0 };
+            if used + w + need > avail && first < crumbs.len() {
+                break;
+            }
+            used += w;
+            first -= 1;
+        }
+        let mut hits = Vec::new();
+        let mut x = bounds.x + 2;
+        let y = bounds.y;
+        if first > 0 {
+            let r = Rect::new(x, y, ell_w, bounds.h);
+            canvas.draw_text("…", r, pal.text_muted, windui::spec::Align::Center, &ts);
+            x += ell_w;
+        }
+        for (i, c) in crumbs.iter().enumerate().skip(first) {
+            let is_last = i + 1 == crumbs.len();
+            let seg_w = widths[i] - BC_ARROW_W;
+            let seg = Rect::new(x, y + 2, seg_w, bounds.h - 4);
+            let arrow = Rect::new(x + seg_w, y + 2, BC_ARROW_W, bounds.h - 4);
+            let hi = hits.len();
+            for (r, on) in [
+                (seg, self.hover == Some(hi)),
+                (arrow, self.hover == Some(hi + 1)),
+            ] {
+                if on {
+                    canvas.fill_round_rect(
+                        r.x as f32,
+                        r.y as f32,
+                        r.w as f32,
+                        r.h as f32,
+                        th.metrics.corner_sm,
+                        &Paint::fill(pal.surface_alt),
+                    );
+                }
+            }
+            let text_r = Rect::new(seg.x + BC_PAD, seg.y, seg.w - BC_PAD * 2, seg.h);
+            canvas.draw_text(
+                &c.label,
+                text_r,
+                pal.text,
+                windui::spec::Align::Start,
+                if is_last { &bold } else { &ts },
+            );
+            canvas.draw_text("›", arrow, pal.text_muted, windui::spec::Align::Center, &ts);
+            hits.push(Hit {
+                rect: seg,
+                path: c.path.clone(),
+                arrow: false,
+            });
+            hits.push(Hit {
+                rect: arrow,
+                path: c.path.clone(),
+                arrow: true,
+            });
+            x += widths[i];
+        }
+        *self.hits.borrow_mut() = hits;
+    }
+
+    fn on_event(&mut self, ctx: &mut EventCtx, ev: &windui::event::Event) -> bool {
+        use windui::event::{MouseButton, PointerKind};
+        let windui::event::Event::Pointer(p) = ev else {
+            return false;
+        };
+        match p.kind {
+            PointerKind::Move | PointerKind::Enter => {
+                let h = self.hit_at(p.pos);
+                if h != self.hover {
+                    self.hover = h;
+                    ctx.mark_dirty();
+                }
+                true
+            }
+            PointerKind::Leave => {
+                self.hover = None;
+                ctx.mark_dirty();
+                true
+            }
+            PointerKind::Down if p.button == MouseButton::Left => {
+                let hit = self
+                    .hit_at(p.pos)
+                    .and_then(|i| self.hits.borrow().get(i).cloned());
+                let idx = self.idx;
+                self.app.active.set(idx);
+                match hit {
+                    Some(h) if h.arrow => subdir_menu_at(&self.app, ctx, idx, &h.path, h.rect),
+                    Some(h) => self.app.navigate(idx, h.path, None, true),
+                    None => {
+                        commands::dispatch(&self.app, ctx, Command::GoTo, idx);
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn cursor(&self) -> windui::event::CursorShape {
+        if self.hover.is_some() {
+            windui::event::CursorShape::Hand
+        } else {
+            windui::event::CursorShape::Arrow
+        }
+    }
+}
+
+/// 某目录下的子目录列表，作为面包屑段旁的下拉，锚在 `anchor` 下方。
+fn subdir_menu_at(
+    app: &Rc<AppCtx>,
+    ctx: &mut EventCtx,
+    idx: usize,
+    dir: &Path,
+    anchor: windui::geometry::Rect,
+) {
+    let show_hidden = app.show_hidden.get();
+    let mut dirs: Vec<String> = app
+        .vfs
+        .list(dir, show_hidden)
+        .map(|v| {
+            v.into_iter()
+                .filter(|e| e.is_dir_like())
+                .map(|e| e.name)
+                .collect()
+        })
+        .unwrap_or_default();
+    dirs.sort_by(|a, b| windfm_core::natural_cmp(a, b));
+    if dirs.is_empty() {
+        ctx.toast("没有子目录");
+        return;
+    }
+    let more = dirs.len() > 40;
+    let items: Vec<MenuItem> = dirs
+        .into_iter()
+        .take(40)
+        .map(|name| {
+            let app2 = app.clone();
+            let target = dir.join(&name);
+            MenuItem::run(
+                name,
+                move |_| app2.navigate(idx, target.clone(), None, true),
+                false,
+            )
+        })
+        .chain(more.then(|| MenuItem::run("（更多请进入目录查看）", |_| {}, false).enabled(false)))
+        .collect();
+    ctx.show_dropdown_menu(anchor, items);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 路径拆段() {
+        let v = crumbs_of(Path::new(r"D:\Develop\ws"));
+        let labels: Vec<&str> = v.iter().map(|c| c.label.as_str()).collect();
+        if cfg!(windows) {
+            assert_eq!(labels, vec!["D:", "Develop", "ws"]);
+            assert_eq!(v[0].path, PathBuf::from(r"D:\"));
+        }
+        let u = crumbs_of(Path::new("/usr/bin"));
+        let ul: Vec<&str> = u.iter().map(|c| c.label.as_str()).collect();
+        if !cfg!(windows) {
+            assert_eq!(ul, vec!["/", "usr", "bin"]);
+        }
+    }
+}

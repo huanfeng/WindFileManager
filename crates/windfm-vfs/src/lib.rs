@@ -1,6 +1,7 @@
 //! 虚拟文件系统。操作引擎只依赖 [`Vfs`] trait，本地目录、压缩包（后续）、内存测试替身
 //! 走同一接口，跨 provider 的复制自然成立。
 
+pub mod archive;
 pub mod local;
 pub mod walk;
 
@@ -47,3 +48,10 @@ pub type VfsRef = Arc<dyn Vfs>;
 pub fn local() -> VfsRef {
     Arc::new(local::LocalFs)
 }
+
+/// 本地 + 压缩包（zip 家族只读）的组合 provider：应用默认用这个。
+pub fn composite() -> VfsRef {
+    Arc::new(archive::CompositeFs::new())
+}
+
+pub use archive::{is_archive_name, split_archive_path};

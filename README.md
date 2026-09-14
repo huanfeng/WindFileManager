@@ -17,12 +17,14 @@
 | 类别 | 已有 |
 |------|------|
 | 面板 | 双栏 / 单栏切换、可拖分栏、驱动器栏、地址栏、状态行（已选 / 总数 / 容量 / 卷剩余空间） |
-| 列表 | 名称 / 扩展名 / 大小 / 修改时间四列，表头点击排序、拖边界改宽，系统文件图标，自然序排序，目录优先 |
-| 选择 | TC 语义：光标与标记独立。Insert / Space / Shift+方向 / 小键盘 `+ - *` / Ctrl+A；TC 模式右键即标记、右键拖动连续标记、按住弹菜单；可切资源管理器模式 |
+| 列表 | 名称 / 扩展名 / 大小 / 修改时间四列，表头点击排序、拖边界改宽、右键显隐列，系统文件图标，自然序排序，目录优先 |
+| 选择 | TC 语义：光标与标记独立。Insert / Space / Shift+方向 / 小键盘 `+ - *` / Ctrl+A / Ctrl+点击 / Shift+点击；TC 模式右键即标记、右键拖动连续标记、按住弹菜单；可切资源管理器模式 |
 | 导航 | Enter / Backspace / Alt+← → / Alt+F1 F2 驱动器菜单 / Ctrl+D 常用目录（可增删）/ Ctrl+L 跳转（支持 `~`、`%VAR%`、相对路径）/ Alt+↓ 历史 / 直接打字快速搜索 |
 | 操作 | F5 复制、F6 移动、F7 新建目录、F8 / Delete 删除到回收站、Shift+F8 永久删除、F2 重命名、Shift+F4 新建文件；全部走后台队列，底部任务条显示进度、可取消；冲突询问（覆盖 / 跳过 / 覆盖较旧 / 全部…） |
 | 剪贴板 | Ctrl+C / X / V 在栏间复制移动，Ctrl+Shift+C 复制完整路径 |
-| 查看 | F3 查看 / F4 编辑（可配置外部程序）、Ctrl+Q 快速预览（文本、PNG / SVG）、Alt+Enter 属性、F9 终端 |
+| 查看 | F3 查看 / F4 编辑（可配置外部程序）、Ctrl+Q 快速预览（文本、PNG / SVG，含压缩包内文件）、Alt+Enter 属性、F9 终端 |
+| 压缩包 | zip / jar / apk / epub 等当目录进入、浏览、预览、复制出来（只读；写入后续） |
+| 外部工具 | `config.toml` 的 `[[tools]]`（TC 占位符 `%P %T %N %F %S`），出现在「工具」菜单，可放进工具栏、可绑快捷键（`"Ctrl+1" = "tool:vscode"`） |
 | 容量 | Space 标记目录并后台计算容量，写回大小列；Alt+Shift+Enter 计算全部 |
 | 配置 | TOML：`config.toml` / `keymap.toml`（`hybrid` / `tc` / `explorer` 三档 + 覆盖，认 TC 的 `cm_*` 名）/ `hotdirs.toml`；会话自动保存 |
 
@@ -52,6 +54,27 @@ profile = "hybrid"        # hybrid | tc | explorer
 [bindings]                # 覆盖：值写 none 表示解绑
 "Ctrl+K" = "mkdir"
 "F5" = "cm_Copy"          # TC 命令名也认
+```
+
+## 外部工具与工具栏
+
+```toml
+# config.toml
+[[tools]]
+id = "vscode"
+title = "用 VS Code 打开"
+exe = "code"
+args = "%P"          # %P 源目录 %T 目标目录 %N 光标文件名 %F 光标完整路径 %S 选中文件（加引号）
+
+# toolbar.toml —— kind: command | tool | separator | spacer
+[[items]]
+kind = "command"
+id = "back"
+label = "←"
+
+[[items]]
+kind = "tool"
+id = "vscode"
 ```
 
 ## 结构

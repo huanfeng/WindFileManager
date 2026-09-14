@@ -14,6 +14,7 @@ use windfm_ops::Decision;
 
 use crate::app::AppCtx;
 use crate::commands;
+use crate::menubar;
 use crate::panel::{Body, Header};
 use crate::preview;
 
@@ -53,6 +54,7 @@ pub fn build(app: Rc<AppCtx>) -> Element {
     let main = Element::col()
         .fill()
         .bg_role(Role::Bg)
+        .child(menubar::menu_bar(app.clone()))
         .child(toolbar(app.clone()))
         .child(panes.weight(1.0))
         .child(job_bar(app.clone()))
@@ -65,7 +67,8 @@ pub fn build(app: Rc<AppCtx>) -> Element {
         .child(input_dialog(app.clone()))
         .child(confirm_dialog(app.clone()))
         .child(conflict_dialog(app.clone()))
-        .child(help_dialog(app))
+        .child(help_dialog(app.clone()))
+        .child(about_dialog(app))
 }
 
 /// 不进 Tab 焦点环的小按钮。
@@ -95,28 +98,82 @@ fn cmd_button(app: &Rc<AppCtx>, label: &str, cmd: Command) -> Element {
     })
 }
 
+/// 工具栏：内容来自 `toolbar.toml`（缺省内置一套），重新加载配置时整条重建。
 fn toolbar(app: Rc<AppCtx>) -> Element {
+    let items_sig = app.toolbar;
     Element::row()
         .width_match()
         .height(38)
         .padding_xy(8, 4)
-        .spacing(4)
         .cross(Align::Center)
         .bg_role(Role::Surface)
         .border_edges(Edges::BOTTOM)
-        .child(cmd_button(&app, "←", Command::Back))
-        .child(cmd_button(&app, "→", Command::Forward))
-        .child(cmd_button(&app, "↑", Command::Up))
-        .child(cmd_button(&app, "⟳", Command::Refresh))
-        .child(Element::divider().width(1).height(20))
-        .child(cmd_button(&app, "跳转", Command::GoTo))
-        .child(cmd_button(&app, "常用", Command::HotDirs))
-        .child(cmd_button(&app, "隐藏文件", Command::ToggleHidden))
-        .child(cmd_button(&app, "预览", Command::QuickView))
-        .child(cmd_button(&app, "单栏", Command::TogglePaneLayout))
-        .child(cmd_button(&app, "终端", Command::OpenTerminal))
-        .child(Element::flex_spacer())
-        .child(cmd_button(&app, "?", Command::Help))
+        .child(
+            Element::host_signal(
+                items_sig,
+                move |items: Vec<windfm_core::config::ToolbarItem>| {
+                    let mut row = Element::row().width_match().spacing(4).cross(Align::Center);
+                    for it in items {
+                        row = row.child(toolbar_item(&app, &it));
+                    }
+                    row
+                },
+            )
+            .weight(1.0),
+        )
+}
+
+fn toolbar_item(app: &Rc<AppCtx>, it: &windfm_core::config::ToolbarItem) -> Element {
+    match it.kind.as_str() {
+        "separator" => Element::divider().width(1).height(20),
+        "spacer" => Element::flex_spacer(),
+        "tool" => {
+            let app2 = app.clone();
+            let id = it.id.clone();
+            let title = app
+                .config
+                .borrow()
+                .tools
+                .iter()
+                .find(|t| t.id == id)
+                .map(|t| {
+                    if t.title.is_empty() {
+                        t.id.clone()
+                    } else {
+                        t.title.clone()
+                    }
+                })
+                .unwrap_or_else(|| id.clone());
+            let label = if it.label.is_empty() {
+                title.clone()
+            } else {
+                it.label.clone()
+            };
+            let tip = if it.tooltip.is_empty() {
+                title
+            } else {
+                it.tooltip.clone()
+            };
+            tool_button(&label, &tip).on_click(move |ctx| {
+                commands::run_tool_by_id(&app2, ctx, &id, app2.active_pane());
+            })
+        }
+        _ => match Command::from_id(&it.id) {
+            Some(cmd) => {
+                let label = if it.label.is_empty() {
+                    cmd.label()
+                } else {
+                    it.label.as_str()
+                };
+                let mut b = cmd_button(app, label, cmd);
+                if !it.tooltip.is_empty() {
+                    b = b.tooltip(it.tooltip.clone());
+                }
+                b
+            }
+            None => tool_button(&format!("?{}", it.id), "toolbar.toml 里无法识别的命令"),
+        },
+    }
 }
 
 fn pane_area(app: Rc<AppCtx>, idx: usize) -> Element {
@@ -142,16 +199,8 @@ fn preview_column(app: Rc<AppCtx>) -> Element {
 }
 
 fn pane_column(app: Rc<AppCtx>, idx: usize) -> Element {
-    let addr = app.addr[idx];
     let status = app.status[idx];
-    let app_go = app.clone();
-    let address = Element::text_input(addr, "路径")
-        .width_match()
-        .focusable(false)
-        .on_submit(move |ctx| {
-            let text = addr.get();
-            commands::go_to_text(&app_go, ctx, idx, &text);
-        });
+    let address = menubar::breadcrumb(app.clone(), idx);
 
     let header = Element::leaf()
         .widget(Header::new(app.clone(), idx))
@@ -171,7 +220,8 @@ fn pane_column(app: Rc<AppCtx>, idx: usize) -> Element {
         .fill()
         .spacing(0)
         .child(drive_bar(app.clone(), idx))
-        .child(address.margin_xy(4, 2))
+        .child(address)
+        .child(tab_strip(app.clone(), idx))
         .child(
             Element::col()
                 .fill()
@@ -189,6 +239,43 @@ fn pane_column(app: Rc<AppCtx>, idx: usize) -> Element {
                 .font_size(12.0)
                 .fg_role(Role::TextMuted),
         )
+}
+
+/// 标签条：只有一个标签时隐藏（TC 的默认行为）。点标签切换，"+" 新开，"×" 关当前。
+fn tab_strip(app: Rc<AppCtx>, idx: usize) -> Element {
+    let labels = app.tab_labels[idx];
+    let app_row = app.clone();
+    let app_new = app.clone();
+    let app_close = app.clone();
+    Element::row()
+        .width_match()
+        .height(28)
+        .padding_xy(4, 2)
+        .spacing(2)
+        .cross(Align::Center)
+        .visible_when(move || labels.with(|v| v.first().map(|l| l.len() > 1).unwrap_or(false)))
+        .child(
+            Element::host_signal(labels, move |list: Vec<crate::app::TabLabel>| {
+                let mut row = Element::row().spacing(2).cross(Align::Center);
+                for (k, l) in list.into_iter().enumerate() {
+                    let app2 = app_row.clone();
+                    let mut b = Element::button(l.title)
+                        .small()
+                        .focusable(false)
+                        .on_click(move |_ctx| app2.switch_tab(idx, k));
+                    b = if l.active {
+                        b.outline()
+                    } else {
+                        b.outline_soft().neutral()
+                    };
+                    row = row.child(b);
+                }
+                row
+            })
+            .weight(1.0),
+        )
+        .child(tool_button("+", "新建标签（Ctrl+T）").on_click(move |_| app_new.new_tab(idx, None)))
+        .child(tool_button("×", "关闭标签（Ctrl+W）").on_click(move |_| app_close.close_tab(idx)))
 }
 
 fn drive_bar(app: Rc<AppCtx>, idx: usize) -> Element {
@@ -228,6 +315,7 @@ fn drive_bar(app: Rc<AppCtx>, idx: usize) -> Element {
 fn job_bar(app: Rc<AppCtx>) -> Element {
     let job_text = app.job.text;
     let job_progress = app.job.progress;
+    let scanning = app.job.scanning;
     let visible = app.job.visible;
     let app2 = app.clone();
     Element::row()
@@ -245,7 +333,16 @@ fn job_bar(app: Rc<AppCtx>) -> Element {
                 .font_size(12.0)
                 .max_lines(1),
         )
-        .child(Element::progress(job_progress).width(220))
+        .child(
+            Element::progress(job_progress)
+                .width(220)
+                .visible_when(move || !scanning.get()),
+        )
+        .child(
+            Element::progress_indeterminate()
+                .width(220)
+                .visible_signal(scanning),
+        )
         .child(tool_button("取消", "取消当前任务").on_click(move |_ctx| {
             if let Some(id) = app2.job.current.get() {
                 app2.engine.cancel(id);
@@ -397,6 +494,8 @@ fn confirm_dialog(app: Rc<AppCtx>) -> Element {
                     .small()
                     .outline()
                     .neutral()
+                    // 退出焦点环：模态打开时焦点落到"删除"上，Enter 即确认、Esc 取消。
+                    .focusable(false)
                     .on_click(move |_| show.set(false)),
             )
             .child(
@@ -447,6 +546,37 @@ fn conflict_dialog(app: Rc<AppCtx>) -> Element {
                     .child(mk("全部覆盖较旧", Decision::OverwriteOlder, true, &app))
                     .child(Element::flex_spacer())
                     .child(mk("取消任务", Decision::Cancel, false, &app)),
+            ),
+    )
+}
+
+fn about_dialog(app: Rc<AppCtx>) -> Element {
+    let show = app.dialogs.about_show;
+    let body = Element::col()
+        .width_match()
+        .spacing(6)
+        .child(Element::label(format!("WindFM {}", env!("CARGO_PKG_VERSION"))).font_size(18.0))
+        .child(
+            Element::label("基于 windui 的双栏文件管理器，吸收 Total Commander 的主要优点。")
+                .fg_role(Role::TextMuted),
+        )
+        .child(
+            Element::label(format!("配置目录：{}", app.config_dir.display()))
+                .fg_role(Role::TextMuted),
+        )
+        .child(Element::label("MPL-2.0").fg_role(Role::TextMuted));
+    dialog_box(
+        show,
+        460,
+        "关于",
+        body,
+        Element::row()
+            .width_match()
+            .child(Element::flex_spacer())
+            .child(
+                Element::button("关闭")
+                    .small()
+                    .on_click(move |_| show.set(false)),
             ),
     )
 }

@@ -94,9 +94,16 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
             ctx.mark_layout_dirty();
             ctx.mark_dirty_all();
         }
-        Command::TabNew | Command::TabClose | Command::TabNext | Command::TabPrev => {
-            ctx.toast("标签页将在后续版本提供");
+        Command::TabNew => app.new_tab(pane, None),
+        Command::TabClose => {
+            if app.tab_count(pane) <= 1 {
+                ctx.toast("只剩一个标签了");
+            } else {
+                app.close_tab(pane);
+            }
         }
+        Command::TabNext => app.next_tab(pane, 1),
+        Command::TabPrev => app.next_tab(pane, -1),
         Command::Mark => {
             let mut p = app.pane(pane).borrow_mut();
             let entries = std::mem::take(&mut p.entries);
@@ -397,6 +404,51 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
         }
         Command::Quit => ctx.request_close(),
         Command::Help => app.dialogs.help_show.set(true),
+        Command::About => app.dialogs.about_show.set(true),
+        Command::OpenConfigDir => {
+            let _ = std::fs::create_dir_all(&app.config_dir);
+            if let Err(e) = windfm_shell::open_default(&app.config_dir) {
+                ctx.toast_err(e);
+            }
+        }
+        Command::EditConfig | Command::EditKeymap | Command::EditHotDirs => {
+            let name = match cmd {
+                Command::EditConfig => "config.toml",
+                Command::EditKeymap => "keymap.toml",
+                _ => "hotdirs.toml",
+            };
+            let path = app.config_dir.join(name);
+            // 文件还不存在就先写出当前生效的默认值，用户打开就能看到全部字段。
+            if !path.exists() {
+                let r = match cmd {
+                    Command::EditConfig => {
+                        windfm_core::config::save_toml(&path, &*app.config.borrow())
+                    }
+                    Command::EditKeymap => windfm_core::config::save_toml(
+                        &path,
+                        &windfm_core::config::KeymapConfig::default(),
+                    ),
+                    _ => windfm_core::config::save_toml(
+                        &path,
+                        &windfm_core::config::HotDirsConfig {
+                            dirs: app.hotdirs.borrow().clone(),
+                        },
+                    ),
+                };
+                if let Err(e) = r {
+                    ctx.toast_err(e);
+                    return true;
+                }
+            }
+            if let Err(e) = open_with_default_editor(&path) {
+                ctx.toast_err(e);
+            }
+        }
+        Command::ReloadConfig => {
+            let msg = app.reload_config();
+            ctx.toast(msg);
+            app.refresh_both();
+        }
     }
     app.update_status(pane);
     ctx.mark_dirty_all();
@@ -418,10 +470,23 @@ pub fn activate(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize) {
             app.navigate(pane, target, None, true);
         }
         _ => {
+            let name = target
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            // 压缩包当目录进：只对真实磁盘上的包（包中包暂不支持）
+            if windfm_vfs::is_archive_name(&name) && windfm_vfs::split_archive_path(&path).is_none()
+            {
+                app.navigate(pane, target, None, true);
+                return;
+            }
+            if windfm_vfs::split_archive_path(&target).is_some() {
+                ctx.toast("压缩包内的文件请先复制出来再打开");
+                return;
+            }
             if let Err(e) = windfm_shell::open_default(&target) {
                 ctx.toast_err(format!("打开失败: {e}"));
             }
-            let _ = path;
         }
     }
 }
@@ -469,8 +534,12 @@ pub fn submit_transfer(
     sources: Vec<PathBuf>,
     dest: PathBuf,
 ) {
-    if !dest.is_dir() {
+    if !app.is_dir(&dest) {
         ctx.toast_err(format!("目标不是目录: {}", dest.display()));
+        return;
+    }
+    if windfm_vfs::split_archive_path(&dest).is_some() {
+        ctx.toast_err("暂不支持往压缩包里写入");
         return;
     }
     app.engine.submit(JobSpec {
@@ -559,9 +628,10 @@ pub fn input_ok(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
 pub fn go_to_text(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize, text: &str) {
     let base = app.pane(pane).borrow().path.clone();
     let target = expand_path(text, &base);
-    if target.is_dir() {
+    let meta = app.vfs.metadata(&target).ok();
+    if meta.as_ref().is_some_and(|m| m.is_dir) {
         app.navigate(pane, target, None, true);
-    } else if target.is_file() {
+    } else if meta.is_some() {
         // 输入的是文件：进它所在目录并把光标放上去
         let name = target.file_name().map(|n| n.to_string_lossy().into_owned());
         if let Some(dir) = target.parent() {
@@ -753,6 +823,38 @@ fn history_menu(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize) {
     ctx.show_menu(Point::new(b.x + 8, b.y + 8), items, 260);
 }
 
+/// 面板空白区右键：针对当前目录的菜单。
+pub fn background_menu_items(app: &Rc<AppCtx>, pane: usize) -> Vec<MenuItem> {
+    let km = app.keymap.borrow();
+    let item = |cmd: Command, enabled: bool| {
+        let app2 = app.clone();
+        let mut mi = MenuItem::run(
+            cmd.label(),
+            move |ctx| {
+                dispatch(&app2, ctx, cmd, pane);
+            },
+            false,
+        );
+        if let Some(k) = km.chords_of(cmd).first() {
+            mi = mi.shortcut(k.clone());
+        }
+        mi.enabled(enabled)
+    };
+    vec![
+        item(Command::MkDir, true),
+        item(Command::NewFile, true),
+        item(
+            Command::ClipboardPaste,
+            !app.clipboard.borrow().paths.is_empty(),
+        ),
+        MenuItem::separator(),
+        item(Command::MarkAll, true),
+        item(Command::Refresh, true),
+        item(Command::OpenTerminal, true),
+        item(Command::Properties, true),
+    ]
+}
+
 /// 面板右键菜单。
 pub fn context_menu_items(app: &Rc<AppCtx>, pane: usize) -> Vec<MenuItem> {
     let has_target = !app.pane(pane).borrow().target_paths().is_empty();
@@ -799,4 +901,110 @@ pub fn context_menu_items(app: &Rc<AppCtx>, pane: usize) -> Vec<MenuItem> {
         item(Command::OpenTerminal, true),
         item(Command::Properties, true),
     ]
+}
+
+/// 表头右键：列显隐菜单。
+pub fn columns_menu_items(app: &Rc<AppCtx>, pane: usize) -> Vec<MenuItem> {
+    let visible: Vec<crate::panel::ColumnId> = app
+        .pane(pane)
+        .borrow()
+        .columns
+        .iter()
+        .map(|c| c.id)
+        .collect();
+    crate::panel::ColumnId::ALL
+        .iter()
+        .map(|&id| {
+            let app2 = app.clone();
+            let on = visible.contains(&id);
+            MenuItem::run(
+                id.title(),
+                move |ctx| {
+                    app2.toggle_column(pane, id);
+                    ctx.mark_layout_dirty();
+                    ctx.mark_dirty_all();
+                },
+                on,
+            )
+            .enabled(id != crate::panel::ColumnId::Name)
+        })
+        .collect()
+}
+
+/// 展开外部工具的参数模板（TC 占位符）：
+/// `%P` 源目录、`%T` 目标目录（另一栏）、`%N` 光标文件名、`%F` 光标完整路径、
+/// `%S` 选中文件的完整路径（各自加引号、空格分隔）、`%%` 字面百分号。
+pub fn expand_placeholders(app: &Rc<AppCtx>, pane: usize, tpl: &str) -> String {
+    let other = AppCtx::other(pane);
+    let (src, name, full, selected) = {
+        let p = app.pane(pane).borrow();
+        let name = p
+            .cursor_entry()
+            .filter(|e| !e.is_parent())
+            .map(|e| e.name.clone())
+            .unwrap_or_default();
+        let full = if name.is_empty() {
+            String::new()
+        } else {
+            p.path.join(&name).to_string_lossy().into_owned()
+        };
+        let selected = p
+            .target_paths()
+            .iter()
+            .map(|x| format!("\"{}\"", x.display()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        (p.path.to_string_lossy().into_owned(), name, full, selected)
+    };
+    let target = app.pane(other).borrow().path.to_string_lossy().into_owned();
+    let mut out = String::new();
+    let mut chars = tpl.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('P') => out.push_str(&src),
+            Some('T') => out.push_str(&target),
+            Some('N') => out.push_str(&name),
+            Some('F') => out.push_str(&full),
+            Some('S') => out.push_str(&selected),
+            Some('%') => out.push('%'),
+            Some(o) => {
+                out.push('%');
+                out.push(o);
+            }
+            None => out.push('%'),
+        }
+    }
+    out
+}
+
+/// 运行 `config.toml` 里 id 为 `tool_id` 的外部工具。
+pub fn run_tool_by_id(app: &Rc<AppCtx>, ctx: &mut EventCtx, tool_id: &str, pane: usize) {
+    let tool = app
+        .config
+        .borrow()
+        .tools
+        .iter()
+        .find(|t| t.id == tool_id)
+        .cloned();
+    let Some(tool) = tool else {
+        ctx.toast_err(format!(
+            "没有名为 {tool_id} 的工具（见 config.toml 的 [[tools]]）"
+        ));
+        return;
+    };
+    let args = expand_placeholders(app, pane, &tool.args);
+    let cwd_text = expand_placeholders(app, pane, &tool.cwd);
+    let cwd = if cwd_text.trim().is_empty() {
+        app.pane(pane).borrow().path.clone()
+    } else {
+        PathBuf::from(cwd_text)
+    };
+    let exe = expand_placeholders(app, pane, &tool.exe);
+    if let Err(e) = windfm_shell::run_tool(&exe, &args, &cwd) {
+        ctx.toast_err(e);
+    }
 }

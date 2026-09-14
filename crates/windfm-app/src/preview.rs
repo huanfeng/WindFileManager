@@ -58,48 +58,49 @@ pub fn refresh(app: &Rc<AppCtx>) {
     let path = app.pane(app.active_pane()).borrow().cursor_path();
     LAST.with(|l| *l.borrow_mut() = path.clone());
     let p = match path {
-        Some(p) => make_preview(&p),
+        Some(p) => make_preview(app.vfs.as_ref(), &p),
         None => Preview::Empty,
     };
     app.preview.set(vec![p]);
 }
 
-fn make_preview(path: &Path) -> Preview {
+fn make_preview(vfs: &dyn windfm_vfs::Vfs, path: &Path) -> Preview {
     let title = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let Ok(md) = std::fs::metadata(path) else {
+    let Ok(md) = vfs.metadata(path) else {
         return Preview::Info {
             title,
             lines: vec!["无法读取".into()],
         };
     };
-    if md.is_dir() {
+    if md.is_dir {
         return Preview::Info {
             title,
             lines: vec![
                 "目录".into(),
-                md.modified()
+                md.modified
                     .map(|t| format!("修改于 {}", format_time(t, "%Y-%m-%d %H:%M")))
                     .unwrap_or_default(),
             ],
         };
     }
     let ext = windfm_core::entry::split_ext(&title).1.to_ascii_lowercase();
-    if matches!(ext.as_str(), "png" | "svg") {
+    // 图片控件按路径加载，只认真实文件；包内图片先当二进制处理
+    if matches!(ext.as_str(), "png" | "svg") && windfm_vfs::split_archive_path(path).is_none() {
         return Preview::Image {
             title,
             path: path.to_path_buf(),
         };
     }
     let mut lines = vec![
-        format!("大小 {}（{} 字节）", human_size(md.len()), md.len()),
-        md.modified()
+        format!("大小 {}（{} 字节）", human_size(md.size), md.size),
+        md.modified
             .map(|t| format!("修改于 {}", format_time(t, "%Y-%m-%d %H:%M:%S")))
             .unwrap_or_default(),
     ];
-    match read_text_head(path) {
+    match read_text_head(vfs, path) {
         Some((body, truncated)) => Preview::Text {
             title,
             body,
@@ -113,9 +114,9 @@ fn make_preview(path: &Path) -> Preview {
 }
 
 /// 读文件头部当文本；含 NUL 字节视为二进制。UTF-8 优先，UTF-16 LE/BE 按 BOM 识别。
-fn read_text_head(path: &Path) -> Option<(String, bool)> {
+fn read_text_head(vfs: &dyn windfm_vfs::Vfs, path: &Path) -> Option<(String, bool)> {
     use std::io::Read;
-    let mut f = std::fs::File::open(path).ok()?;
+    let mut f = vfs.open_read(path).ok()?;
     let mut buf = vec![0u8; TEXT_LIMIT + 1];
     let mut n = 0;
     while n < buf.len() {

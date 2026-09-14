@@ -6,9 +6,11 @@ mod app;
 mod commands;
 mod icons;
 mod keys;
+mod menubar;
 mod panel;
 mod preview;
 mod ui;
+mod watch;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -30,12 +32,20 @@ fn main() {
     let session: Session = load_or_warn(&session_path);
 
     let dark = windui::event::system_prefers_dark();
+    // 默认 GPU（Windows 走 Direct2D），建不起来自动回退软件光栅：软件光栅在这个窗口
+    // 尺寸下每次重绘要几毫秒，拖列、悬停、滚动都会发涩。
+    let renderer = if config.renderer.eq_ignore_ascii_case("software") {
+        Renderer::Software
+    } else {
+        Renderer::Auto
+    };
     let mut win = App::new(
         "WindFM",
         session.window_w.max(640),
         session.window_h.max(400),
     )
     .min_size(640, 400)
+    .renderer(renderer)
     .theme(if dark {
         Theme::dark()
     } else {
