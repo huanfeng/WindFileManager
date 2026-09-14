@@ -51,12 +51,52 @@ pub fn build(app: Rc<AppCtx>) -> Element {
         );
     let _ = app_h;
 
+    // 目录树侧栏：最左一列，可拖宽，随会话记忆
+    let show_tree = app.show_tree;
+    let tree_ratio = app.tree_ratio;
+    let tree_handle = Element::leaf()
+        .widget(SplitHandle::new(
+            Axis::Horizontal,
+            tree_ratio,
+            SplitOpts::default(),
+        ))
+        .width(6)
+        .height_match()
+        .visible_when(move || show_tree.get());
+    let tree_col = Element::col()
+        .fill()
+        .margin_xy(4, 0)
+        .bg_role(Role::Surface)
+        .border_role(Role::Border, 1)
+        .child(
+            Element::scroll().fill().child(
+                Element::leaf()
+                    .widget(crate::tree::DirTree::new(app.clone()))
+                    .width_match()
+                    .reactive(),
+            ),
+        )
+        .weight_when(move || tree_ratio.get())
+        .visible_when(move || show_tree.get());
+    let workspace = Element::row()
+        .fill()
+        .cross(Align::Stretch)
+        .child(tree_col)
+        .child(tree_handle)
+        .child(panes.weight_when(move || {
+            if show_tree.get() {
+                1.0 - tree_ratio.get()
+            } else {
+                1.0
+            }
+        }));
+
     let main = Element::col()
         .fill()
         .bg_role(Role::Bg)
         .child(menubar::menu_bar(app.clone()))
         .child(toolbar(app.clone()))
-        .child(panes.weight(1.0))
+        .child(workspace.weight(1.0))
         .child(job_bar(app.clone()))
         .child(fkey_bar(app.clone()));
 

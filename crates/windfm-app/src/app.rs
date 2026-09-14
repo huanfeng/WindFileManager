@@ -273,6 +273,8 @@ pub struct AppCtx {
     pub config_dir: PathBuf,
     pub vfs: VfsRef,
     pub engine: Engine,
+    /// 目录容量服务（Everything 借力 / 并行遍历 + 缓存）。
+    pub size: std::sync::Arc<windfm_size::SizeService>,
     pub tx: Sender<UiMsg>,
     pub icons: RefCell<IconCache>,
     pub dialogs: Dialogs,
@@ -283,6 +285,9 @@ pub struct AppCtx {
     pub ratio: Signal<f32>,
     pub show_hidden: Cell<bool>,
     pub single_layout: Signal<bool>,
+    /// 目录树侧栏。
+    pub show_tree: Signal<bool>,
+    pub tree_ratio: Signal<f32>,
     pub drives: RefCell<Vec<Drive>>,
     pub quick_view: Signal<bool>,
     /// 快速预览的内容（文本或图片路径），随光标变化重建。
@@ -307,7 +312,11 @@ impl AppCtx {
     ) -> Rc<AppCtx> {
         let vfs = windfm_vfs::composite();
         let tx_engine = tx.clone();
-        let engine = Engine::new(vfs.clone(), move |ev| {
+        let size = std::sync::Arc::new(windfm_size::SizeService::new(
+            config.size_everything,
+            config.size_threads,
+        ));
+        let engine = Engine::with_size(vfs.clone(), Some(size.clone()), move |ev| {
             let _ = tx_engine.send(UiMsg::Job(ev));
         });
         let (keymap, bad) = keymap_cfg.build();
@@ -361,6 +370,7 @@ impl AppCtx {
             config_dir,
             vfs,
             engine,
+            size,
             tx,
             icons: RefCell::new(IconCache::default()),
             dialogs: Dialogs::new(),
@@ -377,6 +387,8 @@ impl AppCtx {
             status: [signal(String::new()), signal(String::new())],
             ratio: signal(session.ratio.clamp(0.1, 0.9)),
             single_layout: signal(false),
+            show_tree: signal(session.tree_show),
+            tree_ratio: signal(session.tree_ratio.clamp(0.1, 0.5)),
             drives: RefCell::new(windfm_shell::list_drives()),
             quick_view: signal(false),
             preview: signal(Vec::new()),
@@ -674,7 +686,10 @@ impl AppCtx {
         use windfm_core::config::{load_toml, HotDirsConfig, KeymapConfig};
         let mut notes = Vec::new();
         match load_toml::<Config>(&self.config_dir.join("config.toml")) {
-            Ok(c) => *self.config.borrow_mut() = c,
+            Ok(c) => {
+                self.size.set_use_everything(c.size_everything);
+                *self.config.borrow_mut() = c;
+            }
             Err(e) => notes.push(e),
         }
         match load_toml::<KeymapConfig>(&self.config_dir.join("keymap.toml")) {
@@ -929,6 +944,10 @@ impl AppCtx {
                 if let Some(d) = dest_dir {
                     dirs.push(d);
                 }
+                // 动过的目录，容量缓存作废
+                for d in &dirs {
+                    self.size.invalidate(d);
+                }
                 // 操作完成后源面板取消标记（TC 行为）
                 for i in 0..2 {
                     let is_src = {
@@ -992,6 +1011,8 @@ impl AppCtx {
             active: self.active.get(),
             ratio: self.ratio.get(),
             show_hidden: self.show_hidden.get(),
+            tree_show: self.show_tree.get(),
+            tree_ratio: self.tree_ratio.get(),
             window_w: window.0,
             window_h: window.1,
             ..Session::default()

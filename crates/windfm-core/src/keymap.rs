@@ -164,6 +164,7 @@ impl Keymap {
             ("F1", Command::Help),
             ("Ctrl+Shift+C", Command::CopyFullPaths),
             ("Alt+Shift+F4", Command::TogglePaneLayout),
+            ("Alt+F10", Command::ToggleTree),
         ];
         for (k, c) in common {
             km.bind(k, *c);

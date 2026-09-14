@@ -34,6 +34,7 @@ pub struct SettingsUi {
     terminal: Signal<String>,
     renderer: Signal<usize>,
     profile: Signal<usize>,
+    size_everything: Signal<bool>,
 }
 
 impl SettingsUi {
@@ -54,6 +55,7 @@ impl SettingsUi {
             terminal: signal(String::new()),
             renderer: signal(0),
             profile: signal(0),
+            size_everything: signal(true),
         }
     }
 
@@ -70,6 +72,7 @@ impl SettingsUi {
         self.confirm_copy.set(c.confirm_copy);
         self.right_delay.set(c.right_menu_delay_ms.to_string());
         self.date_format.set(c.date_format.clone());
+        self.size_everything.set(c.size_everything);
         self.viewer.set(c.viewer.clone());
         self.editor.set(c.editor.clone());
         self.terminal.set(c.terminal.clone());
@@ -116,6 +119,7 @@ impl SettingsUi {
         cfg.editor = self.editor.get().trim().to_string();
         cfg.terminal = self.terminal.get().trim().to_string();
         cfg.renderer = RENDERERS[self.renderer.get().min(1)].to_string();
+        cfg.size_everything = self.size_everything.get();
 
         let _ = std::fs::create_dir_all(&app.config_dir);
         if let Err(e) = save_toml(&app.config_dir.join("config.toml"), &cfg) {
@@ -200,6 +204,10 @@ pub fn settings_dialog(app: Rc<AppCtx>) -> Element {
         .child(row(
             "渲染后端",
             Element::segmented(vec!["自动（GPU 优先）", "软件光栅"], s.renderer),
+        ))
+        .child(Element::checkbox(
+            "计算目录容量时借用 Everything 的索引（它正在运行时）",
+            s.size_everything,
         ))
         .child(
             Element::label("外部工具、工具栏、常用目录仍在 TOML 里编辑（菜单栏「配置」）。")

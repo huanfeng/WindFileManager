@@ -11,5 +11,15 @@ pub mod engine;
 pub mod ops;
 
 pub use engine::{Engine, JobId};
+
+/// 目录容量的快速提供者（Everything IPC、并行遍历、将来的 MFT 索引）。
+/// 返回 `None` 表示不适用（压缩包内等），引擎退回逐目录 vfs 遍历。
+pub trait SizeProvider: Send + Sync {
+    fn dir_stats(
+        &self,
+        path: &std::path::Path,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Option<DirStats>;
+}
 pub use ops::{Decision, JobEvent, JobKind, JobSpec};
 pub use windfm_vfs::walk::DirStats;

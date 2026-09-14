@@ -106,6 +106,8 @@ pub enum JobEvent {
 
 /// 执行现场：把回调、取消标志、计数收在一起，各操作函数少传参数。
 pub(crate) struct Run<'a> {
+    /// 容量计算的快速提供者；没有就逐目录遍历。
+    pub size: Option<&'a dyn crate::SizeProvider>,
     pub id: JobId,
     pub vfs: &'a dyn Vfs,
     pub cancel: &'a AtomicBool,
@@ -130,12 +132,14 @@ impl<'a> Run<'a> {
         vfs: &'a dyn Vfs,
         cancel: &'a AtomicBool,
         report: &'a dyn Fn(JobEvent),
+        size: Option<&'a dyn crate::SizeProvider>,
     ) -> Self {
         Self {
             id,
             vfs,
             cancel,
             report,
+            size,
             items_done: 0,
             total_items: 0,
             bytes_done: 0,
@@ -529,7 +533,14 @@ fn run_calc(run: &mut Run<'_>, spec: &JobSpec) {
     let mut total = DirStats::default();
     let mut cancelled = false;
     for src in &spec.sources {
-        match walk::dir_stats(run.vfs, src, run.cancel) {
+        // 先问快速提供者（Everything / 并行遍历），不适用再逐目录走 vfs
+        let fast = run.size.and_then(|p| p.dir_stats(src, run.cancel));
+        let r = match fast {
+            Some(st) => Ok(st),
+            None if run.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")),
+            None => walk::dir_stats(run.vfs, src, run.cancel),
+        };
+        match r {
             Ok(st) => {
                 total.bytes += st.bytes;
                 total.files += st.files;

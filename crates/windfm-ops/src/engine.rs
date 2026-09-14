@@ -8,6 +8,7 @@ use std::thread;
 use windfm_vfs::VfsRef;
 
 use crate::ops::{run_job, JobEvent, JobSpec, Run};
+use crate::SizeProvider;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct JobId(pub u64);
@@ -29,6 +30,15 @@ pub struct Engine {
 impl Engine {
     /// 启动工作线程。`report` 在工作线程上被调用，须自行把事件送回 UI 线程。
     pub fn new(vfs: VfsRef, report: impl Fn(JobEvent) + Send + 'static) -> Engine {
+        Self::with_size(vfs, None, report)
+    }
+
+    /// 带容量快速提供者的引擎。
+    pub fn with_size(
+        vfs: VfsRef,
+        size: Option<Arc<dyn SizeProvider>>,
+        report: impl Fn(JobEvent) + Send + 'static,
+    ) -> Engine {
         let (tx, rx) = mpsc::channel::<Queued>();
         let cancels: Arc<Mutex<HashMap<JobId, Arc<AtomicBool>>>> = Default::default();
         let cancels_w = cancels.clone();
@@ -37,7 +47,8 @@ impl Engine {
             .spawn(move || {
                 for q in rx {
                     {
-                        let mut run = Run::new(q.id, vfs.as_ref(), &q.cancel, &report);
+                        let mut run =
+                            Run::new(q.id, vfs.as_ref(), &q.cancel, &report, size.as_deref());
                         run_job(&mut run, &q.spec);
                     }
                     cancels_w.lock().unwrap().remove(&q.id);
@@ -82,6 +93,7 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::ops::{Decision, JobKind};
+    use crate::DirStats;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::mpsc::Receiver;
@@ -327,6 +339,39 @@ mod tests {
                 .len(),
             0
         );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// 带快速提供者：本地目录问提供者，压缩包内退回 vfs 遍历。
+    #[test]
+    fn 容量计算走快速提供者() {
+        struct Fake;
+        impl crate::SizeProvider for Fake {
+            fn dir_stats(&self, path: &std::path::Path, _c: &AtomicBool) -> Option<DirStats> {
+                (windfm_vfs::split_archive_path(path).is_none()).then_some(DirStats {
+                    bytes: 4242,
+                    files: 7,
+                    dirs: 1,
+                })
+            }
+        }
+        let d = temp("calcfast");
+        tree(&d);
+        let (tx, rx) = mpsc::channel();
+        let e = Engine::with_size(windfm_vfs::composite(), Some(Arc::new(Fake)), move |ev| {
+            let _ = tx.send(ev);
+        });
+        e.submit(JobSpec {
+            kind: JobKind::CalcSize,
+            sources: vec![d.join("src")],
+            dest_dir: None,
+        });
+        loop {
+            if let JobEvent::Finished { stats, .. } = rx.recv().unwrap() {
+                assert_eq!(stats.unwrap().bytes, 4242, "应采用提供者的结果");
+                break;
+            }
+        }
         let _ = fs::remove_dir_all(&d);
     }
 

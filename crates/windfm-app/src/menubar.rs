@@ -92,6 +92,7 @@ const MENUS: &[MenuDef] = &[
             Some(Command::ToggleHidden),
             Some(Command::QuickView),
             Some(Command::TogglePaneLayout),
+            Some(Command::ToggleTree),
         ],
     ),
     (

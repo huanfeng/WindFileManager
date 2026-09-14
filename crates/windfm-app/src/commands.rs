@@ -487,6 +487,11 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
         Command::Quit => ctx.request_close(),
         Command::Help => app.dialogs.help_show.set(true),
         Command::About => app.dialogs.about_show.set(true),
+        Command::ToggleTree => {
+            let v = !app.show_tree.get();
+            app.show_tree.set(v);
+            ctx.mark_layout_dirty();
+        }
         Command::Settings => app.settings.open(app),
         Command::OpenConfigDir => {
             let _ = std::fs::create_dir_all(&app.config_dir);

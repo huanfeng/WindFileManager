@@ -42,6 +42,9 @@ pub struct Session {
     pub active: usize,
     pub ratio: f32,
     pub show_hidden: bool,
+    /// 目录树侧栏是否显示、占宽比例。
+    pub tree_show: bool,
+    pub tree_ratio: f32,
     pub window_w: i32,
     pub window_h: i32,
 }
@@ -53,6 +56,8 @@ impl Default for Session {
             active: 0,
             ratio: 0.5,
             show_hidden: false,
+            tree_show: false,
+            tree_ratio: 0.2,
             window_w: 1100,
             window_h: 700,
         }

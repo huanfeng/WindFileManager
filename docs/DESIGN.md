@@ -223,7 +223,7 @@ elevated = false
 ### 5.1 双栏与单窗口模式
 
 - 布局：`Element::row/col` 装两个 `PanePanel`，中间是可拖拽分隔条（需 windui 提供 `split` 容器，或先用固定权重 + 快捷键调整比例过渡）。
-- 单窗口模式 = `Layout::Single`：只显示活动面板，左侧可选目录树/常用目录侧栏（资源管理器习惯）。此时 `copy/move` 没有"另一栏"，弹出目标选择对话框（带最近目录、书签、当前另一标签页）。
+- 单窗口模式 = `Layout::Single`：只显示活动面板，左侧可选目录树侧栏（资源管理器习惯）。**已做**：`tree.rs` 自绘 `DirTree`，懒加载子目录，每帧比对活动栏路径自动 reveal（途经的隐藏目录不在列表里时按磁盘补进树），Alt+F10 切换，宽度与显隐随会话。此时 `copy/move` 没有"另一栏"，弹出目标选择对话框（带最近目录、书签、当前另一标签页）。
 - Tab 切换活动面板；`Ctrl+U` 交换；`Ctrl+Shift+H/V` 切横/竖分栏；快捷键一键在双栏与单栏之间切换。
 - 每个面板：标签栏 → 驱动器栏（可选） → 地址栏 → 表头 → 列表 → 状态行（`已选 3 / 128 个，12.4 MB / 3.2 GB`）。
 
@@ -400,6 +400,8 @@ Everything 的技术本质是两件事：**直接读 NTFS 主文件表（MFT）�
 
 - Space 触发当前光标目录；`Alt+Shift+Enter` 计算所有子目录；结果写回列表、标记已计算。
 - `MftIndex` 作为可选组件（配置开关 + 提权提示），M3 实现；`FastWalk` 是 M2 必备底座；`EverythingIpc` 成本极低，与 FastWalk 同期。
+- **进展（2026-09-05）**：`windfm-size` crate 已有 `EverythingIpc`（`WM_COPYDATA` QUERY2W，只请求 SIZE 字段，1.4 / 1.5a 两个窗口类名都认）与 `FastWalk`（共享目录栈的 N 线程遍历）+ 45 s 缓存；引擎经 `SizeProvider` trait 接入，压缩包内退回 vfs 遍历。真机对比：`~/.cargo/registry` 5 万文件，Everything 0.5 s，并行遍历 2.3 s，结果一致。`MftIndex` 需管理员权限打开卷句柄，本机开发会话未提权，留待提权后实现与验证。
+- **进展（2026-09-05）**：`windfm-size` crate 已有 `EverythingIpc`（`WM_COPYDATA` QUERY2W，只请求 SIZE 字段，1.4 / 1.5a 两个窗口类名都认）与 `FastWalk`（共享目录栈的 N 线程遍历）+ 45 s 缓存；引擎经 `SizeProvider` trait 接入，压缩包内退回 vfs 遍历。真机对比：`~/.cargo/registry` 5 万文件，Everything 0.5 s，并行遍历 2.3 s，结果一致。`MftIndex` 需管理员权限打开卷句柄，本机开发会话未提权，留待提权后实现与验证。
 - macOS 没有 MFT 等价物，走 `FastWalk` + 缓存（APFS 的目录统计需 `getattrlist` 的 `ATTR_DIR_ALLOCSIZE`，只对开启了目录统计的卷有效，作为加速项试探）。
 
 ### 5.11 配置体系

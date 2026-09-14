@@ -1,0 +1,19 @@
+[package]
+name = "windfm-size"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WindFM 目录容量服务：Everything IPC 借力、并行遍历、结果缓存。"
+
+[dependencies]
+windfm-vfs.workspace = true
+windfm-ops.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_Graphics_Gdi",
+] }

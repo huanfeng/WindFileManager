@@ -61,6 +61,10 @@ pub struct Config {
     /// F9 终端。空串 = 平台默认。
     pub terminal: String,
     pub tools: Vec<Tool>,
+    /// 目录容量：Everything 正在运行时借它的索引（毫秒级），关掉则总是自己遍历。
+    pub size_everything: bool,
+    /// 自己遍历时的线程数，0 = 按 CPU 数自动。
+    pub size_threads: usize,
     /// 渲染后端：`auto`（GPU 优先，建不起来自动回退软件光栅）或 `software`。
     /// 软件光栅在 1100×700 的窗口上每次悬停重绘都要几毫秒，拖列、滚动会明显发涩。
     pub renderer: String,
@@ -81,6 +85,8 @@ impl Default for Config {
             editor: String::new(),
             terminal: String::new(),
             tools: Vec::new(),
+            size_everything: true,
+            size_threads: 0,
             renderer: "auto".to_string(),
         }
     }
@@ -164,6 +170,7 @@ impl Default for ToolbarConfig {
                 ToolbarItem::command("toggle_hidden", "隐藏文件"),
                 ToolbarItem::command("view.quick", "预览"),
                 ToolbarItem::command("layout.toggle", "单栏"),
+                ToolbarItem::command("tree.toggle", "树"),
                 ToolbarItem::command("terminal", "终端"),
                 ToolbarItem::spacer(),
                 ToolbarItem::command("help", "F1 帮助"),

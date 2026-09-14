@@ -55,6 +55,7 @@ commands! {
     GoTo = "goto", "跳转到路径", tc = "cm_EditPath";
     HistoryMenu = "history.menu", "历史目录", tc = "cm_DirectoryHistory";
     TogglePaneLayout = "layout.toggle", "切换双栏 / 单栏";
+    ToggleTree = "tree.toggle", "目录树侧栏";
     // ---- 标签 ----
     TabNew = "tab.new", "新建标签", tc = "cm_OpenNewTab";
     TabClose = "tab.close", "关闭标签", tc = "cm_CloseCurrentTab";

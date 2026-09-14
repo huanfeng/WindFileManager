@@ -10,6 +10,7 @@ mod menubar;
 mod panel;
 mod preview;
 mod settings;
+mod tree;
 mod ui;
 mod watch;
 
