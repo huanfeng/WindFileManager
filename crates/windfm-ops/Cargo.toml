@@ -1,0 +1,11 @@
+[package]
+name = "windfm-ops"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WindFM 文件操作引擎：复制 / 移动 / 删除 / 容量计算，后台队列 + 进度 + 冲突询问。"
+
+[dependencies]
+windfm-core.workspace = true
+windfm-vfs.workspace = true
+trash.workspace = true
