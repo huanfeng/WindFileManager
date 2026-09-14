@@ -10,3 +10,17 @@ pub mod open;
 pub use drives::{list_drives, Drive, DriveKind};
 pub use icons::{file_icon_rgba, IconKey, RgbaIcon};
 pub use open::{open_default, open_terminal, run_tool, show_properties};
+
+/// 此刻 Shift 是否按着。外部拖放（WM_DROPFILES）不带修饰键，落下时问一次：按着 = 移动。
+pub fn shift_held() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
+        // 最高位 = 当前按下
+        (unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) } as u16 & 0x8000) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}

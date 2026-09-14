@@ -18,4 +18,6 @@ windows = { workspace = true, features = [
     "Win32_System_Com",
     # SHELLEXECUTEINFOW 的 hkeyClass 字段是 HKEY，结构体定义本身挂在这个 feature 下。
     "Win32_System_Registry",
+    # 外部程序拖入文件时 WM_DROPFILES 不带修饰键，得自己问一下 Shift 是否按着。
+    "Win32_UI_Input_KeyboardAndMouse",
 ] }

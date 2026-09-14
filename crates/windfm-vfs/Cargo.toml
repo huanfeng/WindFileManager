@@ -10,3 +10,6 @@ windfm-core.workspace = true
 chrono.workspace = true
 # 只要 deflate 解压；默认 feature 会拉进 aes / bzip2 / lzma / zstd / xz 一整串。
 zip = { version = "8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+tar = { version = "0.4", default-features = false }
+# gzip 解压走 zlib-rs，与 zip 共用同一个 deflate 后端。
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }

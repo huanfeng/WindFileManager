@@ -42,8 +42,12 @@ impl PaneWatcher {
     }
 
     /// 改盯 `dir`。失败（网络盘、权限）静默放弃——没有监视只是不自动刷新。
+    /// 压缩包内的路径盯包所在的目录：包文件一变（打包、包内删除）面板就重列。
     pub fn watch(&mut self, dir: &Path) {
         self.watcher = None;
+        let outer = windfm_vfs::split_archive_path(dir)
+            .and_then(|(a, _)| a.parent().map(|p| p.to_path_buf()));
+        let dir = outer.as_deref().unwrap_or(dir);
         let etx = self.events.clone();
         let Ok(mut w) = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             if let Ok(ev) = res {

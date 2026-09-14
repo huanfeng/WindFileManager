@@ -257,7 +257,8 @@ impl<'a> Run<'a> {
         modified: Option<std::time::SystemTime>,
     ) -> io::Result<()> {
         let mut r = self.vfs.open_read(from)?;
-        let mut w = self.vfs.create(to)?;
+        let size_hint = self.vfs.metadata(from).ok().map(|m| m.size);
+        let mut w = self.vfs.create_with(to, modified, size_hint)?;
         let mut buf = vec![0u8; CHUNK];
         let result: io::Result<()> = (|| {
             loop {

@@ -121,10 +121,34 @@ pub type PaneRef = Rc<RefCell<PaneState>>;
 pub enum InputKind {
     MkDir,
     NewFile,
-    Rename { old: String },
+    Rename {
+        old: String,
+    },
     GoTo,
     Copy,
     Move,
+    /// 打包：文本是目标 zip 路径。
+    Pack,
+    /// 解包：文本是目标目录；列表是要解的压缩包。
+    Unpack(Vec<PathBuf>),
+    /// 拖放确认：源已定，文本是目标目录。
+    Drop {
+        sources: Vec<PathBuf>,
+        copy: bool,
+    },
+}
+
+/// 正在进行的面板内拖放。由按下的那个面板正文持有指针捕获并更新；两个面板绘制时
+/// 都读它来画落点高亮与角标。
+#[derive(Clone, Debug)]
+pub struct DragState {
+    pub from_pane: usize,
+    pub sources: Vec<PathBuf>,
+    pub pos: Point,
+    /// 落点：(面板, 行)。行是 `Some` 且为目录时落进该目录，否则落进面板当前目录。
+    pub target: Option<(usize, Option<usize>)>,
+    /// 落点面板正文的可见视口（画整栏高亮用）。
+    pub viewport: Rect,
 }
 
 /// 确认对话框确定后要做的事。
@@ -250,6 +274,10 @@ pub struct AppCtx {
     pub quick_view: Signal<bool>,
     /// 快速预览的内容（文本或图片路径），随光标变化重建。
     pub preview: Signal<Vec<crate::preview::Preview>>,
+    /// 面板内拖放进行中的状态。
+    pub drag: RefCell<Option<DragState>>,
+    /// 每栏正文控件的节点 id：拖放时据此从节点树读当前几何算落点。
+    pub pane_nodes: [Cell<Option<windui::core::NodeId>>; 2],
 }
 
 impl AppCtx {
@@ -336,6 +364,8 @@ impl AppCtx {
             drives: RefCell::new(windfm_shell::list_drives()),
             quick_view: signal(false),
             preview: signal(Vec::new()),
+            drag: RefCell::new(None),
+            pane_nodes: [Cell::new(None), Cell::new(None)],
         });
         for i in 0..2 {
             let p = app.panes[i].borrow().path.clone();
@@ -1015,6 +1045,48 @@ fn tab_title(p: &Path) -> String {
 }
 
 /// 两个目录路径是否指同一目录（忽略末尾分隔符与大小写差异——Windows 上盘符大小写常不一致）。
+impl AppCtx {
+    /// 指针位置对应的拖放落点：哪一栏、哪一行、该栏正文的可见视口。单栏布局只认活动栏。
+    /// 几何直接从节点树读（上次布局的结果），不依赖某一帧记下来的缓存。
+    pub fn drag_target_at(
+        &self,
+        ctx: &mut EventCtx,
+        pos: Point,
+    ) -> Option<(usize, Option<usize>, Rect)> {
+        for i in 0..2 {
+            if self.single_layout.get() && i != self.active.get() {
+                continue;
+            }
+            let Some(id) = self.pane_nodes[i].get() else {
+                continue;
+            };
+            let tree = ctx.tree_mut();
+            let Some(node) = tree.get(id) else { continue };
+            // 节点里的 bounds 是相对父节点的，落点判定要窗口坐标
+            let body_top = tree.abs_bounds(id).y;
+            // 落区是滚动容器的可见矩形，不是正文内容矩形（内容可能比视口矮或高）
+            let mut cur = node.parent;
+            let mut viewport = None;
+            while let Some(pid) = cur {
+                let Some(p) = tree.get(pid) else { break };
+                if matches!(p.layout, windui::core::Layout::Scroll) {
+                    viewport = Some(tree.abs_bounds(pid));
+                    break;
+                }
+                cur = p.parent;
+            }
+            let Some(vp) = viewport else { continue };
+            if vp.w <= 0 || !vp.contains(pos) {
+                continue;
+            }
+            let n = self.pane(i).borrow().entries.len();
+            let row = ((pos.y - body_top) / crate::panel::ROW_H) as usize;
+            return Some((i, (pos.y >= body_top && row < n).then_some(row), vp));
+        }
+        None
+    }
+}
+
 pub fn same_dir(a: &Path, b: &Path) -> bool {
     let norm = |p: &Path| {
         let s = p.to_string_lossy().replace('/', "\\");

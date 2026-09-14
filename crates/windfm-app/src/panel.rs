@@ -364,6 +364,9 @@ impl Widget for Header {
 // 正文
 // ---------------------------------------------------------------------------
 
+/// 左键按下后移动超过这么多逻辑像素才算拖放（与系统 SM_CXDRAG 同量级）。
+const DRAG_THRESHOLD: i32 = 6;
+
 /// TC 模式下右键按住 / 拖动的状态。
 struct RightDrag {
     mark_on: bool,
@@ -375,6 +378,8 @@ struct RightDrag {
 pub struct Body {
     app: Rc<AppCtx>,
     pane: usize,
+    /// 左键在某行按下的位置与行号：移动超过阈值就变成拖放。
+    press: Option<(Point, usize)>,
     /// 上一帧滚动容器的视口高：正文至少撑到这么高，行下方的空白才归正文（点空白聚焦、
     /// 右键背景菜单）。`measure` 拿到的可用高是无限的，只能从上一帧取。
     view_h: Cell<i32>,
@@ -389,6 +394,7 @@ impl Body {
         Self {
             app,
             pane,
+            press: None,
             view_h: Cell::new(0),
             hover: None,
             right: None,
@@ -502,6 +508,127 @@ impl Body {
         }
     }
 
+    /// 左键拖过阈值：按下的那行若已标记则拖整个标记集，否则只拖它自己。
+    fn begin_drag(&mut self, ctx: &mut EventCtx, row: usize, pos: Point) {
+        let sources = {
+            let ps = self.app.pane(self.pane).borrow();
+            let Some(e) = ps.entries.get(row) else { return };
+            if ps.sel.is_marked(&e.name) {
+                ps.target_paths()
+            } else {
+                vec![ps.path.join(&e.name)]
+            }
+        };
+        if sources.is_empty() {
+            return;
+        }
+        *self.app.drag.borrow_mut() = Some(crate::app::DragState {
+            from_pane: self.pane,
+            sources,
+            pos,
+            target: self.app.drag_target_at(pos),
+        });
+        ctx.capture();
+        ctx.mark_dirty_all();
+    }
+
+    /// 拖放中：本栏是落点就高亮目标行（目录）或整个视口边框，并在指针旁画角标。
+    fn paint_drag_overlay(
+        &self,
+        bounds: Rect,
+        canvas: &mut dyn Canvas,
+        pal: &windui::theme::Palette,
+    ) {
+        let drag = self.app.drag.borrow();
+        let Some(d) = drag.as_ref() else { return };
+        let Some((pane, row)) = d.target else { return };
+        if pane != self.pane {
+            return;
+        }
+        let ps = self.app.pane(self.pane).borrow();
+        let onto_dir = row.is_some_and(|r| ps.entries.get(r).is_some_and(|e| e.is_dir_like()));
+        let accent = Paint::fill(pal.accent);
+        if let (true, Some(r)) = (onto_dir, row) {
+            let y = bounds.y + r as i32 * ROW_H;
+            canvas.stroke_round_rect(
+                bounds.x as f32 + 1.5,
+                y as f32 + 0.5,
+                bounds.w as f32 - 3.0,
+                ROW_H as f32 - 1.0,
+                3.0,
+                2.0,
+                &accent,
+            );
+        } else {
+            let vp = d.viewport;
+            canvas.stroke_round_rect(
+                vp.x as f32 + 1.5,
+                vp.y as f32 + 1.5,
+                vp.w as f32 - 3.0,
+                vp.h as f32 - 3.0,
+                3.0,
+                2.0,
+                &accent,
+            );
+        }
+        // 角标：动作 + 数量 + 目标目录名
+        let dest_name = match (onto_dir, row) {
+            (true, Some(r)) => {
+                let e = &ps.entries[r];
+                if e.is_parent() {
+                    "上级目录".to_string()
+                } else {
+                    e.name.clone()
+                }
+            }
+            _ => ps
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| ps.path.to_string_lossy().into_owned()),
+        };
+        let text = format!(
+            "复制 {} 项 → {dest_name}（按住 Shift 移动）",
+            d.sources.len()
+        );
+        let ts = text_style();
+        let sz = canvas.measure_text(&text, &ts);
+        let (bw, bh) = (sz.w + 16, sz.h + 8);
+        let mut bx = d.pos.x + 14;
+        let mut by = d.pos.y + 18;
+        if bx + bw > bounds.right() {
+            bx = (bounds.right() - bw).max(bounds.x);
+        }
+        if by + bh > bounds.bottom() {
+            by = d.pos.y - bh - 6;
+        }
+        canvas.fill_round_rect(bx as f32, by as f32, bw as f32, bh as f32, 4.0, &accent);
+        canvas.draw_text(
+            &text,
+            Rect::new(bx + 8, by + 4, sz.w, sz.h),
+            pal.on_accent,
+            Align::Start,
+            &ts,
+        );
+    }
+
+    fn update_drag(&mut self, ctx: &mut EventCtx, pos: Point) {
+        let target = self.app.drag_target_at(pos);
+        let mut d = self.app.drag.borrow_mut();
+        if let Some(d) = d.as_mut() {
+            let changed = d.target != target;
+            d.pos = pos;
+            d.target = target;
+            drop(d);
+            // 角标跟着指针走，落点变了才两栏都重绘
+            if changed {
+                ctx.mark_dirty_all();
+            } else {
+                ctx.mark_dirty();
+            }
+        }
+    }
+
     fn context_menu(&self, ctx: &mut EventCtx, pos: Point) {
         let items = commands::context_menu_items(&self.app, self.pane);
         ctx.show_context_menu(pos, items);
@@ -513,6 +640,19 @@ impl Body {
         let mode = self.app.config.borrow().selection_mode;
         match p.kind {
             PointerKind::Enter | PointerKind::Move => {
+                if self.app.drag.borrow().is_some() {
+                    self.update_drag(ctx, p.pos);
+                    return true;
+                }
+                if let Some((origin, r)) = self.press {
+                    let dx = (p.pos.x - origin.x).abs();
+                    let dy = (p.pos.y - origin.y).abs();
+                    if dx.max(dy) >= DRAG_THRESHOLD {
+                        self.press = None;
+                        self.begin_drag(ctx, r, p.pos);
+                        return true;
+                    }
+                }
                 if let Some(rd) = self.right.as_mut() {
                     if let Some(r) = row {
                         if r != rd.last_row {
@@ -590,7 +730,21 @@ impl Body {
                     }
                     self.app.update_status(self.pane);
                     if p.click_count >= 2 && !with_mods {
+                        self.press = None;
                         commands::activate(&self.app, ctx, self.pane);
+                    } else {
+                        let draggable = self
+                            .app
+                            .pane(self.pane)
+                            .borrow()
+                            .entries
+                            .get(r)
+                            .is_some_and(|e| !e.is_parent());
+                        if draggable {
+                            // 捕获后指针出了正文也能收到移动 / 抬起
+                            self.press = Some((p.pos, r));
+                            ctx.capture();
+                        }
                     }
                 }
                 ctx.mark_dirty();
@@ -658,7 +812,21 @@ impl Body {
                 }
                 false
             }
-            PointerKind::Up => true,
+            PointerKind::Up => {
+                if self.press.take().is_some() {
+                    ctx.release_capture();
+                }
+                if self.app.drag.borrow().is_some() {
+                    ctx.release_capture();
+                    self.update_drag(ctx, p.pos);
+                    let drag = self.app.drag.borrow_mut().take();
+                    if let Some(d) = drag {
+                        commands::drop_internal(&self.app, ctx, d, p.mods.shift);
+                    }
+                    ctx.mark_dirty_all();
+                }
+                true
+            }
             PointerKind::Wheel(_) => false,
             _ => false,
         }
@@ -765,6 +933,7 @@ impl Widget for Body {
                 ctx.mark_layout_dirty();
             }
         }
+        self.app.pane_nodes[self.pane].set(Some(ctx.id()));
         let pending = {
             let mut p = self.app.pane(self.pane).borrow_mut();
             std::mem::replace(&mut p.ensure_visible, false)
@@ -926,6 +1095,8 @@ impl Widget for Body {
                 }
             }
         }
+        drop(p);
+        self.paint_drag_overlay(bounds, canvas, pal);
     }
 
     fn on_event(&mut self, ctx: &mut EventCtx, ev: &Event) -> bool {
@@ -937,6 +1108,14 @@ impl Widget for Body {
 
     fn focusable(&self) -> bool {
         true
+    }
+
+    fn cursor(&self) -> CursorShape {
+        if self.app.drag.borrow().is_some() {
+            CursorShape::Hand
+        } else {
+            CursorShape::Arrow
+        }
     }
 
     fn wants_right_click(&self) -> bool {

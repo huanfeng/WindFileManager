@@ -272,8 +272,10 @@ trait VfsProvider: Send + Sync {
 
 - **本地**：Windows 用 `NtQueryDirectoryFile`/`FindFirstFileExW(FIND_FIRST_EX_LARGE_FETCH)` 一次取回名字 + 大小 + 时间 + 属性，避免逐文件 `stat`；macOS 用 `getattrlistbulk`。
 - **压缩包**：进入 `.zip` 就像进入目录，`Location { provider: archive, root: "C:\a.zip", inner: "src/" }`。
-  - 读：zip（`zip` crate）、7z（`sevenz-rust`）、tar 家族（`tar` + `flate2`/`bzip2`/`xz2`/`zstd`）、rar（`unrar`，可选 feature，仅解包）。
-  - 写：zip 原生（添加/删除条目通过重写）；7z/tar 写入排后；其他格式通过 **外部打包器** 配置（TC 的做法：指定 7z.exe 命令行模板），保证覆盖面。
+  - 读：zip（`zip` crate）✅、tar / tar.gz（`tar` + `flate2`，zlib-rs 后端与 zip 共用）✅；7z（`sevenz-rust`）、tar.bz2 / tar.xz / tar.zst、rar（`unrar`，可选 feature，仅解包）待做。
+  - 写：zip 原生 ✅——追加条目走 `new_append` 流式续写（`Vfs::create_with` 把修改时间与大小提示带进条目头），删除 / 重命名 / 覆盖靠**整包重写**（`raw_copy_file` 搬压缩数据不解压，临时文件替换）；tar 家族只读（无索引，读一个条目要顺序扫到它）；7z/tar 写入排后；其他格式通过 **外部打包器** 配置（TC 的做法：指定 7z.exe 命令行模板），保证覆盖面。
+  - 打包 Alt+F5：在目标栏建空 zip（或追加进已有 zip）后提交一个普通 Copy 任务；解包 Alt+F9：包根下各项作为源提交 Copy。两者都复用队列、进度与冲突询问。
+  - 包内文件的 Enter / F3 / F4：解到 `%TEMP%/windfm/<包名>/<包内路径>` 再交给外部程序，改动不写回。
   - 中央目录懒解析并缓存；打开/预览条目解压到临时目录，修改后回写询问（TC 同款体验）。
 - **跨 provider 的复制**：操作引擎只依赖 `open_read/open_write`，本地↔压缩包、压缩包↔压缩包自然成立。
 - 内存 VFS provider 作为测试替身，操作引擎的所有单测跑在它上面。
@@ -457,7 +459,7 @@ Rust 做动态插件确有不便，因此现在只做两件事，把成本推迟
 | M0 | F1–F12 / Insert / 小键盘 `+ - *` / Apps 键 | 落进 `Key::Other(vk)`，是平台原始码，两平台不一致 | `Key` 增加 `F(u8)`、`Insert`、`NumpadAdd/Subtract/Multiply/Divide`、`ContextMenu`，两平台映射表 + 互逆测试 |
 | M0 | 可拖拽分栏容器 | 无；`weight` 在构建期固定 | `Element::split(a, b, ratio: Signal<f32>)` 带拖拽把手，或允许 `weight_signal` |
 | M1 | 原生窗口句柄暴露 | `EventCtx` 无 | `ctx.native_handle()`（HWND / NSView），供 Shell 菜单、缩略图、拖出使用 |
-| M2 | 拖出（本应用 → 外部 / 面板 → 面板） | 只有 `on_drop_files` 接收 | `ctx.begin_drag(paths, effect)`；内部拖拽先用 capture + 顶层浮层实现 |
+| M2 | 拖出（本应用 → 外部 / 面板 → 面板） | 只有 `on_drop_files` 接收 | `ctx.begin_drag(paths, effect)`；内部拖拽先用 capture + 顶层浮层实现。**面板 → 面板已做**：正文按下捕获指针，落点用 `Tree::abs_bounds` 读两栏滚动容器的窗口矩形；外部 → 面板用 `on_drop_files`。待上游：拖出 OLE；`on_drop_files` 带落点坐标（好落到目录行上） |
 | M2 | 原生弹出菜单（HMENU / NSMenu） | 托盘已有原生右键菜单 | 复用托盘那条路，开放 `ctx.show_native_menu` |
 | M3 | 子 HWND/NSView 宿主 | 无 | 仅 WLX 桥与嵌入式终端需要，可长期不做 |
 

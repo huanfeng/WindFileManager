@@ -72,6 +72,8 @@ commands! {
     // ---- 文件操作 ----
     Copy = "copy", "复制", tc = "cm_Copy";
     Move = "move", "移动", tc = "cm_RenMov";
+    Pack = "pack", "打包到 zip", tc = "cm_PackFiles";
+    Unpack = "unpack", "解包到目标栏", tc = "cm_UnpackFiles";
     Delete = "delete", "删除", tc = "cm_Delete";
     DeletePermanent = "delete_permanent", "永久删除";
     Rename = "rename", "重命名", tc = "cm_RenameOnly";

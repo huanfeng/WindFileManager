@@ -35,6 +35,17 @@ pub trait Vfs: Send + Sync {
     fn open_read(&self, path: &Path) -> io::Result<Box<dyn Read + Send>>;
     /// 创建（覆盖）文件写入。
     fn create(&self, path: &Path) -> io::Result<Box<dyn Write + Send>>;
+    /// 带提示的创建：目标 provider 若一开始就得知道修改时间 / 大小（往 zip 里写条目要在
+    /// 条目头里定下这些），走这个入口；本地文件系统无所谓，默认退回 [`Vfs::create`]。
+    /// 写完必须 `flush()` 才算落盘——没 flush 就 drop 视为放弃。
+    fn create_with(
+        &self,
+        path: &Path,
+        _modified: Option<SystemTime>,
+        _size_hint: Option<u64>,
+    ) -> io::Result<Box<dyn Write + Send>> {
+        self.create(path)
+    }
     /// 复制后保留修改时间。不支持的 provider 返回 Ok 即可。
     fn set_modified(&self, path: &Path, time: SystemTime) -> io::Result<()>;
     fn exists(&self, path: &Path) -> bool {
@@ -49,9 +60,9 @@ pub fn local() -> VfsRef {
     Arc::new(local::LocalFs)
 }
 
-/// 本地 + 压缩包（zip 家族只读）的组合 provider：应用默认用这个。
+/// 本地 + 压缩包（zip 可读写，tar / tar.gz 只读）的组合 provider：应用默认用这个。
 pub fn composite() -> VfsRef {
     Arc::new(archive::CompositeFs::new())
 }
 
-pub use archive::{is_archive_name, split_archive_path};
+pub use archive::{archive_format, create_empty_zip, is_archive_name, split_archive_path, Format};

@@ -216,9 +216,11 @@ fn pane_column(app: Rc<AppCtx>, idx: usize) -> Element {
                 .reactive(),
         );
 
+    let app_drop = app.clone();
     Element::col()
         .fill()
         .spacing(0)
+        .on_drop_files(move |ctx, paths| commands::drop_external(&app_drop, ctx, idx, paths))
         .child(drive_bar(app.clone(), idx))
         .child(address)
         .child(tab_strip(app.clone(), idx))

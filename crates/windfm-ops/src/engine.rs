@@ -239,6 +239,97 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// 组合 provider：整棵树复制进 zip（打包）、冲突覆盖、再从包里移出、包内自底向上删除。
+    #[test]
+    fn 复制进压缩包再移出与删除() {
+        let d = temp("zipw");
+        tree(&d);
+        let z = d.join("out.zip");
+        windfm_vfs::create_empty_zip(&z).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let e = Engine::new(windfm_vfs::composite(), move |ev| {
+            let _ = tx.send(ev);
+        });
+        let vfs = windfm_vfs::composite();
+
+        // 打包：src 整棵进去
+        e.submit(JobSpec {
+            kind: JobKind::Copy,
+            sources: vec![d.join("src")],
+            dest_dir: Some(z.clone()),
+        });
+        let (_, n, errs) = drain(&rx, |_| (Decision::Skip, false));
+        assert_eq!(n, 0, "{errs:?}");
+        let mut s = String::new();
+        vfs.open_read(&z.join("src/sub/b.txt"))
+            .unwrap()
+            .read_to_string(&mut s)
+            .unwrap();
+        assert_eq!(s, "bb");
+        let names = |dir: &std::path::Path| {
+            let mut v: Vec<String> = vfs
+                .list(dir, true)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.name)
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(names(&z.join("src")), vec!["a.txt", "sub"]);
+
+        // 再复制一次：冲突 → 覆盖，内容换新
+        fs::write(d.join("src/a.txt"), b"AAAA-new").unwrap();
+        e.submit(JobSpec {
+            kind: JobKind::Copy,
+            sources: vec![d.join("src/a.txt")],
+            dest_dir: Some(z.join("src")),
+        });
+        let (_, n, errs) = drain(&rx, |_| (Decision::Overwrite, false));
+        assert_eq!(n, 0, "{errs:?}");
+        s.clear();
+        vfs.open_read(&z.join("src/a.txt"))
+            .unwrap()
+            .read_to_string(&mut s)
+            .unwrap();
+        assert_eq!(s, "AAAA-new");
+        assert_eq!(
+            names(&z.join("src")),
+            vec!["a.txt", "sub"],
+            "覆盖不该留重名条目"
+        );
+
+        // 从包里移出：本地出现，包内消失
+        fs::create_dir(d.join("dst")).unwrap();
+        e.submit(JobSpec {
+            kind: JobKind::Move,
+            sources: vec![z.join("src/a.txt")],
+            dest_dir: Some(d.join("dst")),
+        });
+        let (_, n, errs) = drain(&rx, |_| (Decision::Skip, false));
+        assert_eq!(n, 0, "{errs:?}");
+        assert_eq!(fs::read(d.join("dst/a.txt")).unwrap(), b"AAAA-new");
+        assert_eq!(names(&z.join("src")), vec!["sub"]);
+
+        // 包内永久删除目录：自底向上，最后包里空了
+        e.submit(JobSpec {
+            kind: JobKind::DeletePermanent,
+            sources: vec![z.join("src")],
+            dest_dir: None,
+        });
+        let (_, n, errs) = drain(&rx, |_| (Decision::Skip, false));
+        assert_eq!(n, 0, "{errs:?}");
+        assert!(names(&z).is_empty());
+        // 包仍是合法 zip
+        assert_eq!(
+            zip::ZipArchive::new(fs::File::open(&z).unwrap())
+                .unwrap()
+                .len(),
+            0
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn 容量计算汇总() {
         let d = temp("calc");

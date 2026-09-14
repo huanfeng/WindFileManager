@@ -144,6 +144,8 @@ impl Keymap {
             ("F4", Command::Edit),
             ("F5", Command::Copy),
             ("F6", Command::Move),
+            ("Alt+F5", Command::Pack),
+            ("Alt+F9", Command::Unpack),
             ("F7", Command::MkDir),
             ("F8", Command::Delete),
             ("Shift+F8", Command::DeletePermanent),
