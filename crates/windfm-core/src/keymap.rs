@@ -134,6 +134,7 @@ impl Keymap {
             ("Ctrl+Tab", Command::TabNext),
             ("Ctrl+Shift+Tab", Command::TabPrev),
             ("Ctrl+Shift+Q", Command::QueueWindow),
+            ("Ctrl+Shift+P", Command::CommandPalette),
             ("Insert", Command::MarkNext),
             ("Space", Command::MarkAndCalcSize),
             ("Ctrl+A", Command::MarkAll),

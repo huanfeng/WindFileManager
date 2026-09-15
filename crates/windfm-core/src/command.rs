@@ -66,6 +66,7 @@ commands! {
     TabCloseOthers = "tab.close_others", "关闭其他标签", tc = "cm_CloseAllTabs";
     // ---- 任务 ----
     QueueWindow = "queue.show", "任务队列", tc = "cm_OpenTransferManager";
+    CommandPalette = "palette", "命令面板";
     // ---- 选择 ----
     Mark = "mark", "标记 / 取消标记";
     MarkNext = "mark_next", "标记并下移";

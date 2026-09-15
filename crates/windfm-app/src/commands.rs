@@ -517,6 +517,7 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
         }
         Command::Settings => app.settings.open(app, ctx),
         Command::QueueWindow => crate::ui::open_queue(app, ctx),
+        Command::CommandPalette => crate::palette::open(app, ctx),
         Command::OpenConfigDir => {
             let _ = std::fs::create_dir_all(&app.config_dir);
             if let Err(e) = windfm_shell::open_default(&app.config_dir) {
@@ -792,6 +793,9 @@ pub fn run_pending(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
         Some(PendingUi::Refresh(dirs)) => {
             app.refresh_showing(&dirs);
             ctx.mark_dirty_all();
+        }
+        Some(PendingUi::Tool(id, pane)) => {
+            run_tool_by_id(app, ctx, &id, pane);
         }
         Some(PendingUi::OpenTab(pane, path)) => {
             app.new_tab(pane, Some(path));

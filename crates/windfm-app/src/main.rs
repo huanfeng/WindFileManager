@@ -8,6 +8,7 @@ mod commands;
 mod icons;
 mod keys;
 mod menubar;
+mod palette;
 mod panel;
 mod preview;
 mod settings;

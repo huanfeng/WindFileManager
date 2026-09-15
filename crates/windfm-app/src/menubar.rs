@@ -71,6 +71,8 @@ const MENUS: &[MenuDef] = &[
         "命令(C)",
         'C',
         &[
+            Some(Command::CommandPalette),
+            None,
             Some(Command::GoTo),
             Some(Command::HotDirs),
             Some(Command::HistoryMenu),

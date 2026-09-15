@@ -221,6 +221,8 @@ pub enum PendingUi {
     Refresh(Vec<PathBuf>),
     /// 锁定标签上发生了导航：下一帧在它旁边开一个新标签去那个目录。
     OpenTab(usize, PathBuf),
+    /// 运行外部工具（命令面板选中的）。
+    Tool(String, usize),
     /// 弹 WindFM 自己的菜单（系统菜单里的「WindFM 菜单…」，或系统菜单弹不出来时的回退）。
     Menu {
         pane: usize,
