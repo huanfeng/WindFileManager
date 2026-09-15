@@ -190,6 +190,8 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
             p.sel.mark_all(&entries);
             p.entries = entries;
         }
+        // 有意清全量（含被快速过滤筛掉的标记）："取消全部"就该一个不剩；
+        // 全选 / 反选只作用于看得见的，与 TC 一致
         Command::UnmarkAll => app.pane(pane).borrow_mut().sel.clear(),
         Command::QuickFilter => {
             // 再按一次退出（TC 的 Ctrl+S 也是开关）

@@ -87,7 +87,7 @@ commands! {
     InvertMark = "invert_mark", "反选", tc = "cm_ExchangeSelection";
     MarkSameExt = "mark_same_ext", "标记同扩展名", tc = "cm_SelectCurrentExtension";
     CalcAllSizes = "calc_all_sizes", "计算全部目录容量";
-    QuickFilter = "quick_filter", "快速过滤（打字筛当前列表）", tc = "cm_QuickSearch";
+    QuickFilter = "quick_filter", "快速过滤（打字筛当前列表）";
     SearchFiles = "search", "搜索文件…", tc = "cm_SearchFor";
     CompareContent = "compare", "按内容比较", tc = "cm_CompareFilesByContent";
     // ---- 文件操作 ----

@@ -42,8 +42,11 @@ pub fn search(
     if use_everything && everything::available() {
         if let Some(hits) = everything::search(scope, needle, max as u32, Duration::from_secs(5)) {
             let truncated = hits.len() >= max;
+            // 作用域再兜一道底：查询语言那边已经把词加了引号，这里保证无论如何不把范围外的
+            // 路径交给界面去导航
             let hits = hits
                 .into_iter()
+                .filter(|h| scope.is_none_or(|s| h.path.starts_with(s)))
                 .map(|h| Hit {
                     path: h.path,
                     is_dir: h.is_dir,

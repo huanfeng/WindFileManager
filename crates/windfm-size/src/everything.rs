@@ -121,6 +121,9 @@ fn parse_list2(b: &[u8]) -> Option<(u32, Vec<(u32, u64)>)> {
     if request_flags & REQUEST_SIZE == 0 {
         return None;
     }
+    if b.len() < 20usize.saturating_add((numitems as usize).saturating_mul(8)) {
+        return None;
+    }
     let mut items = Vec::with_capacity(numitems as usize);
     for i in 0..numitems as usize {
         let base = 20 + i * 8;
@@ -161,6 +164,11 @@ fn parse_list2_paths(b: &[u8]) -> Option<Vec<Hit>> {
     let numitems = u32_at(4)?;
     let request_flags = u32_at(12)?;
     if request_flags & (REQUEST_FULL_PATH | REQUEST_SIZE) != (REQUEST_FULL_PATH | REQUEST_SIZE) {
+        return None;
+    }
+    // 项数先与缓冲区长度对齐再分配：回信窗类名固定，本机任意进程都能塞一条
+    // numitems = u32::MAX 的 WM_COPYDATA，不设防就是一次百 GB 级预分配。
+    if b.len() < 20usize.saturating_add((numitems as usize).saturating_mul(8)) {
         return None;
     }
     let mut out = Vec::with_capacity(numitems as usize);
@@ -222,9 +230,15 @@ pub struct Hit {
 /// 按文件名搜索：`needle` 是 Everything 语法的搜索词（空格分词、支持通配符），
 /// `scope` 限定在该目录子树内。最多 `max` 条。没在运行 / 超时返回 `None`。
 pub fn search(scope: Option<&Path>, needle: &str, max: u32, timeout: Duration) -> Option<Vec<Hit>> {
+    // 每个词整体加引号：用户输入不进 Everything 的查询语言（`|` 是 OR、`!` 是 NOT、
+    // `<>` 是分组），否则 `a|b` 会把作用域之外的结果带出来。Windows 文件名不含 `"`。
+    let words: Vec<String> = needle
+        .split_whitespace()
+        .map(|w| format!("\"{}\"", w.replace('"', "")))
+        .collect();
     let search = match scope {
-        Some(d) => format!("{} {}", dir_term(d), needle),
-        None => needle.to_string(),
+        Some(d) => format!("{} {}", dir_term(d), words.join(" ")),
+        None => words.join(" "),
     };
     let bytes = query_raw(&search, 0, REQUEST_FULL_PATH | REQUEST_SIZE, max, timeout)?;
     parse_list2_paths(&bytes)
@@ -315,6 +329,20 @@ mod tests {
         let (tot, items) = parse_list2(&b).unwrap();
         assert_eq!(tot, 2);
         assert_eq!(items, vec![(ITEM_FOLDER, 0), (0, 300)]);
+    }
+
+    #[test]
+    fn 项数超出缓冲区不分配() {
+        let mut b = Vec::new();
+        for v in [u32::MAX, u32::MAX, 0, REQUEST_FULL_PATH | REQUEST_SIZE, 1] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        assert!(parse_list2_paths(&b).is_none());
+        let mut b = Vec::new();
+        for v in [u32::MAX, u32::MAX, 0, REQUEST_SIZE, 1] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        assert!(parse_list2(&b).is_none());
     }
 
     #[test]
@@ -409,6 +437,42 @@ mod tests {
             assert!(h.path.exists(), "路径应存在: {}", h.path.display());
             assert!(h.is_dir || h.size > 0, "大小字段应解析到: {:?}", h);
         }
+    }
+
+    /// 需要 Everything 正在运行：不带 MATCHPATH 时，词应只匹配文件名而不是整条路径。
+    #[test]
+    #[ignore]
+    fn 真机_词只匹配文件名() {
+        if !available() {
+            return;
+        }
+        let dir = dirs_home().join(".cargo").join("registry");
+        let hits = search(Some(&dir), "registry", 1000, Duration::from_secs(5)).unwrap();
+        eprintln!(
+            "registry 命中 {} 条: {:?}",
+            hits.len(),
+            hits.iter().take(3).collect::<Vec<_>>()
+        );
+        for h in &hits {
+            assert!(
+                h.path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_lowercase()
+                    .contains("registry"),
+                "只应按文件名匹配: {}",
+                h.path.display()
+            );
+        }
+        let hits = search(Some(&dir), "a|b", 1000, Duration::from_secs(5)).unwrap();
+        eprintln!("a|b 命中 {} 条", hits.len());
+        for h in &hits {
+            assert!(h.path.starts_with(&dir), "越出范围: {}", h.path.display());
+        }
+        let hits = search(Some(&dir), "*.toml", 20, Duration::from_secs(5)).unwrap();
+        eprintln!("*.toml 命中 {} 条", hits.len());
+        assert!(!hits.is_empty(), "加引号后通配符仍应可用");
     }
 
     #[cfg(test)]

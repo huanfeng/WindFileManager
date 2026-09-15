@@ -1155,9 +1155,12 @@ impl Body {
                 return true;
             }
         }
-        let qs_active = {
+        let (qs_active, qs_has_text) = {
             let p = self.app.pane(self.pane).borrow();
-            p.filtering || !p.quick_search.is_empty()
+            (
+                p.filtering || !p.quick_search.is_empty(),
+                !p.quick_search.is_empty(),
+            )
         };
         match ev.key {
             // 面板上的 Escape 永远被消费：不消费会触发宿主的"关窗兜底"。
@@ -1171,7 +1174,8 @@ impl Body {
                 }
                 return true;
             }
-            Key::Backspace if qs_active && plain => {
+            // 词空着（刚按 Ctrl+S）时 Backspace 照旧是"回上级"，别把它吞掉
+            Key::Backspace if qs_has_text && plain => {
                 self.app.pane(self.pane).borrow_mut().quick_search.pop();
                 self.quick_jump(ctx);
                 return true;

@@ -34,6 +34,7 @@ pub fn open(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Row {
+    idx: usize,
     hit: Hit,
     name: String,
     dir: String,
@@ -48,11 +49,24 @@ fn run_search(app: &AppCtx, query: &str, in_scope: bool) -> (Vec<Row>, String) {
     let scope: Option<PathBuf> = in_scope.then(|| app.pane(pane).borrow().path.clone());
     let use_ev = app.config.borrow().size_everything;
     let t = std::time::Instant::now();
-    let r = windfm_size::search::search(scope.as_deref(), q, MAX_HITS, use_ev);
+    // 在工作线程上跑再等它：Everything 那条路要建回信窗并泵消息等回信，放在 UI 线程
+    // 会把主窗口的消息队列嵌套泵一遍（期间再按 Enter 就重入）；工作线程泵的是它自己的
+    // 空队列。等待有上限（Everything 5 秒超时、遍历 20 万条预算）。
+    let r = std::thread::scope(|s| {
+        s.spawn(|| windfm_size::search::search(scope.as_deref(), q, MAX_HITS, use_ev))
+            .join()
+            .unwrap_or_else(|_| windfm_size::search::SearchResult {
+                hits: Vec::new(),
+                source: Source::Walk,
+                truncated: false,
+            })
+    });
     let rows: Vec<Row> = r
         .hits
         .into_iter()
-        .map(|h| Row {
+        .enumerate()
+        .map(|(idx, h)| Row {
+            idx,
             name: h
                 .path
                 .file_name()
@@ -184,7 +198,7 @@ fn content(app: Rc<AppCtx>) -> Element {
     let list = Element::list_signal(
         rows,
         |r| r.hit.path.display().to_string(),
-        move |r| row(&app_rows, sel, rows, r),
+        move |r| row(&app_rows, sel, r),
     )
     .fill()
     .weight(1.0)
@@ -206,10 +220,10 @@ fn content(app: Rc<AppCtx>) -> Element {
         )
 }
 
-fn row(app: &Rc<AppCtx>, sel: Signal<usize>, rows: Signal<Vec<Row>>, r: Row) -> Element {
+fn row(app: &Rc<AppCtx>, sel: Signal<usize>, r: Row) -> Element {
     let th = windui::theme::current();
     let accent = th.palette.accent;
-    let idx = rows.with(|v| v.iter().position(|x| *x == r).unwrap_or(0));
+    let idx = r.idx;
     let app2 = app.clone();
     let r2 = r.clone();
     let size = if r.hit.is_dir {

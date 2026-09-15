@@ -136,10 +136,12 @@ impl Vfs for LocalFs {
         let mut o = fs::OpenOptions::new();
         o.write(true);
         // Windows 上目录句柄要带 FILE_FLAG_BACKUP_SEMANTICS 才开得出来，否则复制目录
-        // 之后补它的修改时间会以"拒绝访问"静默失败。
+        // 之后补它的修改时间会以"拒绝访问"静默失败；访问权只要 FILE_WRITE_ATTRIBUTES，
+        // 不要 GENERIC_WRITE——SMB 共享与收紧的 ACL 下后者会被拒。
         #[cfg(windows)]
         if path.is_dir() {
             use std::os::windows::fs::OpenOptionsExt;
+            o.access_mode(0x0100); // FILE_WRITE_ATTRIBUTES
             o.custom_flags(0x0200_0000); // FILE_FLAG_BACKUP_SEMANTICS
         }
         let f = o.open(path)?;

@@ -223,7 +223,7 @@ impl PaneState {
             .position(|e| !e.is_parent())
             .unwrap_or(0);
         match name {
-            Some(n) if !n.starts_with("..") && self.cursor_to_name(&n) => {}
+            Some(n) if n != ".." && self.cursor_to_name(&n) => {}
             _ => self.sel.cursor = first_match,
         }
         self.ensure_visible = true;
@@ -814,7 +814,11 @@ impl AppCtx {
             p.loading = true;
             p.pending_path = Some(path.clone());
             p.pending_cursor = cursor_on;
-            p.quick_search.clear();
+            // 过滤态的词要留着：同目录刷新（监视器、重命名后、切标签）回来还得按它筛；
+            // 换目录的清理在读完回调里做（clear_quick_search）
+            if !p.filtering {
+                p.quick_search.clear();
+            }
             if changed {
                 p.sel.clear();
             }
@@ -1567,6 +1571,10 @@ impl AppCtx {
             return;
         }
         if let Some(e) = p.entries.iter_mut().find(|e| e.name == name) {
+            e.size = Some(st.bytes);
+        }
+        // 过滤态下那一项可能已被筛掉：直接写进全量表，换词回来时还在
+        if let Some(e) = p.all_entries.iter_mut().find(|e| e.name == name) {
             e.size = Some(st.bytes);
         }
         drop(p);
