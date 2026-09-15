@@ -174,6 +174,34 @@ mod tests {
     }
 
     #[test]
+    fn 复制目录保留目录自身的修改时间() {
+        let d = temp("copy-dir-mtime");
+        tree(&d);
+        let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        windfm_vfs::local()
+            .set_modified(&d.join("src/sub"), old)
+            .expect("目录可设修改时间");
+        windfm_vfs::local()
+            .set_modified(&d.join("src"), old)
+            .expect("目录可设修改时间");
+        fs::create_dir(d.join("dst")).unwrap();
+        let (e, rx) = engine();
+        e.submit(JobSpec {
+            kind: JobKind::Copy,
+            sources: vec![d.join("src")],
+            dest_dir: Some(d.join("dst")),
+        });
+        let (cancelled, n, _) = drain(&rx, |_| (Decision::Skip, false));
+        assert!(!cancelled);
+        assert_eq!(n, 0);
+        for p in ["dst/src", "dst/src/sub"] {
+            let m = fs::metadata(d.join(p)).unwrap().modified().unwrap();
+            assert_eq!(m, old, "{p} 的修改时间应与源目录一致（TC 的 CopyDirDate）");
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn 冲突_跳过与覆盖() {
         let d = temp("conflict");
         fs::write(d.join("a.txt"), b"new").unwrap();

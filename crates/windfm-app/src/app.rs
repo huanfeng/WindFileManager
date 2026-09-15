@@ -313,6 +313,8 @@ pub struct JobRow {
 pub struct Dialogs {
     pub input_hint: Signal<String>,
     pub input_text: Signal<String>,
+    /// 输入框打开时的预置选区（字符索引）；`None` 全选。重命名只选主名用。
+    pub input_select: std::cell::Cell<Option<(usize, usize)>>,
     pub input_kind: RefCell<Option<InputKind>>,
     pub confirm_text: Signal<String>,
     pub confirm_ok_label: Signal<String>,
@@ -327,6 +329,7 @@ impl Dialogs {
         Self {
             input_hint: signal(String::new()),
             input_text: signal(String::new()),
+            input_select: std::cell::Cell::new(None),
             input_kind: RefCell::new(None),
             confirm_text: signal(String::new()),
             confirm_ok_label: signal("确定".into()),
@@ -1278,6 +1281,14 @@ impl AppCtx {
                         self.job.visible.set(false);
                     }
                 }
+                crate::history::append(
+                    &self.config_dir,
+                    kind,
+                    cancelled,
+                    errors,
+                    &sources,
+                    dest_dir.as_deref(),
+                );
                 let label = kind.label();
                 if cancelled {
                     ctx.toast(format!("{label}已取消"));

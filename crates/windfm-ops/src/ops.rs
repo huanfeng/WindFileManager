@@ -342,6 +342,13 @@ impl<'a> Run<'a> {
             self.items_done += 1;
             self.progress(&from, false);
         }
+        // 目录的修改时间最后统一补：往目录里写文件会把它的 mtime 刷成"现在"，
+        // 所以只能等内容都落好再设，且自底向上（设父目录之前子目录已定型）。
+        for item in items.iter().rev().filter(|i| i.is_dir) {
+            if let Some(t) = item.modified {
+                let _ = self.vfs.set_modified(&dest_dir.join(&item.rel), t);
+            }
+        }
         false
     }
 

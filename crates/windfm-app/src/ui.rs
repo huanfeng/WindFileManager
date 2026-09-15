@@ -488,10 +488,25 @@ pub fn open_input(
     hint: &str,
     text: &str,
 ) {
+    open_input_select(app, ctx, kind, title, hint, text, None);
+}
+
+/// 同 [`open_input`]，但可指定初始选区（字符索引；`None` 全选）。重命名只选主名：
+/// 资源管理器 / TC 的 F2 语义，直接覆盖打字而扩展名原样保留。
+pub fn open_input_select(
+    app: &Rc<AppCtx>,
+    ctx: &mut EventCtx,
+    kind: InputKind,
+    title: &str,
+    hint: &str,
+    text: &str,
+    select: Option<(usize, usize)>,
+) {
     let d = &app.dialogs;
     *d.input_kind.borrow_mut() = Some(kind);
     d.input_hint.set(hint.to_string());
     d.input_text.set(text.to_string());
+    d.input_select.set(select);
     let app2 = app.clone();
     ctx.open_window(
         dialog_window(title, 480, 150, "windfm.input").content(move || input_content(app2)),
@@ -512,13 +527,17 @@ fn input_content(app: Rc<AppCtx>) -> Element {
                 .width_match()
                 .fg_role(Role::TextMuted),
         )
-        .child(
-            Element::text_input(text, "")
+        .child({
+            // 窗口一开就能打字；已有内容（目标路径、旧名字）全选，直接覆盖或改；
+            // 重命名只选主名（扩展名留着）
+            let input = Element::text_input(text, "")
                 .width_match()
-                // 窗口一开就能打字；已有内容（目标路径、旧名字）全选，直接覆盖或改
-                .autofocus_select_all()
-                .on_submit(move |ctx| commands::input_ok(&app_ok, ctx)),
-        );
+                .on_submit(move |ctx| commands::input_ok(&app_ok, ctx));
+            match d.input_select.get() {
+                Some((s, e)) => input.autofocus().select_range(s, e),
+                None => input.autofocus_select_all(),
+            }
+        });
     dialog_body(
         body,
         dialog_footer("确定", move |ctx| commands::input_ok(&app_ok2, ctx)),

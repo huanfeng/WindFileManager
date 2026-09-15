@@ -13,6 +13,16 @@ pub mod selection;
 pub mod session;
 pub mod sort;
 
+/// 重命名框的默认选区：`name` 主名部分的字符范围 `[0, 点之前)`。
+/// 没有扩展名、或点在开头（`.gitignore`）时返回 `None`（调用方按全选处理）。
+pub fn stem_range(name: &str) -> Option<(usize, usize)> {
+    let dot = name.rfind('.')?;
+    if dot == 0 {
+        return None;
+    }
+    Some((0, name[..dot].chars().count()))
+}
+
 pub use command::Command;
 pub use config::{Config, HotDir, SelectionMode, Tool};
 pub use entry::{Attrs, Entry, EntryKind};
@@ -21,3 +31,17 @@ pub use keymap::{Keymap, Profile};
 pub use selection::Selection;
 pub use session::Session;
 pub use sort::{natural_cmp, sort_entries, SortKey, SortOrder, SortSpec};
+
+#[cfg(test)]
+mod stem_tests {
+    use super::stem_range;
+
+    #[test]
+    fn 主名范围() {
+        assert_eq!(stem_range("report.txt"), Some((0, 6)));
+        assert_eq!(stem_range("a.tar.gz"), Some((0, 5)));
+        assert_eq!(stem_range("报告.docx"), Some((0, 2)));
+        assert_eq!(stem_range(".gitignore"), None);
+        assert_eq!(stem_range("Makefile"), None);
+    }
+}

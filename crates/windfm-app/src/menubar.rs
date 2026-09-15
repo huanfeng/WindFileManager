@@ -95,6 +95,7 @@ const MENUS: &[MenuDef] = &[
             None,
             Some(Command::OpenTerminal),
             Some(Command::QueueWindow),
+            Some(Command::HistoryLog),
             Some(Command::Refresh),
         ],
     ),

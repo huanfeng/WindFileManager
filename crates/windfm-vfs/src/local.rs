@@ -133,7 +133,16 @@ impl Vfs for LocalFs {
     }
 
     fn set_modified(&self, path: &Path, time: SystemTime) -> io::Result<()> {
-        let f = fs::OpenOptions::new().write(true).open(path)?;
+        let mut o = fs::OpenOptions::new();
+        o.write(true);
+        // Windows 上目录句柄要带 FILE_FLAG_BACKUP_SEMANTICS 才开得出来，否则复制目录
+        // 之后补它的修改时间会以"拒绝访问"静默失败。
+        #[cfg(windows)]
+        if path.is_dir() {
+            use std::os::windows::fs::OpenOptionsExt;
+            o.custom_flags(0x0200_0000); // FILE_FLAG_BACKUP_SEMANTICS
+        }
+        let f = o.open(path)?;
         f.set_modified(time)
     }
 }

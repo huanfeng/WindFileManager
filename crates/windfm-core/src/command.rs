@@ -76,6 +76,7 @@ commands! {
     ToggleFkeyBar = "view.fkey_bar", "显示 / 隐藏功能键栏", tc = "cm_VisKeyButtons";
     // ---- 任务 ----
     QueueWindow = "queue.show", "任务队列", tc = "cm_OpenTransferManager";
+    HistoryLog = "history.log", "操作历史日志";
     CommandPalette = "palette", "命令面板";
     // ---- 选择 ----
     Mark = "mark", "标记 / 取消标记";

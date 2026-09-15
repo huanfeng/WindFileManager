@@ -372,13 +372,27 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
             let Some(name) = app.cursor_name(pane) else {
                 return true;
             };
-            crate::ui::open_input(
+            // 文件只选主名（`a.tar.gz` 选到最后一个点之前，与资源管理器一致）；
+            // 目录与点开头的隐藏文件（`.gitignore`）整个选
+            let is_dir = app
+                .pane(pane)
+                .borrow()
+                .cursor_entry()
+                .map(|e| e.is_dir_like())
+                .unwrap_or(false);
+            let select = if is_dir {
+                None
+            } else {
+                windfm_core::stem_range(&name)
+            };
+            crate::ui::open_input_select(
                 app,
                 ctx,
                 InputKind::Rename { old: name.clone() },
                 "重命名",
                 "新名称：",
                 &name,
+                select,
             );
         }
         Command::MkDir => {
@@ -544,6 +558,16 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
         Command::Settings => app.settings.open(app, ctx),
         Command::QueueWindow => crate::ui::open_queue(app, ctx),
         Command::CommandPalette => crate::palette::open(app, ctx),
+        Command::HistoryLog => {
+            let path = crate::history::path(&app.config_dir);
+            if !path.exists() {
+                ctx.toast("还没有任何操作记录");
+                return true;
+            }
+            if let Err(e) = windfm_shell::open_default(&path) {
+                ctx.toast_err(e);
+            }
+        }
         Command::OpenConfigDir => {
             let _ = std::fs::create_dir_all(&app.config_dir);
             if let Err(e) = windfm_shell::open_default(&app.config_dir) {
