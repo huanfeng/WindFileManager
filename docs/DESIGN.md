@@ -538,7 +538,8 @@ Rust 做动态插件确有不便，因此现在只做两件事，把成本推迟
 | ✅ | 配置拆分与聚合 | `config.toml` + `tools.toml`（`[[tools]]` 追加）+ `config.d/*.toml`（字典序覆盖，表递归合并）；`hotdirs.toml` / `toolbar.toml` / `keymap.toml` / `colors.toml` 各自独立 |
 | ⏳ | 快捷键全可定制 | 键位表已覆盖全部 `Command` 与 `tool:<id>`，命令面板显示当前绑定；待补：设置里的键位页、冲突提示 |
 | ✅ | TC 分析高优先级（已做） | 橡皮筋框选；`colors.toml` 着色规则；Ctrl+0 同步另一栏、F12 设置、Alt+8 五五分；Ctrl+Shift+D 复制目录路径（文件名 / 完整路径原有）；常用目录预置系统已知文件夹；Shift+←→ 循环驱动器；Ctrl+Shift+T 重开标签；竖向栏补"属性" |
-| ⏳ | TC 分析待做 | Everything 文件名搜索（Ctrl+F）；快速搜索"自动过滤"模式；Alt+数字切界面元素；按目录自动切换列视图（TC [ViewModes]）；复制目录保留目录修改时间；解包多包各建子目录；F10 内容比较；F2 只选主名；面向用户的操作历史日志；ISO 只读 VFS；zip 保留 unix 权限位 |
+| ✅ | TC 分析第二批（2026-09-15） | 搜索文件 Alt+F7 / Ctrl+F（`search.rs`，Everything IPC 带路径的 LIST2 → 遍历回退）；快速搜索"自动过滤"（Ctrl+S / `quick_search_filter`，`PaneState::all_entries`）；Alt+数字切界面元素；复制目录保留目录修改时间（`copy_tree` 尾部自底向上补，`LocalVfs::set_modified` 目录句柄带 BACKUP_SEMANTICS）；解包多包各建子目录；F10 内容比较（`windfm_ops::compare` + `compare_tool`）；F2 只选主名（windui `select_range`）；操作历史 `state/history.log` |
+| ⏳ | TC 分析待做 | 按目录自动切换列视图（TC [ViewModes]）；ISO 只读 VFS；zip 保留 unix 权限位；设置里的键位编辑器与冲突提示 |
 | 💤 | 多级工具栏、FTP、分卷 / 编解码 | 低优先级，仅记录 |
 
 **指令化原则**（用户 2026-09-15 定）：一切可触发的功能都是带稳定 id 的 `Command`（`command.rs`
