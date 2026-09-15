@@ -104,13 +104,18 @@ impl ColorsConfig {
     }
 
     /// 第一条命中规则的颜色 (r, g, b)。`dark` 选深色那套。
-    pub fn color_for(&self, e: &Entry, dark: bool) -> Option<(u8, u8, u8)> {
+    /// `now` 由调用方每帧取一次传进来（逐行调用，不在这里反复问系统时间）。
+    pub fn color_for(
+        &self,
+        e: &Entry,
+        dark: bool,
+        now: std::time::SystemTime,
+    ) -> Option<(u8, u8, u8)> {
         if e.is_parent() {
             return None;
         }
-        let ext = e.ext().to_ascii_lowercase();
+        let ext = e.ext();
         let hidden = e.attrs.hidden || e.attrs.system;
-        let now = std::time::SystemTime::now();
         for r in &self.rules {
             if let Some(h) = r.hidden {
                 if h != hidden {
@@ -122,7 +127,7 @@ impl ColorsConfig {
                 "file" if e.kind == EntryKind::Dir => continue,
                 _ => {}
             }
-            if !r.exts.is_empty() && !r.exts.iter().any(|x| x.eq_ignore_ascii_case(&ext)) {
+            if !r.exts.is_empty() && !r.exts.iter().any(|x| x.eq_ignore_ascii_case(ext)) {
                 continue;
             }
             if let Some(days) = r.newer_days {
@@ -174,26 +179,38 @@ mod tests {
 
     #[test]
     fn 默认规则按顺序命中() {
+        // 条目的 modified 在 now 之后建，duration_since 会 Err；把"现在"往后拨一秒
+        let now = std::time::SystemTime::now() + std::time::Duration::from_secs(1);
         let c = ColorsConfig::defaults();
         // exe 命中"可执行"（排在"今天新增"之前）
-        assert_eq!(c.color_for(&file("a.EXE"), false), Some((0x1F, 0x7A, 0x3F)));
-        assert_eq!(c.color_for(&file("a.exe"), true), Some((0x5C, 0xCB, 0x84)));
+        assert_eq!(
+            c.color_for(&file("a.EXE"), false, now),
+            Some((0x1F, 0x7A, 0x3F))
+        );
+        assert_eq!(
+            c.color_for(&file("a.exe"), true, now),
+            Some((0x5C, 0xCB, 0x84))
+        );
         // 无扩展名的新文件落到"今天新增"
-        assert_eq!(c.color_for(&file("notes"), false), Some((0xC2, 0x41, 0x0C)));
+        assert_eq!(
+            c.color_for(&file("notes"), false, now),
+            Some((0xC2, 0x41, 0x0C))
+        );
         // 旧文件、无规则 → None
         let mut old = file("old.bin");
         old.modified = Some(std::time::SystemTime::UNIX_EPOCH);
-        assert_eq!(c.color_for(&old, false), None);
+        assert_eq!(c.color_for(&old, false, now), None);
         // 隐藏优先于扩展名
         let mut h = file("h.exe");
         h.attrs.hidden = true;
-        assert_eq!(c.color_for(&h, false), Some((0x8A, 0x8F, 0x98)));
+        assert_eq!(c.color_for(&h, false, now), Some((0x8A, 0x8F, 0x98)));
         // `..` 永不着色
-        assert_eq!(c.color_for(&Entry::parent(), false), None);
+        assert_eq!(c.color_for(&Entry::parent(), false, now), None);
     }
 
     #[test]
     fn 深色缺省回退浅色() {
+        let now = std::time::SystemTime::now() + std::time::Duration::from_secs(1);
         let c = ColorsConfig {
             rules: vec![ColorRule {
                 exts: vec!["rs".into()],
@@ -201,7 +218,10 @@ mod tests {
                 ..Default::default()
             }],
         };
-        assert_eq!(c.color_for(&file("m.rs"), true), Some((0x11, 0x22, 0x33)));
+        assert_eq!(
+            c.color_for(&file("m.rs"), true, now),
+            Some((0x11, 0x22, 0x33))
+        );
         assert!(parse_hex("#12345").is_none());
     }
 }

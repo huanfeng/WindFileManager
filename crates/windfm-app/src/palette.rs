@@ -126,10 +126,14 @@ fn run(app: &Rc<AppCtx>, ctx: &mut EventCtx, e: &Entry) {
     let pane = app.active_pane();
     match &e.action {
         Action::Command(c) => {
-            *app.pending_ui.borrow_mut() = Some(PendingUi::Command(*c, pane));
+            app.pending_ui
+                .borrow_mut()
+                .push(PendingUi::Command(*c, pane));
         }
         Action::Tool(id) => {
-            *app.pending_ui.borrow_mut() = Some(PendingUi::Tool(id.clone(), pane));
+            app.pending_ui
+                .borrow_mut()
+                .push(PendingUi::Tool(id.clone(), pane));
         }
         Action::HotDir(path) => {
             let p = crate::commands::expand_path(path, &app.pane(pane).borrow().path);
@@ -175,7 +179,12 @@ fn content(app: Rc<AppCtx>) -> Element {
                 true
             }
             Key::Enter => {
-                let e = rows_nav.with(|v| v.get(sel.get()).cloned());
+                // 查询变短后 sel 可能越界：钳到末尾再取，别静默无反应
+                let e = rows_nav.with(|v| {
+                    let i = sel.get().min(v.len().saturating_sub(1));
+                    sel.set(i);
+                    v.get(i).cloned()
+                });
                 if let Some(e) = e {
                     run(&app_nav, ctx, &e);
                 }
@@ -213,7 +222,11 @@ fn row(app: &Rc<AppCtx>, sel: Signal<usize>, rows: Signal<Vec<Entry>>, e: Entry)
     let th = windui::theme::current();
     let accent = th.palette.accent;
     let label = e.label.clone();
-    let idx = rows.with(|v| v.iter().position(|x| *x == e)).unwrap_or(0);
+    let (idx, n) = rows.with(|v| (v.iter().position(|x| *x == e).unwrap_or(0), v.len()));
+    // 列表重建时顺手把越界的选中拉回来（高亮不至于消失）
+    if idx == 0 && sel.get() >= n {
+        sel.set(0);
+    }
     let app2 = app.clone();
     let e2 = e.clone();
     // 右侧多留一点：滚动条压在列表右缘上，快捷键文字别顶到它下面

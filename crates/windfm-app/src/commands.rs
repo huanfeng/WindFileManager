@@ -795,7 +795,9 @@ pub fn open_context_menu(
                 })
             }
         };
-        *app2.pending_ui.borrow_mut() = pending;
+        if let Some(p) = pending {
+            app2.pending_ui.borrow_mut().push(p);
+        }
     });
 }
 
@@ -811,29 +813,31 @@ fn windfm_menu(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize, pos: Point, ba
 
 /// 系统菜单关掉之后的待办：由面板正文每帧调一次。
 pub fn run_pending(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
-    let pending = app.pending_ui.borrow_mut().take();
-    match pending {
-        Some(PendingUi::Command(cmd, pane)) => {
-            dispatch(app, ctx, cmd, pane);
+    // 一次取空：交换两栏这类一条命令记两件事（两栏都锁定时各开一个新标签）也要都做完
+    let pending: Vec<PendingUi> = std::mem::take(&mut *app.pending_ui.borrow_mut());
+    for p in pending {
+        match p {
+            PendingUi::Command(cmd, pane) => {
+                dispatch(app, ctx, cmd, pane);
+            }
+            PendingUi::Refresh(dirs) => {
+                app.refresh_showing(&dirs);
+                ctx.mark_dirty_all();
+            }
+            PendingUi::Tool(id, pane) => {
+                run_tool_by_id(app, ctx, &id, pane);
+            }
+            PendingUi::OpenTab(pane, path) => {
+                app.new_tab(pane, Some(path));
+                ctx.mark_layout_dirty();
+                ctx.mark_dirty_all();
+            }
+            PendingUi::Menu {
+                pane,
+                pos,
+                background,
+            } => windfm_menu(app, ctx, pane, pos, background),
         }
-        Some(PendingUi::Refresh(dirs)) => {
-            app.refresh_showing(&dirs);
-            ctx.mark_dirty_all();
-        }
-        Some(PendingUi::Tool(id, pane)) => {
-            run_tool_by_id(app, ctx, &id, pane);
-        }
-        Some(PendingUi::OpenTab(pane, path)) => {
-            app.new_tab(pane, Some(path));
-            ctx.mark_layout_dirty();
-            ctx.mark_dirty_all();
-        }
-        Some(PendingUi::Menu {
-            pane,
-            pos,
-            background,
-        }) => windfm_menu(app, ctx, pane, pos, background),
-        None => {}
     }
 }
 

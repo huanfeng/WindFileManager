@@ -162,7 +162,8 @@ impl SettingsUi {
     /// 确定：写回两个文件、重新加载、把运行期状态同步过去。写文件失败时对话框留着
     /// （提示在它上面），成功才关窗，结果提示发到主窗。
     pub fn apply(&self, app: &Rc<AppCtx>, ctx: &mut EventCtx) {
-        let mut cfg = app.config.borrow().clone();
+        let before = app.config.borrow().clone();
+        let mut cfg = before.clone();
         let old_renderer = cfg.renderer.clone();
         cfg.selection_mode = if self.sel_mode.get() == 1 {
             SelectionMode::Explorer
@@ -219,7 +220,7 @@ impl SettingsUi {
         };
 
         let _ = std::fs::create_dir_all(&app.config_dir);
-        if let Err(e) = windfm_core::config::save_main_config(&app.config_dir, &cfg) {
+        if let Err(e) = windfm_core::config::save_main_config(&app.config_dir, &before, &cfg) {
             ctx.toast_err(format!("保存 config.toml 失败: {e}"));
             return;
         }

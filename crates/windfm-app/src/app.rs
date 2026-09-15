@@ -417,7 +417,7 @@ pub struct AppCtx {
     /// 每栏正文控件的节点 id：拖放时据此从节点树读当前几何算落点。
     pub pane_nodes: [Cell<Option<windui::core::NodeId>>; 2],
     /// 系统菜单关掉之后待执行的动作。
-    pub pending_ui: RefCell<Option<PendingUi>>,
+    pub pending_ui: RefCell<Vec<PendingUi>>,
     pub settings: crate::settings::SettingsUi,
     /// 宿主的主题句柄：设置里改明暗 / 强调色时热切换。`main` 建好窗口后放进来。
     pub theme: RefCell<Option<ThemeHandle>>,
@@ -530,7 +530,7 @@ impl AppCtx {
             preview: signal(Vec::new()),
             drag: RefCell::new(None),
             pane_nodes: [Cell::new(None), Cell::new(None)],
-            pending_ui: RefCell::new(None),
+            pending_ui: RefCell::new(Vec::new()),
             settings: crate::settings::SettingsUi::new(),
             theme: RefCell::new(None),
             closed_tabs: [RefCell::new(Vec::new()), RefCell::new(Vec::new())],
@@ -576,7 +576,9 @@ impl AppCtx {
             let target = p.pending_path.clone().unwrap_or_else(|| p.path.clone());
             if p.locked && push_history && target != path {
                 drop(p);
-                *self.pending_ui.borrow_mut() = Some(PendingUi::OpenTab(idx, path));
+                self.pending_ui
+                    .borrow_mut()
+                    .push(PendingUi::OpenTab(idx, path));
                 return;
             }
         }
@@ -974,6 +976,7 @@ impl AppCtx {
     /// 返回翻转后的值。
     pub fn toggle_ui(&self, which: Command) -> bool {
         let mut cfg = self.config.borrow_mut();
+        let before_all = cfg.clone();
         let slot: &mut bool = match which {
             Command::ToggleToolbar => &mut cfg.show_toolbar,
             Command::ToggleDriveBar => &mut cfg.show_drive_bar,
@@ -986,7 +989,9 @@ impl AppCtx {
         let on = *slot;
         let snapshot = cfg.clone();
         drop(cfg);
-        if let Err(e) = windfm_core::config::save_main_config(&self.config_dir, &snapshot) {
+        if let Err(e) =
+            windfm_core::config::save_main_config(&self.config_dir, &before_all, &snapshot)
+        {
             log::warn!("写回 config.toml 失败: {e}");
         }
         on
@@ -1385,6 +1390,16 @@ impl AppCtx {
         };
         let mut rows = self.job.rows.get();
         rows.push(row);
+        // 行内信号建在作用域之外不会自动回收，行数封顶：超了先丢最老的已完成行
+        const MAX_ROWS: usize = 100;
+        while rows.len() > MAX_ROWS {
+            match rows.iter().position(|r| r.state.get().is_finished()) {
+                Some(i) => {
+                    rows.remove(i);
+                }
+                None => break,
+            }
+        }
         self.job.rows.set(rows);
         id
     }
@@ -1399,7 +1414,18 @@ impl AppCtx {
     pub fn cancel_jobs(&self, id: Option<JobId>) {
         match id {
             Some(id) => self.engine.cancel(id),
-            None => self.engine.cancel_all(),
+            // 只取消队列窗口里的行：容量计算不在窗口里、也不在"全部 N 个"里
+            None => {
+                let ids: Vec<JobId> = self.job.rows.with(|v| {
+                    v.iter()
+                        .filter(|r| !r.state.get().is_finished())
+                        .map(|r| r.id)
+                        .collect()
+                });
+                for id in ids {
+                    self.engine.cancel(id);
+                }
+            }
         }
     }
 

@@ -443,28 +443,34 @@ fn merge_tools(dst: &mut toml::Table, src: &toml::Value) {
     }
 }
 
-/// 写回主配置 `config.toml`：`cfg` 是分层合并后的结果，其中 `tools` 混着 tools.toml 与
-/// 片段追加的条目，原样写回会在下次加载时重复。这里只保留 config.toml 原有的 `tools`
-/// （没有就不写这个键），其余键按 `cfg` 写。
-pub fn save_main_config(dir: &Path, cfg: &Config) -> Result<(), String> {
+/// 写回主配置 `config.toml`。`before` / `after` 都是分层合并后的结果：只把**这次改了的键**
+/// 套到 config.toml 自己那一层上，其余键（tools.toml 的工具、config.d 片段的机器相关值）
+/// 原封不动留在它们的文件里——否则按一次 Alt+1 就把片段里的 `editor` 烧进主文件，
+/// 日后删片段值却留下了。config.toml 不存在时以内置默认为底。
+pub fn save_main_config(dir: &Path, before: &Config, after: &Config) -> Result<(), String> {
     let path = dir.join("config.toml");
-    let own_tools = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| toml::from_str::<toml::Table>(&s).ok())
-        .and_then(|t| t.get("tools").cloned());
-    let mut table: toml::Table = toml::Value::try_from(cfg)
-        .map_err(|e| e.to_string())?
-        .try_into()
-        .map_err(|e: toml::de::Error| e.to_string())?;
-    match own_tools {
-        Some(v) => {
-            table.insert("tools".into(), v);
+    let to_table = |c: &Config| -> Result<toml::Table, String> {
+        toml::Value::try_from(c)
+            .map_err(|e| e.to_string())?
+            .try_into()
+            .map_err(|e: toml::de::Error| e.to_string())
+    };
+    let mut own: toml::Table = match std::fs::read_to_string(&path) {
+        Ok(s) => toml::from_str(&s).map_err(|e| format!("{}: {e}", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => to_table(&Config::default())?,
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let b = to_table(before)?;
+    let a = to_table(after)?;
+    for (k, v) in a {
+        if k == "tools" {
+            continue;
         }
-        None => {
-            table.remove("tools");
+        if b.get(&k) != Some(&v) {
+            own.insert(k, v);
         }
     }
-    save_toml(&path, &table)
+    save_toml(&path, &own)
 }
 
 pub fn save_toml<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
@@ -539,14 +545,23 @@ id = \"extra\"
 ",
         )
         .unwrap();
-        let (mut c, _) = load_config_layered(&d);
-        assert_eq!(c.tools.len(), 2);
+        std::fs::create_dir_all(d.join("config.d")).unwrap();
+        std::fs::write(d.join("config.d/50-pc.toml"), "editor = \"code\"\n").unwrap();
+        let (before, _) = load_config_layered(&d);
+        assert_eq!(before.tools.len(), 2);
+        assert_eq!(before.editor, "code");
+        let mut c = before.clone();
         c.zebra = false;
-        save_main_config(&d, &c).unwrap();
+        save_main_config(&d, &before, &c).unwrap();
         let (c2, _) = load_config_layered(&d);
         let ids: Vec<&str> = c2.tools.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, vec!["own", "extra"], "写回后再加载不重复");
         assert!(!c2.zebra);
+        // 片段里的 editor 没被烧进主文件：主文件单独读还是默认
+        let main_only: Config =
+            toml::from_str(&std::fs::read_to_string(d.join("config.toml")).unwrap()).unwrap();
+        assert_eq!(main_only.editor, "", "片段的值不进主文件");
+        assert!(!main_only.zebra, "本次改的键进了主文件");
         let _ = std::fs::remove_dir_all(&d);
     }
 

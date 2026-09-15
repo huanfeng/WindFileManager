@@ -492,10 +492,12 @@ pub struct Body {
 
 /// 空白处按下左键拖出的框：框到的行都标记（TC / 资源管理器都是这个手感）。
 struct RubberBand {
+    /// 起点与当前点都是**内容坐标**（相对正文左上角）：拖动中滚了轮子，框仍跟着它
+    /// 框住的那些行走。
     origin: Point,
     current: Point,
     /// 起框前的标记集，拖动中每次按"原集 + 框内"重算，框缩小时能正确退回。
-    base: Vec<String>,
+    base: std::collections::HashSet<String>,
 }
 
 impl Body {
@@ -749,7 +751,9 @@ impl Body {
                             .filter_map(|s| s.parent().map(Path::to_path_buf))
                             .collect();
                         dirs.dedup();
-                        *app.pending_ui.borrow_mut() = Some(crate::app::PendingUi::Refresh(dirs));
+                        app.pending_ui
+                            .borrow_mut()
+                            .push(crate::app::PendingUi::Refresh(dirs));
                     }
                 });
             }
@@ -790,38 +794,52 @@ impl Body {
         let Some(rb) = self.rubber.as_mut() else {
             return;
         };
-        rb.current = pos;
-        let (y0, y1) = (rb.origin.y.min(pos.y), rb.origin.y.max(pos.y));
-        let first = ((y0 - bounds.y).max(0) / ROW_H) as usize;
-        let last = ((y1 - bounds.y).max(0) / ROW_H) as usize;
-        let base = rb.base.clone();
+        let local = Point::new(pos.x - bounds.x, pos.y - bounds.y);
+        rb.current = local;
+        let (y0, y1) = (rb.origin.y.min(local.y), rb.origin.y.max(local.y));
+        // 整个框在内容上方（y1 < 0）就一行也不选；跨过顶端的从第 0 行起
+        let range = if y1 < 0 {
+            None
+        } else {
+            Some(((y0.max(0) / ROW_H) as usize, (y1 / ROW_H) as usize))
+        };
+        let base = std::mem::take(&mut rb.base);
         {
             let mut ps = self.app.pane(self.pane).borrow_mut();
             let entries = std::mem::take(&mut ps.entries);
             ps.sel.clear();
-            for name in &base {
-                if let Some(e) = entries.iter().find(|e| &e.name == name) {
-                    ps.sel.set(e, true);
-                }
+            // 遍历一次目录按集合判定，不是对每个名字扫全表
+            for e in entries.iter().filter(|e| base.contains(&e.name)) {
+                ps.sel.set(e, true);
             }
             let n = entries.len();
-            if n > 0 && first < n {
-                let last = last.min(n - 1);
-                ps.sel.set_range(&entries, first, last, true);
-                ps.sel.cursor = last;
+            if let Some((first, last)) = range {
+                if n > 0 && first < n {
+                    let last = last.min(n - 1);
+                    ps.sel.set_range(&entries, first, last, true);
+                    ps.sel.cursor = last;
+                }
             }
             ps.entries = entries;
+        }
+        if let Some(rb) = self.rubber.as_mut() {
+            rb.base = base;
         }
         self.app.update_status(self.pane);
         ctx.mark_dirty();
     }
 
-    fn paint_rubber_band(&self, canvas: &mut dyn Canvas, pal: &windui::theme::Palette) {
+    fn paint_rubber_band(
+        &self,
+        bounds: Rect,
+        canvas: &mut dyn Canvas,
+        pal: &windui::theme::Palette,
+    ) {
         let Some(rb) = self.rubber.as_ref() else {
             return;
         };
-        let x = rb.origin.x.min(rb.current.x);
-        let y = rb.origin.y.min(rb.current.y);
+        let x = bounds.x + rb.origin.x.min(rb.current.x);
+        let y = bounds.y + rb.origin.y.min(rb.current.y);
         let w = (rb.origin.x - rb.current.x).abs();
         let h = (rb.origin.y - rb.current.y).abs();
         if w < 2 && h < 2 {
@@ -979,19 +997,23 @@ impl Body {
                     log::debug!("pane{} 空白处按下 {:?}，起橡皮筋框", self.pane, p.pos);
                     // 空白处：起橡皮筋框。不按 Ctrl 时先清掉旧标记（资源管理器手感），
                     // 按 Ctrl 在旧标记之上追加。
+                    // TC 模式左键从不动标记（裸点击只移光标），框选按加法叠在旧标记上；
+                    // 资源管理器模式不按 Ctrl 先清空
                     let base = {
                         let mut ps = self.app.pane(self.pane).borrow_mut();
-                        if !p.mods.ctrl {
+                        if mode == SelectionMode::Explorer && !p.mods.ctrl {
                             ps.sel.clear();
                         }
                         let entries = std::mem::take(&mut ps.entries);
-                        let base = ps.sel.marked_in_order(&entries);
+                        let base: std::collections::HashSet<String> =
+                            ps.sel.marked_in_order(&entries).into_iter().collect();
                         ps.entries = entries;
                         base
                     };
+                    let local = Point::new(p.pos.x - bounds.x, p.pos.y - bounds.y);
                     self.rubber = Some(RubberBand {
-                        origin: p.pos,
-                        current: p.pos,
+                        origin: local,
+                        current: local,
                         base,
                     });
                     ctx.capture();
@@ -1264,6 +1286,7 @@ impl Widget for Body {
         // 深色主题用规则里的 fg_dark：按表面亮度判，不依赖配置里的 theme（system 模式下
         // 只有调色板知道现在是明是暗）
         let dark = (pal.bg.r as u32 + pal.bg.g as u32 + pal.bg.b as u32) < 3 * 128;
+        let now = std::time::SystemTime::now();
         // 高亮底缩进两边、圆角——现代列表的"胶囊行"，而不是通栏色块；斑马纹仍通栏。
         let inset = |r: Rect| Rect::new(r.x + 3, r.y + 1, r.w - 6, r.h - 2);
 
@@ -1325,7 +1348,7 @@ impl Widget for Body {
             // 再否则隐藏文件淡字、普通文件正文色
             let fg = if marked {
                 pal.accent
-            } else if let Some((r, g, b)) = colors.color_for(e, dark) {
+            } else if let Some((r, g, b)) = colors.color_for(e, dark, now) {
                 Color::rgb(r, g, b)
             } else if e.attrs.hidden || e.attrs.system {
                 pal.text_muted
@@ -1392,7 +1415,7 @@ impl Widget for Body {
             }
         }
         drop(p);
-        self.paint_rubber_band(canvas, pal);
+        self.paint_rubber_band(bounds, canvas, pal);
         self.paint_drag_overlay(bounds, canvas, pal);
     }
 

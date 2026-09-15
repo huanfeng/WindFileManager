@@ -43,11 +43,18 @@ pub fn build(app: Rc<AppCtx>) -> Element {
         .fill()
         .cross(Align::Stretch)
         .child(
-            pane_area(app.clone(), 0)
+            // 左栏 + 竖向快捷栏包成一个承载权重的容器：SplitHandle 按"两个加权子 + 一条
+            // 拖柄"反算比例，同一行里再插固定宽的节点会让拖柄跟不上指针（最多偏 31 px）
+            Element::row()
+                .cross(Align::Stretch)
                 .weight_when(move || if single.get() { 1.0 } else { ratio.get() })
-                .visible_when(move || !single.get() || app_l.active.get() == 0),
+                .child(
+                    pane_area(app.clone(), 0)
+                        .weight(1.0)
+                        .visible_when(move || !single.get() || app_l.active.get() == 0),
+                )
+                .child(chrome::vbar(app.clone())),
         )
-        .child(chrome::vbar(app.clone()))
         .child(handle)
         .child(
             pane_area(app.clone(), 1)
