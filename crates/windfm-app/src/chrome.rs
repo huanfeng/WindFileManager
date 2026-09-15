@@ -549,8 +549,11 @@ const TAB_H: i32 = 26;
 const TAB_PAD: i32 = 10;
 const TAB_GAP: i32 = 2;
 const TAB_CLOSE: i32 = 16;
+const TAB_LOCK: i32 = 12;
 const TAB_FONT: f32 = 12.5;
 const TAB_MAX_W: i32 = 180;
+/// 按下后移动超过这么多像素才算拖拽换序。
+const TAB_DRAG_THRESHOLD: i32 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TabHit {
@@ -564,6 +567,10 @@ pub struct TabStrip {
     pane: usize,
     hover: Option<TabHit>,
     pressed: Option<TabHit>,
+    /// 按下时的指针 x；拖过阈值就进入换序。
+    press_x: i32,
+    /// 正在拖拽换序的标签下标（随换序更新）。
+    dragging: Option<usize>,
     hits: RefCell<Vec<(Rect, TabHit)>>,
 }
 
@@ -574,18 +581,24 @@ impl TabStrip {
             pane,
             hover: None,
             pressed: None,
+            press_x: 0,
+            dragging: None,
             hits: RefCell::new(Vec::new()),
         }
     }
 
-    /// 只有一个标签时整条隐藏（TC 的默认行为）。
+    /// 始终显示，或只有一个标签时隐藏（`tabs_always_show`）。
     pub fn element(app: Rc<AppCtx>, pane: usize) -> Element {
         let labels = app.tab_labels[pane];
+        let app_v = app.clone();
         Element::leaf()
             .widget(TabStrip::new(app, pane))
             .width_match()
             .margin_xy(4, 0)
-            .visible_when(move || labels.with(|v| v.first().map(|l| l.len() > 1).unwrap_or(false)))
+            .visible_when(move || {
+                app_v.config.borrow().tabs_always_show
+                    || labels.with(|v| v.first().map(|l| l.len() > 1).unwrap_or(false))
+            })
     }
 
     fn hit_at(&self, pos: Point) -> Option<TabHit> {
@@ -596,6 +609,74 @@ impl TabStrip {
             .chain(hits.iter().filter(|(_, h)| !matches!(h, TabHit::Close(_))))
             .find(|(r, _)| r.contains(pos))
             .map(|(_, h)| *h)
+    }
+
+    /// 拖拽换序：指针落进别的标签的矩形就把拖着的标签挪过去。
+    fn drag_to(&mut self, pos: Point) {
+        let Some(from) = self.dragging else { return };
+        let over = self.hits.borrow().iter().find_map(|(r, h)| match h {
+            TabHit::Tab(k) if r.contains(pos) => Some(*k),
+            _ => None,
+        });
+        if let Some(to) = over {
+            if to != from {
+                self.app.move_tab(self.pane, from, to);
+                self.dragging = Some(to);
+            }
+        }
+    }
+
+    /// 标签右键菜单：新建 / 复制 / 锁定 / 关闭 / 关闭其他 / 在另一栏打开。
+    fn context_menu(&self, ctx: &mut EventCtx, k: usize, pos: Point) {
+        use windui::event::MenuItem;
+        let app = &self.app;
+        let idx = self.pane;
+        app.active.set(idx);
+        if self.app.cur_tab[idx].get() != k {
+            app.switch_tab(idx, k);
+        }
+        let locked = app.pane(idx).borrow().locked;
+        let path = app.pane(idx).borrow().path.clone();
+        let many = app.tab_count(idx) > 1;
+        let mk = |label: &str, cmd: Command, enabled: bool| {
+            let app2 = app.clone();
+            MenuItem::run(
+                label,
+                move |ctx| {
+                    commands::dispatch(&app2, ctx, cmd, idx);
+                },
+                false,
+            )
+            .enabled(enabled)
+        };
+        let app_other = app.clone();
+        let items = vec![
+            mk("新建标签", Command::TabNew, true),
+            mk("复制标签", Command::TabDuplicate, true),
+            MenuItem::separator(),
+            mk(
+                if locked {
+                    "解锁标签"
+                } else {
+                    "锁定标签"
+                },
+                Command::TabLock,
+                true,
+            )
+            .check(locked),
+            MenuItem::run(
+                "在另一栏打开此目录",
+                move |_ctx| {
+                    let other = AppCtx::other(idx);
+                    app_other.navigate(other, path.clone(), None, true);
+                },
+                false,
+            ),
+            MenuItem::separator(),
+            mk("关闭标签", Command::TabClose, many),
+            mk("关闭其他标签", Command::TabCloseOthers, many),
+        ];
+        ctx.show_context_menu(pos, items);
     }
 }
 
@@ -623,13 +704,15 @@ impl Widget for TabStrip {
         let y = bounds.y + (TS_H - TAB_H) / 2;
         let new_r = Rect::new(bounds.right() - TAB_H, y, TAB_H, TAB_H);
         let avail = new_r.x - bounds.x - TAB_GAP;
+        let active_pane = self.app.active.get() == self.pane;
 
-        // 每个标签：文字 + 内边距 + 关闭钮位（活动或悬停时才画，但宽度恒占，标签不抖）
+        // 每个标签：[锁] 文字 + 内边距 + 关闭钮位（活动或悬停时才画，但宽度恒占，标签不抖）
         let widths: Vec<i32> = labels
             .iter()
             .map(|l| {
                 let style = if l.active { &bold } else { &ts };
-                (canvas.measure_text(&l.title, style).w + TAB_PAD * 2 + TAB_CLOSE + 4)
+                let lock_w = if l.locked { TAB_LOCK + 4 } else { 0 };
+                (canvas.measure_text(&l.title, style).w + TAB_PAD * 2 + TAB_CLOSE + 4 + lock_w)
                     .min(TAB_MAX_W)
             })
             .collect();
@@ -648,6 +731,7 @@ impl Widget for TabStrip {
             let r = Rect::new(x, y, w, TAB_H);
             let hit = TabHit::Tab(i);
             let hovered = matches!(self.hover, Some(TabHit::Tab(k) | TabHit::Close(k)) if k == i);
+            let dragging = self.dragging == Some(i);
             if l.active {
                 chip_bg(canvas, r, pal.surface, 6.0);
                 canvas.stroke_round_rect(
@@ -657,7 +741,13 @@ impl Widget for TabStrip {
                     r.h as f32 - 1.0,
                     6.0,
                     1.0,
-                    &Paint::fill(pal.border),
+                    &Paint::fill(if dragging {
+                        pal.accent
+                    } else if active_pane {
+                        pal.accent.scale_alpha(0.55)
+                    } else {
+                        pal.border
+                    }),
                 );
             } else if self.pressed == Some(hit) {
                 chip_bg(canvas, r, pal.text.scale_alpha(PRESS_A), 6.0);
@@ -665,8 +755,20 @@ impl Widget for TabStrip {
                 chip_bg(canvas, r, pal.text.scale_alpha(HOVER_A), 6.0);
             }
             let show_close = l.active || hovered;
-            let text_w = (w - TAB_PAD * 2 - if show_close { TAB_CLOSE + 4 } else { 0 }).max(0);
-            let tr = Rect::new(x + TAB_PAD, y, text_w, TAB_H);
+            let mut tx = x + TAB_PAD;
+            if l.locked {
+                draw_icon(
+                    canvas,
+                    "lock",
+                    if l.active { pal.accent } else { pal.text_muted },
+                    tx,
+                    y + (TAB_H - TAB_LOCK) / 2,
+                    TAB_LOCK,
+                );
+                tx += TAB_LOCK + 4;
+            }
+            let text_w = (x + w - TAB_PAD - tx - if show_close { TAB_CLOSE + 4 } else { 0 }).max(0);
+            let tr = Rect::new(tx, y, text_w, TAB_H);
             canvas.save();
             canvas.clip_rect(tr);
             canvas.draw_text(
@@ -730,6 +832,20 @@ impl Widget for TabStrip {
         };
         match p.kind {
             PointerKind::Move | PointerKind::Enter => {
+                if self.dragging.is_some() {
+                    self.drag_to(p.pos);
+                    ctx.mark_dirty();
+                    return true;
+                }
+                if let (Some(TabHit::Tab(k)), true) = (
+                    self.pressed,
+                    (p.pos.x - self.press_x).abs() >= TAB_DRAG_THRESHOLD,
+                ) {
+                    self.dragging = Some(k);
+                    self.drag_to(p.pos);
+                    ctx.mark_dirty();
+                    return true;
+                }
                 let h = self.hit_at(p.pos);
                 if h != self.hover {
                     self.hover = h;
@@ -744,10 +860,18 @@ impl Widget for TabStrip {
                 }
                 true
             }
+            PointerKind::Down if p.button == MouseButton::Right => {
+                if let Some(TabHit::Tab(k) | TabHit::Close(k)) = self.hit_at(p.pos) {
+                    self.context_menu(ctx, k, p.pos);
+                }
+                true
+            }
             PointerKind::Down
                 if p.button == MouseButton::Left || p.button == MouseButton::Middle =>
             {
                 self.pressed = self.hit_at(p.pos);
+                self.press_x = p.pos.x;
+                self.dragging = None;
                 ctx.capture();
                 ctx.mark_dirty();
                 true
@@ -755,7 +879,12 @@ impl Widget for TabStrip {
             PointerKind::Up if p.button == MouseButton::Left || p.button == MouseButton::Middle => {
                 ctx.release_capture();
                 let pressed = self.pressed.take();
+                let dragged = self.dragging.take().is_some();
                 ctx.mark_dirty();
+                if dragged {
+                    ctx.mark_dirty_all();
+                    return true;
+                }
                 let hit = self.hit_at(p.pos);
                 if pressed.is_none() || hit != pressed {
                     return true;
@@ -781,6 +910,10 @@ impl Widget for TabStrip {
             }
             _ => false,
         }
+    }
+
+    fn wants_right_click(&self) -> bool {
+        true
     }
 
     fn cursor(&self) -> CursorShape {

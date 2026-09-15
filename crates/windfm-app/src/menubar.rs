@@ -81,6 +81,12 @@ const MENUS: &[MenuDef] = &[
             Some(Command::TargetEqualSource),
             Some(Command::OpenInOtherPane),
             None,
+            Some(Command::TabNew),
+            Some(Command::TabDuplicate),
+            Some(Command::TabLock),
+            Some(Command::TabClose),
+            Some(Command::TabCloseOthers),
+            None,
             Some(Command::OpenTerminal),
             Some(Command::QueueWindow),
             Some(Command::Refresh),
@@ -227,6 +233,7 @@ fn build_menu(app: &Rc<AppCtx>, items: &[Option<Command>]) -> Vec<MenuItem> {
                     _ => true,
                 };
                 let checked = match cmd {
+                    Command::TabLock => app.pane(pane).borrow().locked,
                     Command::ToggleHidden => app.show_hidden.get(),
                     Command::QuickView => app.quick_view.get(),
                     Command::TogglePaneLayout => app.single_layout.get(),

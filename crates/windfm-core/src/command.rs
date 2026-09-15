@@ -61,6 +61,9 @@ commands! {
     TabClose = "tab.close", "关闭标签", tc = "cm_CloseCurrentTab";
     TabNext = "tab.next", "下一个标签", tc = "cm_SwitchToNextTab";
     TabPrev = "tab.prev", "上一个标签", tc = "cm_SwitchToPreviousTab";
+    TabDuplicate = "tab.duplicate", "复制标签";
+    TabLock = "tab.lock", "锁定 / 解锁标签", tc = "cm_ToggleLockCurrentTab";
+    TabCloseOthers = "tab.close_others", "关闭其他标签", tc = "cm_CloseAllTabs";
     // ---- 任务 ----
     QueueWindow = "queue.show", "任务队列", tc = "cm_OpenTransferManager";
     // ---- 选择 ----

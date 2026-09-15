@@ -15,6 +15,8 @@ pub struct PaneSession {
     pub tabs: Vec<PathBuf>,
     /// 当前标签下标。
     pub tab: usize,
+    /// 与 `tabs` 对齐的锁定标志（锁定的标签进子目录时开新标签）。缺省全 false。
+    pub locked: Vec<bool>,
     pub sort: SortSpec,
     /// 各列宽度（逻辑 px），按列 id 存，缺省用列定义的默认值。
     pub column_widths: Vec<(String, i32)>,
@@ -28,6 +30,7 @@ impl Default for PaneSession {
             path: PathBuf::new(),
             tabs: Vec::new(),
             tab: 0,
+            locked: Vec::new(),
             sort: SortSpec::default(),
             column_widths: Vec::new(),
             columns: Vec::new(),
@@ -70,20 +73,24 @@ impl Session {
         resolve_dir(&self.panes[pane].path)
     }
 
-    /// 某栏的全部标签（至少一个，均为存在的目录）与当前标签下标。
-    pub fn resolved_tabs(&self, pane: usize) -> (Vec<PathBuf>, usize) {
+    /// 某栏的全部标签（至少一个，均为存在的目录）、各自的锁定标志与当前标签下标。
+    /// 不存在的目录连同它的锁定标志一起剔除，两个向量始终对齐。
+    pub fn resolved_tabs(&self, pane: usize) -> (Vec<PathBuf>, Vec<bool>, usize) {
         let ps = &self.panes[pane];
-        let mut tabs: Vec<PathBuf> = ps
-            .tabs
-            .iter()
-            .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
-            .cloned()
-            .collect();
+        let mut tabs: Vec<PathBuf> = Vec::new();
+        let mut locked: Vec<bool> = Vec::new();
+        for (k, p) in ps.tabs.iter().enumerate() {
+            if !p.as_os_str().is_empty() && p.is_dir() {
+                tabs.push(p.clone());
+                locked.push(ps.locked.get(k).copied().unwrap_or(false));
+            }
+        }
         if tabs.is_empty() {
             tabs.push(self.resolved_path(pane));
+            locked.push(false);
         }
         let cur = ps.tab.min(tabs.len() - 1);
-        (tabs, cur)
+        (tabs, locked, cur)
     }
 }
 

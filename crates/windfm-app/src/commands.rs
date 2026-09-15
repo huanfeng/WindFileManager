@@ -110,6 +110,16 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
         }
         Command::TabNext => app.next_tab(pane, 1),
         Command::TabPrev => app.next_tab(pane, -1),
+        Command::TabDuplicate => app.duplicate_tab(pane),
+        Command::TabLock => {
+            let on = app.toggle_tab_lock(pane);
+            ctx.toast(if on {
+                "标签已锁定：进入别的目录会开新标签"
+            } else {
+                "标签已解锁"
+            });
+        }
+        Command::TabCloseOthers => app.close_other_tabs(pane),
         Command::Mark => {
             let mut p = app.pane(pane).borrow_mut();
             let entries = std::mem::take(&mut p.entries);
@@ -781,6 +791,11 @@ pub fn run_pending(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
         }
         Some(PendingUi::Refresh(dirs)) => {
             app.refresh_showing(&dirs);
+            ctx.mark_dirty_all();
+        }
+        Some(PendingUi::OpenTab(pane, path)) => {
+            app.new_tab(pane, Some(path));
+            ctx.mark_layout_dirty();
             ctx.mark_dirty_all();
         }
         Some(PendingUi::Menu {

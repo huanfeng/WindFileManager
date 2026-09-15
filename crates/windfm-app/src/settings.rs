@@ -46,6 +46,7 @@ pub struct SettingsUi {
     show_drive_bar: Signal<bool>,
     show_fkey_bar: Signal<bool>,
     show_vbar: Signal<bool>,
+    tabs_always_show: Signal<bool>,
     titlebar: Signal<usize>,
 }
 
@@ -75,6 +76,7 @@ impl SettingsUi {
             show_drive_bar: signal(true),
             show_fkey_bar: signal(true),
             show_vbar: signal(true),
+            tabs_always_show: signal(true),
             titlebar: signal(0),
         }
     }
@@ -132,6 +134,7 @@ impl SettingsUi {
         self.show_drive_bar.set(c.show_drive_bar);
         self.show_fkey_bar.set(c.show_fkey_bar);
         self.show_vbar.set(c.show_vbar);
+        self.tabs_always_show.set(c.tabs_always_show);
         self.titlebar
             .set((c.titlebar == TitlebarMode::System) as usize);
         drop(c);
@@ -199,6 +202,7 @@ impl SettingsUi {
         cfg.show_drive_bar = self.show_drive_bar.get();
         cfg.show_fkey_bar = self.show_fkey_bar.get();
         cfg.show_vbar = self.show_vbar.get();
+        cfg.tabs_always_show = self.tabs_always_show.get();
         let old_titlebar = cfg.titlebar;
         cfg.titlebar = if self.titlebar.get() == 1 {
             TitlebarMode::System
@@ -325,6 +329,10 @@ fn settings_content(app: Rc<AppCtx>) -> Element {
             s.show_fkey_bar,
         ))
         .child(Element::checkbox("双栏之间显示竖向快捷栏", s.show_vbar))
+        .child(Element::checkbox(
+            "始终显示标签条（关掉则只有一个标签时隐藏）",
+            s.tabs_always_show,
+        ))
         .child(row(
             "标题栏",
             Element::segmented(vec!["合并菜单栏（自绘）", "系统标题栏"], s.titlebar),

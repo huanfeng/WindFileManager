@@ -106,6 +106,8 @@ pub struct Config {
     pub show_fkey_bar: bool,
     /// 双栏之间的竖向快捷栏（上级 / 根 / 复制 / 移动…）。单栏模式下不显示。
     pub show_vbar: bool,
+    /// 标签条：`true` 始终显示（浏览器习惯，"+"随时可点）；`false` 只有一个标签时隐藏（TC 默认）。
+    pub tabs_always_show: bool,
     /// 标题栏：`integrated` = 无系统标题栏，菜单栏与窗口按钮合在一行（现代桌面应用的样子）；
     /// `system` = 系统标题栏。改动下次启动生效。
     pub titlebar: TitlebarMode,
@@ -170,6 +172,7 @@ impl Default for Config {
             show_drive_bar: true,
             show_fkey_bar: true,
             show_vbar: true,
+            tabs_always_show: true,
             titlebar: TitlebarMode::Integrated,
         }
     }

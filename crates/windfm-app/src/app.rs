@@ -75,6 +75,8 @@ pub struct PaneState {
     pub ensure_visible: bool,
     /// 所在卷 (总量, 可用)。
     pub volume: Option<(u64, u64)>,
+    /// 锁定的标签：用户导航到别的目录时不改它，而是开一个新标签（TC 的锁定标签）。
+    pub locked: bool,
 }
 
 impl PaneState {
@@ -94,6 +96,7 @@ impl PaneState {
             pending_path: None,
             ensure_visible: false,
             volume: None,
+            locked: false,
         }
     }
 
@@ -216,6 +219,8 @@ pub enum PendingUi {
     Command(windfm_core::Command, usize),
     /// 刷新正在显示这些目录的面板（拖出到外部程序、对方做了移动之后）。
     Refresh(Vec<PathBuf>),
+    /// 锁定标签上发生了导航：下一帧在它旁边开一个新标签去那个目录。
+    OpenTab(usize, PathBuf),
     /// 弹 WindFM 自己的菜单（系统菜单里的「WindFM 菜单…」，或系统菜单弹不出来时的回退）。
     Menu {
         pane: usize,
@@ -357,6 +362,7 @@ pub struct Clipboard {
 pub struct TabLabel {
     pub title: String,
     pub active: bool,
+    pub locked: bool,
 }
 
 pub struct AppCtx {
@@ -442,20 +448,20 @@ impl AppCtx {
         let mut mk_pane = |i: usize, slots: &mut Vec<Option<PaneState>>| {
             let ps = &session.panes[i];
             let columns = Column::from_session(&ps.column_widths, &ps.columns);
-            let (tabs, cur) = session.resolved_tabs(i);
+            let (tabs, locked, cur) = session.resolved_tabs(i);
             for (k, path) in tabs.iter().enumerate() {
                 if k == cur {
                     slots.push(None);
                 } else {
-                    slots.push(Some(PaneState::new(path.clone(), ps.sort, columns.clone())));
+                    let mut st = PaneState::new(path.clone(), ps.sort, columns.clone());
+                    st.locked = locked[k];
+                    slots.push(Some(st));
                 }
             }
             curs[i] = cur;
-            Rc::new(RefCell::new(PaneState::new(
-                tabs[cur].clone(),
-                ps.sort,
-                columns,
-            )))
+            let mut st = PaneState::new(tabs[cur].clone(), ps.sort, columns);
+            st.locked = locked[cur];
+            Rc::new(RefCell::new(st))
         };
         let pane0 = mk_pane(0, &mut slots[0]);
         let pane1 = mk_pane(1, &mut slots[1]);
@@ -555,6 +561,17 @@ impl AppCtx {
         push_history: bool,
     ) {
         let show_hidden = self.show_hidden.get();
+        // 锁定的标签：用户导航（push_history）到别的目录时不动它，下一帧在旁边开新标签。
+        // 刷新 / 历史回退（push_history=false）照常。
+        {
+            let p = self.pane(idx).borrow();
+            let target = p.pending_path.clone().unwrap_or_else(|| p.path.clone());
+            if p.locked && push_history && target != path {
+                drop(p);
+                *self.pending_ui.borrow_mut() = Some(PendingUi::OpenTab(idx, path));
+                return;
+            }
+        }
         let (gen, sort, changed) = {
             let mut p = self.pane(idx).borrow_mut();
             let changed = p.path != path;
@@ -682,12 +699,72 @@ impl AppCtx {
             .tab_paths(idx)
             .iter()
             .enumerate()
-            .map(|(k, p)| TabLabel {
+            .zip(self.tab_locked(idx))
+            .map(|((k, p), locked)| TabLabel {
                 title: tab_title(p),
                 active: k == cur,
+                locked,
             })
             .collect();
         self.tab_labels[idx].set(vec![labels]);
+    }
+
+    /// 各标签的锁定标志（与 `tab_paths` 对齐）。
+    pub fn tab_locked(&self, idx: usize) -> Vec<bool> {
+        self.tabs[idx]
+            .borrow()
+            .iter()
+            .map(|slot| match slot {
+                Some(st) => st.locked,
+                None => self.pane(idx).borrow().locked,
+            })
+            .collect()
+    }
+
+    /// 锁定 / 解锁当前标签。
+    pub fn toggle_tab_lock(&self, idx: usize) -> bool {
+        let mut p = self.pane(idx).borrow_mut();
+        p.locked = !p.locked;
+        let on = p.locked;
+        drop(p);
+        self.update_tab_labels(idx);
+        on
+    }
+
+    /// 在当前标签旁复制一个同目录的标签并切过去。
+    pub fn duplicate_tab(self: &Rc<Self>, idx: usize) {
+        self.new_tab(idx, None);
+    }
+
+    /// 关掉除当前之外的全部标签。
+    pub fn close_other_tabs(self: &Rc<Self>, idx: usize) {
+        let cur = self.cur_tab[idx].get();
+        {
+            let mut slots = self.tabs[idx].borrow_mut();
+            let keep = slots.remove(cur);
+            slots.clear();
+            slots.push(keep);
+        }
+        self.cur_tab[idx].set(0);
+        self.update_tab_labels(idx);
+    }
+
+    /// 把第 `from` 个标签挪到第 `to` 个位置（拖拽换序）。当前标签跟着走。
+    pub fn move_tab(&self, idx: usize, from: usize, to: usize) {
+        let n = self.tab_count(idx);
+        if from >= n || to >= n || from == to {
+            return;
+        }
+        {
+            let mut slots = self.tabs[idx].borrow_mut();
+            let item = slots.remove(from);
+            slots.insert(to, item);
+            // 当前标签的槽位是 None：它挪到哪，cur_tab 就指哪
+            if let Some(cur) = slots.iter().position(|s| s.is_none()) {
+                self.cur_tab[idx].set(cur);
+            }
+        }
+        self.update_tab_labels(idx);
     }
 
     /// 切换到第 `to` 个标签：把状态换进换出，界面树不动。切过去顺手刷新一次——
@@ -1281,6 +1358,7 @@ impl AppCtx {
             let p = self.pane(i).borrow();
             s.panes[i].path = p.path.clone();
             s.panes[i].tabs = self.tab_paths(i);
+            s.panes[i].locked = self.tab_locked(i);
             s.panes[i].tab = self.cur_tab[i].get();
             s.panes[i].sort = p.sort;
             s.panes[i].column_widths = p
