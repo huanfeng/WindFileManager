@@ -1553,3 +1553,222 @@ mod pure_tests {
         );
     }
 }
+
+/// 面板键盘分发的集成测试：真 AppCtx（临时目录、真 VFS）+ windui 借出的 EventCtx。
+/// 这里是 Delete / F2 / Enter / 方向键的分发入口，出错就是删错、改错、进错目录。
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use crate::app::{AppCtx, InputKind, UiMsg};
+    use windfm_core::config::{Config, HotDirsConfig, KeymapConfig};
+    use windfm_core::Session;
+    use windui::core::DispatchResult;
+    use windui::event::KeyEvent;
+
+    struct Fx {
+        dir: PathBuf,
+        app: Rc<AppCtx>,
+        body: Body,
+    }
+
+    fn fixture(name: &str) -> Fx {
+        // 根目录下放 files/（被列的目录）与 cfg/（配置）：配置目录不能混进被列的目录
+        let root = std::env::temp_dir().join(format!("windfm-key-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("files");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), b"a").unwrap();
+        std::fs::write(dir.join("b.txt"), b"b").unwrap();
+        let cfg_dir = root.join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let mut session = Session::default();
+        session.panes[0].path = dir.clone();
+        session.panes[1].path = dir.clone();
+        // 通道只为拿到一个 Sender：这里没有事件循环，消息不会被消费
+        let mut win = windui::app::App::new("t", 300, 200);
+        let tx = win.channel::<UiMsg>(|_, _| {});
+        let app = AppCtx::new(
+            cfg_dir,
+            Config::default(),
+            KeymapConfig::default(),
+            HotDirsConfig::default(),
+            &session,
+            tx,
+        );
+        app.load_initial(0);
+        let body = Body::new(app.clone(), 0);
+        Fx { dir, app, body }
+    }
+
+    impl Fx {
+        fn names(&self) -> Vec<String> {
+            self.app
+                .pane(0)
+                .borrow()
+                .entries
+                .iter()
+                .map(|e| e.name.clone())
+                .collect()
+        }
+        fn cursor(&self) -> String {
+            self.app
+                .pane(0)
+                .borrow()
+                .cursor_entry()
+                .unwrap()
+                .name
+                .clone()
+        }
+        fn press(&mut self, key: Key) -> DispatchResult {
+            self.press_mod(key, false, false)
+        }
+        fn press_mod(&mut self, key: Key, shift: bool, ctrl: bool) -> DispatchResult {
+            let ev = KeyEvent {
+                key,
+                pressed: true,
+                shift,
+                ctrl,
+                alt: false,
+                meta: false,
+            };
+            let body = &mut self.body;
+            windui::testing::run_with_ctx(|ctx| {
+                body.on_key(ctx, &ev);
+            })
+        }
+    }
+
+    impl Drop for Fx {
+        fn drop(&mut self) {
+            if let Some(root) = self.dir.parent() {
+                let _ = std::fs::remove_dir_all(root);
+            }
+        }
+    }
+
+    #[test]
+    fn 方向键_移光标_shift扩展标记_home_end() {
+        let mut fx = fixture("nav");
+        assert_eq!(fx.names(), vec!["..", "sub", "a.txt", "b.txt"]);
+        assert_eq!(fx.cursor(), "..");
+        fx.press(Key::Down);
+        assert_eq!(fx.cursor(), "sub");
+        fx.press(Key::End);
+        assert_eq!(fx.cursor(), "b.txt");
+        fx.press(Key::Down);
+        assert_eq!(fx.cursor(), "b.txt", "到底不越界");
+        fx.press(Key::Home);
+        assert_eq!(fx.cursor(), "..");
+        fx.press(Key::Up);
+        assert_eq!(fx.cursor(), "..", "到顶不越界");
+        // Shift+Down 从 sub 起扩展标记
+        fx.press(Key::Down);
+        fx.press_mod(Key::Down, true, false);
+        fx.press_mod(Key::Down, true, false);
+        let p = fx.app.pane(0).borrow();
+        assert!(p.sel.is_marked("sub") && p.sel.is_marked("a.txt"));
+        assert!(!p.sel.is_marked(".."), "`..` 永远不被标记");
+    }
+
+    #[test]
+    fn insert_标记并下移_目标集合按标记算() {
+        let mut fx = fixture("mark");
+        fx.press(Key::Down);
+        fx.press(Key::Insert);
+        assert_eq!(fx.cursor(), "a.txt", "Insert 后下移");
+        let p = fx.app.pane(0).borrow();
+        assert!(p.sel.is_marked("sub"));
+        assert_eq!(
+            p.target_paths(),
+            vec![fx.dir.join("sub")],
+            "有标记时操作对象是标记集"
+        );
+        drop(p);
+        fx.press(Key::Insert);
+        assert!(fx.app.pane(0).borrow().sel.is_marked("a.txt"));
+    }
+
+    #[test]
+    fn delete_先弹确认_不直接删() {
+        let mut fx = fixture("delete");
+        fx.press(Key::End); // b.txt
+        let res = fx.press(Key::Delete);
+        assert_eq!(res.open_windows.len(), 1, "应弹确认窗口");
+        assert!(fx.dir.join("b.txt").exists(), "确认之前文件不能动");
+        let kind = fx.app.dialogs.confirm_kind.borrow().clone();
+        match kind {
+            Some(crate::app::ConfirmKind::DeleteTrash(paths)) => {
+                assert_eq!(paths, vec![fx.dir.join("b.txt")]);
+            }
+            other => panic!("应是回收站删除确认，得到 {other:?}"),
+        }
+        // 光标在 `..` 上：没有操作对象，只提示，不弹窗
+        fx.press(Key::Home);
+        let res = fx.press(Key::Delete);
+        assert!(res.open_windows.is_empty());
+        assert!(res.toast.is_some());
+    }
+
+    #[test]
+    fn f2_重命名框_预填旧名_只选主名() {
+        let mut fx = fixture("rename");
+        fx.press(Key::End);
+        let res = fx.press(Key::F(2));
+        assert_eq!(res.open_windows.len(), 1);
+        assert_eq!(fx.app.dialogs.input_text.get(), "b.txt");
+        assert_eq!(fx.app.dialogs.input_select.get(), Some((0, 1)));
+        assert!(matches!(
+            fx.app.dialogs.input_kind.borrow().as_ref(),
+            Some(InputKind::Rename { old }) if old == "b.txt"
+        ));
+        // 目录：整名全选
+        fx.press(Key::Home);
+        fx.press(Key::Down);
+        fx.press(Key::F(2));
+        assert_eq!(fx.app.dialogs.input_text.get(), "sub");
+        assert_eq!(fx.app.dialogs.input_select.get(), None);
+    }
+
+    #[test]
+    fn 打字快速搜索_跳到匹配_esc清除_backspace无词时回上级() {
+        let mut fx = fixture("quick");
+        fx.press(Key::Char('b'));
+        assert_eq!(fx.cursor(), "b.txt");
+        assert_eq!(fx.app.pane(0).borrow().quick_search, "b");
+        fx.press(Key::Backspace);
+        assert_eq!(
+            fx.app.pane(0).borrow().quick_search,
+            "",
+            "有词时 Backspace 删词"
+        );
+        assert!(fx.app.pane(0).borrow().pending_path.is_none(), "不是回上级");
+        fx.press(Key::Char('s'));
+        fx.press(Key::Escape);
+        assert_eq!(fx.app.pane(0).borrow().quick_search, "");
+        // 没词：Backspace = 回上级目录
+        fx.press(Key::Backspace);
+        assert_eq!(
+            fx.app.pane(0).borrow().pending_path.as_deref(),
+            fx.dir.parent(),
+            "应开始导航到父目录"
+        );
+    }
+
+    #[test]
+    fn enter_进目录_文件不导航() {
+        let mut fx = fixture("enter");
+        fx.press(Key::Down); // sub
+        fx.press(Key::Enter);
+        assert_eq!(
+            fx.app.pane(0).borrow().pending_path,
+            Some(fx.dir.join("sub"))
+        );
+    }
+
+    #[test]
+    fn 未绑定的键不消费() {
+        let mut fx = fixture("unbound");
+        let res = fx.press_mod(Key::F(11), true, true);
+        assert!(!res.consumed);
+    }
+}
