@@ -265,3 +265,42 @@ fn row(app: &Rc<AppCtx>, sel: Signal<usize>, rows: Signal<Vec<Entry>>, e: Entry)
         .child(highlight)
         .child(content)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn e(label: &str, hint: &str) -> Entry {
+        Entry {
+            label: label.into(),
+            hint: hint.into(),
+            shortcut: String::new(),
+            action: Action::Command(Command::Copy),
+        }
+    }
+
+    #[test]
+    fn 过滤_空查询全给_多词与_不分大小写_前缀优先() {
+        let all = vec![
+            e("复制", "copy"),
+            e("复制文件名", "copy_names"),
+            e("工具：Copy Tool", "C:/tools/CopyTool.exe"),
+            e("移动", "move"),
+        ];
+        assert_eq!(filter(&all, "  ").len(), 4);
+        let r = filter(&all, "COPY");
+        let labels: Vec<&str> = r.iter().map(|x| x.label.as_str()).collect();
+        assert_eq!(labels.len(), 3, "标签或提示里含 copy 的都算");
+        assert_eq!(
+            labels,
+            vec!["工具：Copy Tool", "复制", "复制文件名"],
+            "标签里命中的排在只在提示（id / 路径）里命中的前面，其余保持原序"
+        );
+        let r = filter(&all, "copy names");
+        assert_eq!(r.len(), 1, "每个词都得出现");
+        assert_eq!(r[0].label, "复制文件名");
+        assert!(filter(&all, "zzz").is_empty());
+        let r = filter(&all, "复制");
+        assert_eq!(r[0].label, "复制", "名字前缀命中排在前");
+    }
+}

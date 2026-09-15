@@ -1493,3 +1493,63 @@ fn draw_fallback_icon(
         );
     }
 }
+
+#[cfg(test)]
+mod pure_tests {
+    use super::*;
+
+    #[test]
+    fn 列矩形_名称列吃掉剩余宽度_最窄80_x累加() {
+        let cols = vec![
+            Column {
+                id: ColumnId::Name,
+                width: 0,
+            },
+            Column {
+                id: ColumnId::Ext,
+                width: 60,
+            },
+            Column {
+                id: ColumnId::Size,
+                width: 90,
+            },
+        ];
+        let r = column_rects(&cols, 10, 400);
+        assert_eq!(
+            r,
+            vec![
+                (ColumnId::Name, 10, 250),
+                (ColumnId::Ext, 260, 60),
+                (ColumnId::Size, 320, 90)
+            ]
+        );
+        // 窗口太窄：名称列不小于 80，其余列溢出到右边（由裁剪处理）
+        let r = column_rects(&cols, 0, 100);
+        assert_eq!(r[0], (ColumnId::Name, 0, 80));
+        assert_eq!(r[1].1, 80);
+        // 名称列不在最前也一样按剩余算
+        let cols2 = vec![cols[1].clone(), cols[0].clone()];
+        let r = column_rects(&cols2, 0, 300);
+        assert_eq!(r, vec![(ColumnId::Ext, 0, 60), (ColumnId::Name, 60, 240)]);
+    }
+
+    #[test]
+    fn 省略号截断_按字符二分_取能放下的最长前缀() {
+        // 每个字符 10 px 宽（省略号也算一个字符）
+        let m = |s: &str| s.chars().count() as i32 * 10;
+        assert_eq!(ellipsize("abcdefgh", 50, m), "abcd…");
+        assert_eq!(ellipsize("abcdefgh", 10, m), "…", "只放得下省略号");
+        assert_eq!(ellipsize("abcdefgh", 0, m), "…", "再窄也画个省略号，不能空");
+        assert_eq!(
+            ellipsize("报告最终版.docx", 40, m),
+            "报告最…",
+            "按字符不按字节切，不会切坏多字节"
+        );
+        assert_eq!(ellipsize("", 100, m), "…");
+        assert_eq!(
+            ellipsize("ab", 30, m),
+            "a…",
+            "全文视为恒放不下（调用方只在整段放不下时才调），最多给 n-1 个字符"
+        );
+    }
+}

@@ -103,3 +103,73 @@ fn resolve_dir(p: &std::path::Path) -> PathBuf {
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("windfm-session-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn 失效标签剔除且锁定标志对齐_当前下标钳位() {
+        let d = temp("tabs");
+        std::fs::create_dir(d.join("a")).unwrap();
+        std::fs::create_dir(d.join("c")).unwrap();
+        let mut s = Session::default();
+        s.panes[0].tabs = vec![d.join("a"), d.join("gone"), d.join("c"), PathBuf::new()];
+        s.panes[0].locked = vec![false, true, true]; // 比 tabs 短一位：缺省 false
+        s.panes[0].tab = 3; // 指向已被剔除的空路径
+        let (tabs, locked, cur) = s.resolved_tabs(0);
+        assert_eq!(tabs, vec![d.join("a"), d.join("c")]);
+        assert_eq!(
+            locked,
+            vec![false, true],
+            "锁定标志跟着各自的标签走，不是按位置截断"
+        );
+        assert_eq!(cur, 1, "下标钳到最后一个");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn 没有任何有效标签时退回主路径_主路径也无效时退回存在的目录() {
+        let d = temp("fallback");
+        let mut s = Session::default();
+        s.panes[1].tabs = vec![d.join("nope")];
+        s.panes[1].path = d.clone();
+        let (tabs, locked, cur) = s.resolved_tabs(1);
+        assert_eq!((tabs, locked, cur), (vec![d.clone()], vec![false], 0));
+        s.panes[1].path = d.join("also-nope");
+        let p = s.resolved_path(1);
+        assert!(p.is_dir(), "回退到的目录必须存在: {}", p.display());
+        assert_ne!(p, d.join("also-nope"));
+        assert!(
+            Session::default().resolved_path(0).is_dir(),
+            "空路径也要回退"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn 会话_toml_往返() {
+        let mut s = Session::default();
+        s.panes[0].tabs = vec![PathBuf::from("C:/x"), PathBuf::from("C:/y")];
+        s.panes[0].locked = vec![true, false];
+        s.panes[0].tab = 1;
+        s.ratio = 0.35;
+        let text = toml::to_string(&s).unwrap();
+        let back: Session = toml::from_str(&text).unwrap();
+        assert_eq!(back.panes[0].tabs, s.panes[0].tabs);
+        assert_eq!(back.panes[0].locked, vec![true, false]);
+        assert_eq!(back.panes[0].tab, 1);
+        assert!((back.ratio - 0.35).abs() < 1e-6);
+        // 旧版本没有 locked 字段的文件也能读（serde default）
+        let old: Session =
+            toml::from_str("[[panes]]\npath = 'C:/'\n[[panes]]\npath = 'D:/'\n").unwrap();
+        assert!(old.panes[0].locked.is_empty());
+    }
+}

@@ -1606,7 +1606,7 @@ pub fn columns_menu_items(app: &Rc<AppCtx>, pane: usize) -> Vec<MenuItem> {
 /// `%S` 选中文件的完整路径（各自加引号、空格分隔）、`%%` 字面百分号。
 pub fn expand_placeholders(app: &Rc<AppCtx>, pane: usize, tpl: &str) -> String {
     let other = AppCtx::other(pane);
-    let (src, name, full, selected) = {
+    let ph = {
         let p = app.pane(pane).borrow();
         let name = p
             .cursor_entry()
@@ -1624,9 +1624,31 @@ pub fn expand_placeholders(app: &Rc<AppCtx>, pane: usize, tpl: &str) -> String {
             .map(|x| format!("\"{}\"", x.display()))
             .collect::<Vec<_>>()
             .join(" ");
-        (p.path.to_string_lossy().into_owned(), name, full, selected)
+        Placeholders {
+            src: p.path.to_string_lossy().into_owned(),
+            target: app.pane(other).borrow().path.to_string_lossy().into_owned(),
+            name,
+            full,
+            selected,
+        }
     };
-    let target = app.pane(other).borrow().path.to_string_lossy().into_owned();
+    expand_template(tpl, &ph)
+}
+
+/// 外部工具模板里可用的量（TC 同名占位符）：`%P` 本栏目录、`%T` 另一栏目录、
+/// `%N` 光标文件名、`%F` 光标文件完整路径、`%S` 全部操作对象（各自带引号、空格分隔）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Placeholders {
+    pub src: String,
+    pub target: String,
+    pub name: String,
+    pub full: String,
+    pub selected: String,
+}
+
+/// 纯替换：`%%` 是字面 `%`，不认识的 `%X` 原样保留（模板里可能就是想写 `%APPDATA%`
+/// 这种给 shell 的东西），结尾孤立的 `%` 也保留。
+pub fn expand_template(tpl: &str, ph: &Placeholders) -> String {
     let mut out = String::new();
     let mut chars = tpl.chars().peekable();
     while let Some(c) = chars.next() {
@@ -1635,11 +1657,11 @@ pub fn expand_placeholders(app: &Rc<AppCtx>, pane: usize, tpl: &str) -> String {
             continue;
         }
         match chars.next() {
-            Some('P') => out.push_str(&src),
-            Some('T') => out.push_str(&target),
-            Some('N') => out.push_str(&name),
-            Some('F') => out.push_str(&full),
-            Some('S') => out.push_str(&selected),
+            Some('P') => out.push_str(&ph.src),
+            Some('T') => out.push_str(&ph.target),
+            Some('N') => out.push_str(&ph.name),
+            Some('F') => out.push_str(&ph.full),
+            Some('S') => out.push_str(&ph.selected),
             Some('%') => out.push('%'),
             Some(o) => {
                 out.push('%');
@@ -1681,8 +1703,58 @@ pub fn run_tool_by_id(app: &Rc<AppCtx>, ctx: &mut EventCtx, tool_id: &str, pane:
 
 #[cfg(test)]
 mod tests {
-    use super::temp_extract_target;
+    use super::{expand_template, temp_extract_target, Placeholders};
     use std::path::Path;
+
+    fn ph() -> Placeholders {
+        Placeholders {
+            src: r"D:\\work\\my proj".into(),
+            target: r"E:\\backup".into(),
+            name: "a b.txt".into(),
+            full: r"D:\\work\\my proj\\a b.txt".into(),
+            selected: r#""D:\\work\\my proj\\a b.txt" "D:\\work\\my proj\\c.txt""#.into(),
+        }
+    }
+
+    /// 外部工具是对真实路径执行任意命令的地方：每个占位符都得落到该落的值，
+    /// 不认识的序列不能吞字符（`%APPDATA%` 这种是给 shell 的）。
+    #[test]
+    fn 占位符_全部替换_转义_未知保留() {
+        let p = ph();
+        assert_eq!(expand_template("%P", &p), p.src);
+        assert_eq!(expand_template("%T", &p), p.target);
+        assert_eq!(expand_template("%N", &p), p.name);
+        assert_eq!(expand_template("%F", &p), p.full);
+        assert_eq!(expand_template("%S", &p), p.selected);
+        assert_eq!(
+            expand_template(r#"code "%P" --goto "%F""#, &p),
+            format!(r#"code "{}" --goto "{}""#, p.src, p.full)
+        );
+        assert_eq!(expand_template("100%% done", &p), "100% done");
+        assert_eq!(expand_template("%APPDATA%\\x", &p), "%APPDATA%\\x");
+        assert_eq!(
+            expand_template("%X %p", &p),
+            "%X %p",
+            "大小写敏感，小写不是占位符"
+        );
+        assert_eq!(expand_template("trailing %", &p), "trailing %");
+        assert_eq!(expand_template("", &p), "");
+        assert_eq!(expand_template("no placeholders", &p), "no placeholders");
+    }
+
+    /// 光标在 `..` 或空目录：文件类占位符是空串，目录类照常——工具不能拿到 ".." 去操作。
+    #[test]
+    fn 占位符_无光标文件时为空() {
+        let p = Placeholders {
+            src: r"D:\\x".into(),
+            target: r"E:\\y".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            expand_template("[%N][%F][%S] %P>%T", &p),
+            r"[][][] D:\\x>E:\\y"
+        );
+    }
 
     /// 回归：普通本地文件不需要解压，必须返回 None（曾因 `?` 短路让所有打开动作失效）。
     #[test]

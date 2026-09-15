@@ -227,6 +227,157 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    fn set_mtime(p: &std::path::Path, secs: u64) {
+        let t = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        windfm_vfs::local().set_modified(p, t).unwrap();
+    }
+
+    /// "仅覆盖较旧"的方向一旦写反就是旧文件静默盖掉新文件。两个方向各验一次，
+    /// 复制（copy_tree 分支）与同卷移动（rename 前询问的分支）都走。
+    #[test]
+    fn 冲突_仅覆盖较旧_两个方向_复制与移动() {
+        let d = temp("overwrite-older");
+        fs::create_dir(d.join("dst")).unwrap();
+        // newer.txt：源比目标新 → 应覆盖；older.txt：源比目标旧 → 应保留目标
+        for (name, src_t, dst_t) in [("newer.txt", 2_000, 1_000), ("older.txt", 1_000, 2_000)] {
+            fs::write(d.join(name), b"src").unwrap();
+            fs::write(d.join("dst").join(name), b"dst").unwrap();
+            set_mtime(&d.join(name), src_t);
+            set_mtime(&d.join("dst").join(name), dst_t);
+        }
+        let (e, rx) = engine();
+        e.submit(JobSpec {
+            kind: JobKind::Copy,
+            sources: vec![d.join("newer.txt"), d.join("older.txt")],
+            dest_dir: Some(d.join("dst")),
+        });
+        let (cancelled, n, _) = drain(&rx, |_| (Decision::OverwriteOlder, true));
+        assert!(!cancelled);
+        assert_eq!(n, 0);
+        assert_eq!(
+            fs::read(d.join("dst/newer.txt")).unwrap(),
+            b"src",
+            "源更新：覆盖"
+        );
+        assert_eq!(
+            fs::read(d.join("dst/older.txt")).unwrap(),
+            b"dst",
+            "源更旧：保留目标"
+        );
+        assert!(d.join("newer.txt").exists(), "复制不动源");
+
+        // 移动：同卷 rename 前的询问分支
+        for (name, src_t, dst_t) in [("newer.txt", 2_000, 1_000), ("older.txt", 1_000, 2_000)] {
+            fs::write(d.join(name), b"src2").unwrap();
+            fs::write(d.join("dst").join(name), b"dst2").unwrap();
+            set_mtime(&d.join(name), src_t);
+            set_mtime(&d.join("dst").join(name), dst_t);
+        }
+        e.submit(JobSpec {
+            kind: JobKind::Move,
+            sources: vec![d.join("newer.txt"), d.join("older.txt")],
+            dest_dir: Some(d.join("dst")),
+        });
+        let (cancelled, n, _) = drain(&rx, |_| (Decision::OverwriteOlder, true));
+        assert!(!cancelled);
+        assert_eq!(n, 0);
+        assert_eq!(
+            fs::read(d.join("dst/newer.txt")).unwrap(),
+            b"src2",
+            "源更新：移过去"
+        );
+        assert!(!d.join("newer.txt").exists(), "移动后源消失");
+        assert_eq!(
+            fs::read(d.join("dst/older.txt")).unwrap(),
+            b"dst2",
+            "源更旧：目标不动"
+        );
+        assert!(d.join("older.txt").exists(), "被跳过的源仍在原地，不能丢");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// 取消：已处理的留下、未处理的原样、事件报 cancelled，且不能有半成品。
+    #[test]
+    fn 冲突_取消_已复制的保留_其余不动() {
+        let d = temp("cancel");
+        fs::create_dir(d.join("dst")).unwrap();
+        fs::write(d.join("a.txt"), b"a").unwrap(); // 无冲突，先复制
+        fs::write(d.join("b.txt"), b"b-new").unwrap(); // 冲突 → 取消
+        fs::write(d.join("dst/b.txt"), b"b-old").unwrap();
+        fs::write(d.join("c.txt"), b"c").unwrap(); // 排在取消之后，不该被碰
+        let (e, rx) = engine();
+        e.submit(JobSpec {
+            kind: JobKind::Copy,
+            sources: vec![d.join("a.txt"), d.join("b.txt"), d.join("c.txt")],
+            dest_dir: Some(d.join("dst")),
+        });
+        let mut asked = 0;
+        let (cancelled, n, _) = drain(&rx, |_| {
+            asked += 1;
+            (Decision::Cancel, false)
+        });
+        assert!(cancelled, "应报取消");
+        assert_eq!(n, 0, "取消不是错误");
+        assert_eq!(asked, 1, "取消后不再询问");
+        assert_eq!(
+            fs::read(d.join("dst/a.txt")).unwrap(),
+            b"a",
+            "取消前已复制的保留"
+        );
+        assert_eq!(
+            fs::read(d.join("dst/b.txt")).unwrap(),
+            b"b-old",
+            "冲突项目标不动"
+        );
+        assert!(!d.join("dst/c.txt").exists(), "取消之后的源不再处理");
+        assert!(
+            d.join("b.txt").exists() && d.join("c.txt").exists(),
+            "源全在"
+        );
+
+        // 移动的取消：同卷 rename 询问分支；取消后不能有一半移走一半留下之外的怪状态
+        e.submit(JobSpec {
+            kind: JobKind::Move,
+            sources: vec![d.join("b.txt"), d.join("c.txt")],
+            dest_dir: Some(d.join("dst")),
+        });
+        let (cancelled, _, _) = drain(&rx, |_| (Decision::Cancel, false));
+        assert!(cancelled);
+        assert_eq!(
+            fs::read(d.join("b.txt")).unwrap(),
+            b"b-new",
+            "取消：冲突的源原地不动"
+        );
+        assert_eq!(fs::read(d.join("dst/b.txt")).unwrap(), b"b-old");
+        assert!(d.join("c.txt").exists() && !d.join("dst/c.txt").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// 回复通道断开（对话框被关掉、UI 退出）等价于取消，任务不能卡死也不能继续覆盖。
+    #[test]
+    fn 冲突_询问方消失视为取消() {
+        let d = temp("conflict-dropped");
+        fs::create_dir(d.join("dst")).unwrap();
+        fs::write(d.join("a.txt"), b"new").unwrap();
+        fs::write(d.join("dst/a.txt"), b"old").unwrap();
+        let (e, rx) = engine();
+        e.submit(JobSpec {
+            kind: JobKind::Copy,
+            sources: vec![d.join("a.txt")],
+            dest_dir: Some(d.join("dst")),
+        });
+        let cancelled = loop {
+            match rx.recv_timeout(Duration::from_secs(10)).expect("事件超时") {
+                JobEvent::Conflict { reply, .. } => drop(reply),
+                JobEvent::Finished { cancelled: c, .. } => break c,
+                _ => {}
+            }
+        };
+        assert!(cancelled);
+        assert_eq!(fs::read(d.join("dst/a.txt")).unwrap(), b"old");
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn 移动同卷走重命名_跨目录后源消失() {
         let d = temp("move");
