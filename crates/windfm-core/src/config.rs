@@ -104,6 +104,8 @@ pub struct Config {
     pub show_drive_bar: bool,
     /// 窗口底部的功能键栏（F2…F8）。键盘熟手可以关掉省一行。
     pub show_fkey_bar: bool,
+    /// 双栏之间的竖向快捷栏（上级 / 根 / 复制 / 移动…）。单栏模式下不显示。
+    pub show_vbar: bool,
     /// 标题栏：`integrated` = 无系统标题栏，菜单栏与窗口按钮合在一行（现代桌面应用的样子）；
     /// `system` = 系统标题栏。改动下次启动生效。
     pub titlebar: TitlebarMode,
@@ -167,6 +169,7 @@ impl Default for Config {
             zebra: true,
             show_drive_bar: true,
             show_fkey_bar: true,
+            show_vbar: true,
             titlebar: TitlebarMode::Integrated,
         }
     }
@@ -236,7 +239,34 @@ impl ToolbarItem {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ToolbarConfig {
+    /// 顶部工具栏。
     pub items: Vec<ToolbarItem>,
+    /// 双栏之间的竖向快捷栏（TC 的 VERTICAL.BAR）：上级、根、复制、移动…这些
+    /// "两栏之间"的动作放在两栏之间，鼠标不用跑到顶上去。空表 = 用内置默认。
+    pub vertical: Vec<ToolbarItem>,
+}
+
+impl ToolbarConfig {
+    /// 内置的竖向快捷栏。
+    pub fn default_vertical() -> Vec<ToolbarItem> {
+        vec![
+            ToolbarItem::command("up", "上级目录"),
+            ToolbarItem::command("root", "根目录"),
+            ToolbarItem::command("back", "后退"),
+            ToolbarItem::command("forward", "前进"),
+            ToolbarItem::separator(),
+            ToolbarItem::command("copy", "复制到另一栏"),
+            ToolbarItem::command("move", "移动到另一栏"),
+            ToolbarItem::command("mkdir", "新建目录"),
+            ToolbarItem::command("delete", "删除"),
+            ToolbarItem::separator(),
+            ToolbarItem::command("swap_panes", "交换两栏"),
+            ToolbarItem::command("target_eq_source", "另一栏同步到本栏"),
+            ToolbarItem::separator(),
+            ToolbarItem::command("pack", "打包到 zip"),
+            ToolbarItem::command("unpack", "解包到另一栏"),
+        ]
+    }
 }
 
 impl Default for ToolbarConfig {
@@ -259,6 +289,7 @@ impl Default for ToolbarConfig {
                 ToolbarItem::command("settings", "设置"),
                 ToolbarItem::command("help", "快捷键一览"),
             ],
+            vertical: Self::default_vertical(),
         }
     }
 }

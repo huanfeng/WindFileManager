@@ -45,6 +45,7 @@ pub struct SettingsUi {
     zebra: Signal<bool>,
     show_drive_bar: Signal<bool>,
     show_fkey_bar: Signal<bool>,
+    show_vbar: Signal<bool>,
     titlebar: Signal<usize>,
 }
 
@@ -73,6 +74,7 @@ impl SettingsUi {
             zebra: signal(true),
             show_drive_bar: signal(true),
             show_fkey_bar: signal(true),
+            show_vbar: signal(true),
             titlebar: signal(0),
         }
     }
@@ -129,6 +131,7 @@ impl SettingsUi {
         self.zebra.set(c.zebra);
         self.show_drive_bar.set(c.show_drive_bar);
         self.show_fkey_bar.set(c.show_fkey_bar);
+        self.show_vbar.set(c.show_vbar);
         self.titlebar
             .set((c.titlebar == TitlebarMode::System) as usize);
         drop(c);
@@ -195,6 +198,7 @@ impl SettingsUi {
         cfg.zebra = self.zebra.get();
         cfg.show_drive_bar = self.show_drive_bar.get();
         cfg.show_fkey_bar = self.show_fkey_bar.get();
+        cfg.show_vbar = self.show_vbar.get();
         let old_titlebar = cfg.titlebar;
         cfg.titlebar = if self.titlebar.get() == 1 {
             TitlebarMode::System
@@ -320,6 +324,7 @@ fn settings_content(app: Rc<AppCtx>) -> Element {
             "显示底部功能键栏（F2…F8）",
             s.show_fkey_bar,
         ))
+        .child(Element::checkbox("双栏之间显示竖向快捷栏", s.show_vbar))
         .child(row(
             "标题栏",
             Element::segmented(vec!["合并菜单栏（自绘）", "系统标题栏"], s.titlebar),

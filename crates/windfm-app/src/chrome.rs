@@ -57,6 +57,37 @@ pub fn toolbar(app: Rc<AppCtx>) -> Element {
         )
 }
 
+/// 双栏之间的竖向快捷栏：与顶部工具栏同一套项定义（`toolbar.toml` 的 `[[vertical]]`），
+/// 竖着排、只有图标。单栏模式、或设置里关掉时不显示。
+pub fn vbar(app: Rc<AppCtx>) -> Element {
+    let items_sig = app.vbar;
+    let single = app.single_layout;
+    let app_v = app.clone();
+    Element::col()
+        .width(34)
+        .height_match()
+        .padding_xy(1, 6)
+        .cross(Align::Center)
+        .visible_when(move || !single.get() && app_v.config.borrow().show_vbar)
+        .child(
+            Element::host_signal(
+                items_sig,
+                move |items: Vec<windfm_core::config::ToolbarItem>| {
+                    let mut col = Element::col().width_match().spacing(2).cross(Align::Center);
+                    for it in items {
+                        col = col.child(match it.kind.as_str() {
+                            "separator" => Element::divider().height(1).width(18).margin_xy(0, 4),
+                            "spacer" => Element::flex_spacer(),
+                            _ => toolbar_item(&app, &it),
+                        });
+                    }
+                    col
+                },
+            )
+            .weight(1.0),
+        )
+}
+
 /// 命令的提示：名字 + 快捷键。
 fn cmd_tip(app: &AppCtx, cmd: Command, label: &str) -> String {
     let km = app.keymap.borrow();

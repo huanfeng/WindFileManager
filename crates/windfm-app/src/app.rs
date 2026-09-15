@@ -372,6 +372,8 @@ pub struct AppCtx {
     pub gen_counter: Cell<u64>,
     /// 工具栏配置（外层 Vec 恒一个元素，整条重建）。重新加载配置时换掉。
     pub toolbar: Signal<Vec<Vec<windfm_core::config::ToolbarItem>>>,
+    /// 双栏之间的竖向快捷栏配置（同上，整条重建）。
+    pub vbar: Signal<Vec<Vec<windfm_core::config::ToolbarItem>>>,
     /// 每栏的目录监视器。
     pub watchers: [RefCell<crate::watch::PaneWatcher>; 2],
     /// 每栏一个读目录线程（见 `spawn_loader`）。
@@ -464,7 +466,8 @@ impl AppCtx {
             cur_tab: [Cell::new(curs[0]), Cell::new(curs[1])],
             tab_labels: [signal(Vec::new()), signal(Vec::new())],
             gen_counter: Cell::new(1),
-            toolbar: signal(vec![load_toolbar(&config_dir)]),
+            toolbar: signal(vec![load_toolbar(&config_dir).items]),
+            vbar: signal(vec![load_toolbar(&config_dir).vertical]),
             watchers: {
                 let mk = |pane: usize| {
                     let tx = tx.clone();
@@ -842,7 +845,9 @@ impl AppCtx {
             Ok(h) => *self.hotdirs.borrow_mut() = h.dirs,
             Err(e) => notes.push(e),
         }
-        self.toolbar.set(vec![load_toolbar(&self.config_dir)]);
+        let tb = load_toolbar(&self.config_dir);
+        self.toolbar.set(vec![tb.items]);
+        self.vbar.set(vec![tb.vertical]);
         self.apply_theme();
         if notes.is_empty() {
             "配置已重新加载".to_string()
@@ -856,6 +861,8 @@ impl AppCtx {
     pub fn refresh_chrome(&self) {
         let items = self.toolbar.get();
         self.toolbar.set(items);
+        let v = self.vbar.get();
+        self.vbar.set(v);
     }
 
     /// 按当前配置热切换主题（明暗 + 强调色），并重建按主题着色的外壳。
@@ -1307,15 +1314,22 @@ impl AppCtx {
 }
 
 /// 读工具栏配置；文件不存在或坏了都用内置默认。
-fn load_toolbar(dir: &Path) -> Vec<windfm_core::config::ToolbarItem> {
-    match windfm_core::config::load_toml::<windfm_core::config::ToolbarConfig>(
-        &dir.join("toolbar.toml"),
-    ) {
-        Ok(t) if !t.items.is_empty() => t.items,
-        Ok(_) => windfm_core::config::ToolbarConfig::default().items,
+fn load_toolbar(dir: &Path) -> windfm_core::config::ToolbarConfig {
+    use windfm_core::config::ToolbarConfig;
+    match windfm_core::config::load_toml::<ToolbarConfig>(&dir.join("toolbar.toml")) {
+        Ok(mut t) => {
+            // 两条各自缺省：只写了顶部工具栏的文件不该把中间快捷栏弄没
+            if t.items.is_empty() {
+                t.items = ToolbarConfig::default().items;
+            }
+            if t.vertical.is_empty() {
+                t.vertical = ToolbarConfig::default_vertical();
+            }
+            t
+        }
         Err(e) => {
             eprintln!("[windfm] {e}，使用默认工具栏");
-            windfm_core::config::ToolbarConfig::default().items
+            ToolbarConfig::default()
         }
     }
 }

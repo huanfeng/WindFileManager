@@ -47,6 +47,7 @@ pub fn build(app: Rc<AppCtx>) -> Element {
                 .weight_when(move || if single.get() { 1.0 } else { ratio.get() })
                 .visible_when(move || !single.get() || app_l.active.get() == 0),
         )
+        .child(chrome::vbar(app.clone()))
         .child(handle)
         .child(
             pane_area(app.clone(), 1)

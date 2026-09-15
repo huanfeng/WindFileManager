@@ -158,6 +158,9 @@ pub fn svg(name: &str) -> Option<&'static str> {
         ),
         "sigma" => icon!("<path d=\"M18 7V5a1 1 0 0 0-1-1H6.5a.5.5 0 0 0-.4.8l4.5 6a2 2 0 0 1 0 2.4l-4.5 6a.5.5 0 0 0 .4.8H17a1 1 0 0 0 1-1v-2\"/>"),
         "filter" => icon!("<path d=\"M22 3H2l8 9.46V19l4 2v-8.54L22 3z\"/>"),
+        "arrow-right-to-line" => icon!(
+            "<path d=\"M17 12H3\"/><path d=\"m11 18 6-6-6-6\"/><path d=\"M21 5v14\"/>"
+        ),
         "sun" => icon!(
             "<circle cx=\"12\" cy=\"12\" r=\"4\"/><path d=\"M12 2v2\"/><path d=\"M12 20v2\"/><path d=\"m4.93 4.93 1.41 1.41\"/>\
              <path d=\"m17.66 17.66 1.41 1.41\"/><path d=\"M2 12h2\"/><path d=\"M20 12h2\"/><path d=\"m6.34 17.66-1.41 1.41\"/><path d=\"m19.07 4.93-1.41 1.41\"/>"
@@ -185,7 +188,9 @@ pub fn default_icon_for(cmd_id: &str) -> Option<&'static str> {
         "help" => "circle-help",
         "settings" => "settings",
         "about" => "info",
-        "swap" => "arrow-left-right",
+        "swap_panes" => "arrow-left-right",
+        "target_eq_source" => "arrow-right-to-line",
+        "open_in_other" => "arrow-right-to-line",
         "copy" => "copy",
         "move" => "move",
         "delete" => "trash",
@@ -335,6 +340,7 @@ mod tests {
             "filter",
             "sun",
             "moon",
+            "arrow-right-to-line",
         ];
         for n in names {
             let img = Image::from_svg_bytes(svg(n).unwrap().as_bytes(), Some(32));

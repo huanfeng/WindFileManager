@@ -96,6 +96,11 @@ label = "后退"         # 有图标时文字只进提示
 kind = "tool"
 id = "vscode"
 icon = "terminal"      # 内置图标名（Lucide 命名）；写 none 强制文字按钮
+
+# 双栏之间的竖向快捷栏（TC 的 VERTICAL.BAR），项定义同上；不写用内置默认
+[[vertical]]
+kind = "command"
+id = "up"
 ```
 
 ## 外观
@@ -107,6 +112,7 @@ accent = ""            # 空 = 主题默认蓝；或 "#0E9AA7" 这样的 #RRGGBB
 zebra = true           # 列表隔行淡底
 show_drive_bar = true
 show_fkey_bar = true   # 底部 F2…F8 功能键栏
+show_vbar = true       # 双栏之间的竖向快捷栏（上级 / 根 / 复制 / 移动…）
 titlebar = "integrated"  # integrated：无系统标题栏，菜单栏 + 窗口按钮合成一行；system：系统标题栏（下次启动生效）
 ```
 
