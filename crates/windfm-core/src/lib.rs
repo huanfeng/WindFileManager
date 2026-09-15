@@ -2,6 +2,7 @@
 //!
 //! 分层见 `docs/DESIGN.md` §3：`app → viewer/shell/size/ops/vfs → core`。
 
+pub mod colors;
 pub mod command;
 pub mod config;
 pub mod entry;

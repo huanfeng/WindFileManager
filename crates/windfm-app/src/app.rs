@@ -423,6 +423,8 @@ pub struct AppCtx {
     pub theme: RefCell<Option<ThemeHandle>>,
     /// 每栏最近关闭的标签目录（Ctrl+Shift+T 重开），最多留 20 个。
     pub closed_tabs: [RefCell<Vec<PathBuf>>; 2],
+    /// 文件着色规则（`colors.toml`）。
+    pub colors: RefCell<windfm_core::colors::ColorsConfig>,
 }
 
 impl AppCtx {
@@ -476,6 +478,7 @@ impl AppCtx {
             cur_tab: [Cell::new(curs[0]), Cell::new(curs[1])],
             tab_labels: [signal(Vec::new()), signal(Vec::new())],
             gen_counter: Cell::new(1),
+            colors: RefCell::new(load_colors(&config_dir)),
             toolbar: signal(vec![load_toolbar(&config_dir).items]),
             vbar: signal(vec![load_toolbar(&config_dir).vertical]),
             watchers: {
@@ -577,6 +580,10 @@ impl AppCtx {
                 return;
             }
         }
+        log::info!(
+            "navigate pane{idx} → {} (history={push_history})",
+            path.display()
+        );
         let (gen, sort, changed) = {
             let mut p = self.pane(idx).borrow_mut();
             let changed = p.path != path;
@@ -939,6 +946,7 @@ impl AppCtx {
             self.size.set_use_everything(c.size_everything);
             *self.config.borrow_mut() = c;
         }
+        *self.colors.borrow_mut() = load_colors(&self.config_dir);
         match load_toml::<KeymapConfig>(&self.config_dir.join("keymap.toml")) {
             Ok(kc) => {
                 let (km, bad) = kc.build();
@@ -1471,6 +1479,26 @@ fn load_toolbar(dir: &Path) -> windfm_core::config::ToolbarConfig {
         Err(e) => {
             eprintln!("[windfm] {e}，使用默认工具栏");
             ToolbarConfig::default()
+        }
+    }
+}
+
+/// `colors.toml`：没有就写出一份预置规则（用户看得见、改得动），解析失败用预置并提示。
+fn load_colors(dir: &Path) -> windfm_core::colors::ColorsConfig {
+    use windfm_core::colors::ColorsConfig;
+    let path = dir.join("colors.toml");
+    if !path.exists() {
+        let c = ColorsConfig::defaults();
+        if let Err(e) = windfm_core::config::save_toml(&path, &c) {
+            eprintln!("[windfm] 写 colors.toml 失败: {e}");
+        }
+        return c;
+    }
+    match windfm_core::config::load_toml::<ColorsConfig>(&path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[windfm] {e}，使用预置着色规则");
+            ColorsConfig::defaults()
         }
     }
 }

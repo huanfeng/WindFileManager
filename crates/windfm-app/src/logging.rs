@@ -110,7 +110,11 @@ pub fn init(path: PathBuf) -> PathBuf {
         let _ = std::fs::create_dir_all(dir);
     }
     rotate(&path);
-    let file = OpenOptions::new().create(true).append(true).open(&path).ok();
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .ok();
     let logger = FileLogger {
         file: Mutex::new(file),
         level,

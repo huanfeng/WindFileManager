@@ -486,6 +486,16 @@ pub struct Body {
     right: Option<RightDrag>,
     /// 资源管理器模式：右键按下后等松开再弹菜单。
     explorer_menu_pending: bool,
+    /// 橡皮筋框选：空白处左键按下的起点（窗口坐标）与当前点。
+    rubber: Option<RubberBand>,
+}
+
+/// 空白处按下左键拖出的框：框到的行都标记（TC / 资源管理器都是这个手感）。
+struct RubberBand {
+    origin: Point,
+    current: Point,
+    /// 起框前的标记集，拖动中每次按"原集 + 框内"重算，框缩小时能正确退回。
+    base: Vec<String>,
 }
 
 impl Body {
@@ -499,6 +509,7 @@ impl Body {
             hover: None,
             right: None,
             explorer_menu_pending: false,
+            rubber: None,
         }
     }
 
@@ -774,6 +785,67 @@ impl Body {
         commands::open_context_menu(&self.app, ctx, self.pane, pos, false);
     }
 
+    /// 橡皮筋拖动中：框覆盖到的行 = 起框前的标记集 + 框内的行。
+    fn update_rubber(&mut self, ctx: &mut EventCtx, bounds: Rect, pos: Point) {
+        let Some(rb) = self.rubber.as_mut() else {
+            return;
+        };
+        rb.current = pos;
+        let (y0, y1) = (rb.origin.y.min(pos.y), rb.origin.y.max(pos.y));
+        let first = ((y0 - bounds.y).max(0) / ROW_H) as usize;
+        let last = ((y1 - bounds.y).max(0) / ROW_H) as usize;
+        let base = rb.base.clone();
+        {
+            let mut ps = self.app.pane(self.pane).borrow_mut();
+            let entries = std::mem::take(&mut ps.entries);
+            ps.sel.clear();
+            for name in &base {
+                if let Some(e) = entries.iter().find(|e| &e.name == name) {
+                    ps.sel.set(e, true);
+                }
+            }
+            let n = entries.len();
+            if n > 0 && first < n {
+                let last = last.min(n - 1);
+                ps.sel.set_range(&entries, first, last, true);
+                ps.sel.cursor = last;
+            }
+            ps.entries = entries;
+        }
+        self.app.update_status(self.pane);
+        ctx.mark_dirty();
+    }
+
+    fn paint_rubber_band(&self, canvas: &mut dyn Canvas, pal: &windui::theme::Palette) {
+        let Some(rb) = self.rubber.as_ref() else {
+            return;
+        };
+        let x = rb.origin.x.min(rb.current.x);
+        let y = rb.origin.y.min(rb.current.y);
+        let w = (rb.origin.x - rb.current.x).abs();
+        let h = (rb.origin.y - rb.current.y).abs();
+        if w < 2 && h < 2 {
+            return;
+        }
+        canvas.fill_round_rect(
+            x as f32,
+            y as f32,
+            w as f32,
+            h as f32,
+            2.0,
+            &Paint::fill(pal.accent.scale_alpha(0.12)),
+        );
+        canvas.stroke_round_rect(
+            x as f32 + 0.5,
+            y as f32 + 0.5,
+            w as f32 - 1.0,
+            h as f32 - 1.0,
+            2.0,
+            1.0,
+            &Paint::fill(pal.accent.scale_alpha(0.8)),
+        );
+    }
+
     fn on_pointer(&mut self, ctx: &mut EventCtx, p: &windui::event::PointerEvent) -> bool {
         let bounds = ctx.bounds();
         let row = self.row_at(bounds, p.pos);
@@ -782,6 +854,10 @@ impl Body {
             PointerKind::Enter | PointerKind::Move => {
                 if self.app.drag.borrow().is_some() {
                     self.update_drag(ctx, p.pos);
+                    return true;
+                }
+                if self.rubber.is_some() {
+                    self.update_rubber(ctx, bounds, p.pos);
                     return true;
                 }
                 if let Some((origin, r)) = self.press {
@@ -836,6 +912,13 @@ impl Body {
                 true
             }
             PointerKind::Down if p.button == MouseButton::Left => {
+                log::trace!(
+                    "pane{} 左键按下 {:?} 行 {:?} 正文 {:?}",
+                    self.pane,
+                    p.pos,
+                    row,
+                    bounds
+                );
                 self.app.active.set(self.pane);
                 ctx.request_focus();
                 if let Some(r) = row {
@@ -892,6 +975,27 @@ impl Body {
                             ctx.capture();
                         }
                     }
+                } else {
+                    log::debug!("pane{} 空白处按下 {:?}，起橡皮筋框", self.pane, p.pos);
+                    // 空白处：起橡皮筋框。不按 Ctrl 时先清掉旧标记（资源管理器手感），
+                    // 按 Ctrl 在旧标记之上追加。
+                    let base = {
+                        let mut ps = self.app.pane(self.pane).borrow_mut();
+                        if !p.mods.ctrl {
+                            ps.sel.clear();
+                        }
+                        let entries = std::mem::take(&mut ps.entries);
+                        let base = ps.sel.marked_in_order(&entries);
+                        ps.entries = entries;
+                        base
+                    };
+                    self.rubber = Some(RubberBand {
+                        origin: p.pos,
+                        current: p.pos,
+                        base,
+                    });
+                    ctx.capture();
+                    self.app.update_status(self.pane);
                 }
                 ctx.mark_dirty();
                 true
@@ -958,6 +1062,14 @@ impl Body {
                 false
             }
             PointerKind::Up => {
+                if self.rubber.is_some() {
+                    // 松开点也算进框：按下后直接抬起（没有中间移动事件）也要落定一次
+                    self.update_rubber(ctx, bounds, p.pos);
+                    self.rubber = None;
+                    ctx.release_capture();
+                    ctx.mark_dirty();
+                    return true;
+                }
                 let pending = self.pending_select.take();
                 if self.press.take().is_some() {
                     ctx.release_capture();
@@ -1148,6 +1260,10 @@ impl Widget for Body {
         };
         let cursor_row = p.sel.cursor;
         let mut icons = self.app.icons.borrow_mut();
+        let colors = self.app.colors.borrow();
+        // 深色主题用规则里的 fg_dark：按表面亮度判，不依赖配置里的 theme（system 模式下
+        // 只有调色板知道现在是明是暗）
+        let dark = (pal.bg.r as u32 + pal.bg.g as u32 + pal.bg.b as u32) < 3 * 128;
         // 高亮底缩进两边、圆角——现代列表的"胶囊行"，而不是通栏色块；斑马纹仍通栏。
         let inset = |r: Rect| Rect::new(r.x + 3, r.y + 1, r.w - 6, r.h - 2);
 
@@ -1205,8 +1321,12 @@ impl Widget for Body {
                     &Paint::fill(pal.accent.scale_alpha(0.9)),
                 );
             }
+            // 前景：标记用强调色；否则查着色规则（可执行 / 压缩包 / 图片 / 今天新增…）；
+            // 再否则隐藏文件淡字、普通文件正文色
             let fg = if marked {
                 pal.accent
+            } else if let Some((r, g, b)) = colors.color_for(e, dark) {
+                Color::rgb(r, g, b)
             } else if e.attrs.hidden || e.attrs.system {
                 pal.text_muted
             } else {
@@ -1272,6 +1392,7 @@ impl Widget for Body {
             }
         }
         drop(p);
+        self.paint_rubber_band(canvas, pal);
         self.paint_drag_overlay(bounds, canvas, pal);
     }
 

@@ -7,6 +7,7 @@ mod chrome;
 mod commands;
 mod icons;
 mod keys;
+mod logging;
 mod menubar;
 mod palette;
 mod panel;
@@ -31,6 +32,13 @@ use crate::app::{AppCtx, UiMsg};
 
 fn main() {
     let cfg_dir = config_dir();
+    let log_path = logging::init(cfg_dir.join("state").join("windfm.log"));
+    log::info!(
+        "windfm {} 启动，配置目录 {}",
+        env!("CARGO_PKG_VERSION"),
+        cfg_dir.display()
+    );
+    log::debug!("日志文件 {}", log_path.display());
     install_panic_log(cfg_dir.join("state").join("panic.log"));
     let (config, cfg_notes) = windfm_core::config::load_config_layered(&cfg_dir);
     for n in &cfg_notes {
