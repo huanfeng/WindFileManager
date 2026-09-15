@@ -37,6 +37,7 @@ pub struct SettingsUi {
     viewer: Signal<String>,
     editor: Signal<String>,
     terminal: Signal<String>,
+    compare_tool: Signal<String>,
     renderer: Signal<usize>,
     profile: Signal<usize>,
     size_everything: Signal<bool>,
@@ -71,6 +72,7 @@ impl SettingsUi {
             viewer: signal(String::new()),
             editor: signal(String::new()),
             terminal: signal(String::new()),
+            compare_tool: signal(String::new()),
             renderer: signal(0),
             profile: signal(0),
             size_everything: signal(true),
@@ -112,6 +114,7 @@ impl SettingsUi {
         self.viewer.set(c.viewer.clone());
         self.editor.set(c.editor.clone());
         self.terminal.set(c.terminal.clone());
+        self.compare_tool.set(c.compare_tool.clone());
         self.renderer.set(
             RENDERERS
                 .iter()
@@ -195,6 +198,7 @@ impl SettingsUi {
         cfg.viewer = self.viewer.get().trim().to_string();
         cfg.editor = self.editor.get().trim().to_string();
         cfg.terminal = self.terminal.get().trim().to_string();
+        cfg.compare_tool = self.compare_tool.get().trim().to_string();
         cfg.renderer = RENDERERS[self.renderer.get().min(1)].to_string();
         cfg.size_everything = self.size_everything.get();
         cfg.theme = ThemeMode::ALL[self.theme_mode.get().min(ThemeMode::ALL.len() - 1)];
@@ -398,6 +402,13 @@ fn settings_content(app: Rc<AppCtx>) -> Element {
         .child(row("F3 查看器", Element::text_input(s.viewer, "")))
         .child(row("F4 编辑器", Element::text_input(s.editor, "")))
         .child(row("F9 终端", Element::text_input(s.terminal, "")))
+        .child(row(
+            "F10 比较工具",
+            Element::text_input(
+                s.compare_tool,
+                "空 = 内置逐字节比较；填 WinMerge 等程序路径",
+            ),
+        ))
         .child(row(
             "渲染后端",
             Element::segmented(vec!["自动（GPU 优先）", "软件光栅"], s.renderer),

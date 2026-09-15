@@ -89,6 +89,9 @@ pub struct Config {
     pub editor: String,
     /// F9 终端。空串 = 平台默认。
     pub terminal: String,
+    /// F10 按内容比较用的外部工具（WinMerge、Beyond Compare…），收两个文件路径做参数。
+    /// 空串 = 内置逐字节比较，只报"相同 / 从第几字节起不同"。
+    pub compare_tool: String,
     pub tools: Vec<Tool>,
     /// 目录容量：Everything 正在运行时借它的索引（毫秒级），关掉则总是自己遍历。
     pub size_everything: bool,
@@ -171,6 +174,7 @@ impl Default for Config {
             viewer: String::new(),
             editor: String::new(),
             terminal: String::new(),
+            compare_tool: String::new(),
             tools: Vec::new(),
             size_everything: true,
             size_threads: 0,

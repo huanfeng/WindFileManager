@@ -7,6 +7,7 @@
 //! 冲突询问是"后台阻塞等 UI 决定"：工作线程发 [`JobEvent::Conflict`] 并附一个回信
 //! 通道，UI 弹对话框，用户选完把 [`Decision`] 发回，工作线程才继续。
 
+pub mod compare;
 pub mod engine;
 pub mod ops;
 

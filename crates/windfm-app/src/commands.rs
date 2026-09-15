@@ -572,6 +572,7 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
         Command::QueueWindow => crate::ui::open_queue(app, ctx),
         Command::CommandPalette => crate::palette::open(app, ctx),
         Command::SearchFiles => crate::search::open(app, ctx),
+        Command::CompareContent => compare_content(app, ctx, pane),
         Command::HistoryLog => {
             let path = crate::history::path(&app.config_dir);
             if !path.exists() {
@@ -877,6 +878,104 @@ pub fn run_pending(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
             } => windfm_menu(app, ctx, pane, pos, background),
         }
     }
+}
+
+/// F10 按内容比较。取哪两个文件（TC 的规则）：本栏正好标记了两个文件 → 比它们；
+/// 否则本栏光标文件 vs 另一栏的光标文件（它是文件时），再不然 vs 另一栏同名文件。
+/// 配了 compare_tool 就交给它，否则内置逐字节比较，结果用提示条报。
+fn compare_content(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize) {
+    let pair: Result<(PathBuf, PathBuf), String> = (|| {
+        let p = app.pane(pane).borrow();
+        let marked: Vec<PathBuf> = p
+            .entries
+            .iter()
+            .filter(|e| p.sel.is_marked(&e.name) && !e.is_dir_like())
+            .map(|e| p.path.join(&e.name))
+            .collect();
+        if marked.len() == 2 {
+            return Ok((marked[0].clone(), marked[1].clone()));
+        }
+        let a = p
+            .cursor_entry()
+            .filter(|e| !e.is_parent() && !e.is_dir_like())
+            .map(|e| p.path.join(&e.name))
+            .ok_or("光标要停在一个文件上（或正好标记两个文件）")?;
+        let name = a.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+        drop(p);
+        let o = app.pane(AppCtx::other(pane)).borrow();
+        let b = match o
+            .cursor_entry()
+            .filter(|e| !e.is_parent() && !e.is_dir_like())
+        {
+            Some(e) => o.path.join(&e.name),
+            None => o.path.join(&name),
+        };
+        if !b.is_file() {
+            return Err(format!(
+                "另一栏没有可比较的文件（也没有同名的 {}）",
+                name.to_string_lossy()
+            ));
+        }
+        if a == b {
+            return Err("两边是同一个文件".into());
+        }
+        Ok((a, b))
+    })();
+    let (a, b) = match pair {
+        Ok(x) => x,
+        Err(e) => {
+            ctx.toast_err(e);
+            return;
+        }
+    };
+    let tool = app.config.borrow().compare_tool.trim().to_string();
+    if !tool.is_empty() {
+        let args = format!("\"{}\" \"{}\"", a.display(), b.display());
+        let cwd = a.parent().map(Path::to_path_buf).unwrap_or_default();
+        if let Err(e) = windfm_shell::run_tool(&tool, &args, &cwd) {
+            ctx.toast_err(e);
+        }
+        return;
+    }
+    // 大文件逐字节比要一会儿，别卡住界面：后台线程比完用提示条回报
+    let tx = app.tx.clone();
+    let (na, nb) = (
+        a.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        b.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    );
+    ctx.toast(format!("正在比较 {na} 与 {nb}…"));
+    std::thread::spawn(move || {
+        use windfm_ops::compare::{compare_files, Outcome};
+        use windui::event::ToastKind;
+        let (text, kind) = match compare_files(&a, &b) {
+            Ok(Outcome::Same { bytes }) => (
+                format!(
+                    "{na} 与 {nb} 内容相同（{}）",
+                    windfm_core::format::human_size(bytes)
+                ),
+                ToastKind::Success,
+            ),
+            Ok(Outcome::Differ {
+                offset,
+                len_a,
+                len_b,
+            }) => (
+                format!(
+                    "{na} 与 {nb} 不同：从第 {} 字节起（大小 {} / {}）",
+                    windfm_core::format::grouped(offset),
+                    windfm_core::format::human_size(len_a),
+                    windfm_core::format::human_size(len_b)
+                ),
+                ToastKind::Info,
+            ),
+            Err(e) => (format!("比较失败: {e}"), ToastKind::Error),
+        };
+        let _ = tx.send(crate::app::UiMsg::Toast { text, kind });
+    });
 }
 
 /// 面板内拖放落下：算出目标目录，同目录 / 拖到自己身上视为取消，其余走复制 / 移动。
