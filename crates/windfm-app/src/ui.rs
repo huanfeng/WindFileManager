@@ -181,24 +181,18 @@ fn pane_area(app: Rc<AppCtx>, idx: usize) -> Element {
 /// 且必须用 `autofocus_take_select_all`：面板此刻正持有焦点，普通 `autofocus` 会对它
 /// 让位，表现为「地址栏光标在闪，打的字却进了面板的快速搜索」。
 fn address_bar(app: Rc<AppCtx>, idx: usize) -> Element {
-    let editing = app.edit_path[idx];
-    let app_in = app.clone();
-    // 明确高度：stack 不声明高度的话会把这一列剩下的空间全吃掉，标签条与面板都被挤没
-    Element::stack()
-        .width_match()
-        .height(menubar::BC_ROW_H)
-        .child(
+    // 面包屑与输入框**二选一**，不叠层：叠的话上层容器即使没有子节点也照样占位、
+    // 吃掉点击（面包屑就点不动了），而且两层各自的外边距会差出一两像素的溢出。
+    // 恒有一个元素的 Vec，`host_signal` 据它整块重建——重建才能让 `autofocus` 兑现。
+    let editing = app.edit_path[idx].map(|v| vec![v.is_empty()]);
+    Element::host_signal(editing, move |show_crumb: bool| {
+        if show_crumb {
             menubar::breadcrumb(app.clone(), idx)
-                .visible_when(move || editing.with(|v| v.is_empty())),
-        )
-        .child(
-            Element::host_signal(editing, move |_initial: String| {
-                path_input(app_in.clone(), idx)
-            })
-            // 不编辑时整层不可见：`host_signal` 的容器即使没有子节点也照样占位并
-            // 吃掉点击，压在面包屑上就成了「面包屑点不动、也点不出编辑框」。
-            .visible_when(move || editing.with(|v| !v.is_empty())),
-        )
+        } else {
+            path_input(app.clone(), idx)
+        }
+    })
+    .width_match()
 }
 
 fn path_input(app: Rc<AppCtx>, idx: usize) -> Element {
