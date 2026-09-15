@@ -100,6 +100,8 @@ pub struct Config {
     pub accent: String,
     /// 列表斑马纹（隔行淡底）。
     pub zebra: bool,
+    /// 顶部工具栏。
+    pub show_toolbar: bool,
     /// 每栏顶部的驱动器栏。
     pub show_drive_bar: bool,
     /// 窗口底部的功能键栏（F2…F8）。键盘熟手可以关掉省一行。
@@ -169,6 +171,7 @@ impl Default for Config {
             theme: ThemeMode::System,
             accent: String::new(),
             zebra: true,
+            show_toolbar: true,
             show_drive_bar: true,
             show_fkey_bar: true,
             show_vbar: true,
@@ -436,6 +439,30 @@ fn merge_tools(dst: &mut toml::Table, src: &toml::Value) {
     }
 }
 
+/// 写回主配置 `config.toml`：`cfg` 是分层合并后的结果，其中 `tools` 混着 tools.toml 与
+/// 片段追加的条目，原样写回会在下次加载时重复。这里只保留 config.toml 原有的 `tools`
+/// （没有就不写这个键），其余键按 `cfg` 写。
+pub fn save_main_config(dir: &Path, cfg: &Config) -> Result<(), String> {
+    let path = dir.join("config.toml");
+    let own_tools = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| toml::from_str::<toml::Table>(&s).ok())
+        .and_then(|t| t.get("tools").cloned());
+    let mut table: toml::Table = toml::Value::try_from(cfg)
+        .map_err(|e| e.to_string())?
+        .try_into()
+        .map_err(|e: toml::de::Error| e.to_string())?;
+    match own_tools {
+        Some(v) => {
+            table.insert("tools".into(), v);
+        }
+        None => {
+            table.remove("tools");
+        }
+    }
+    save_toml(&path, &table)
+}
+
 pub fn save_toml<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     let s = toml::to_string_pretty(value).map_err(|e| e.to_string())?;
     if let Some(dir) = path.parent() {
@@ -486,6 +513,36 @@ mod tests {
         let (c2, notes2) = load_config_layered(&d);
         assert_eq!(notes2.len(), 1);
         assert_eq!(c2.editor, "vim");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn 写回主配置不把别层的工具写进去() {
+        let d = std::env::temp_dir().join(format!("windfm-cfg-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("config.toml"),
+            "[[tools]]
+id = \"own\"
+",
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("tools.toml"),
+            "[[tools]]
+id = \"extra\"
+",
+        )
+        .unwrap();
+        let (mut c, _) = load_config_layered(&d);
+        assert_eq!(c.tools.len(), 2);
+        c.zebra = false;
+        save_main_config(&d, &c).unwrap();
+        let (c2, _) = load_config_layered(&d);
+        let ids: Vec<&str> = c2.tools.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["own", "extra"], "写回后再加载不重复");
+        assert!(!c2.zebra);
         let _ = std::fs::remove_dir_all(&d);
     }
 

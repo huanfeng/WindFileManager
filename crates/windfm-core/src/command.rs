@@ -68,6 +68,12 @@ commands! {
     SplitEven = "layout.split_even", "双栏五五分", tc = "cm_50Percent";
     DrivePrev = "drive.prev", "上一个驱动器", tc = "cm_GotoPreviousDrive";
     DriveNext = "drive.next", "下一个驱动器", tc = "cm_GotoNextDrive";
+    // ---- 界面元素显隐（Alt+数字，TC 的 cm_Vis* 习惯）----
+    ToggleToolbar = "view.toolbar", "显示 / 隐藏工具栏", tc = "cm_VisButtonbar";
+    ToggleDriveBar = "view.drive_bar", "显示 / 隐藏驱动器栏", tc = "cm_VisDriveButtons";
+    ToggleTabBar = "view.tab_bar", "标签条始终显示", tc = "cm_VisTabHeader";
+    ToggleVbar = "view.vbar", "显示 / 隐藏竖向快捷栏";
+    ToggleFkeyBar = "view.fkey_bar", "显示 / 隐藏功能键栏", tc = "cm_VisKeyButtons";
     // ---- 任务 ----
     QueueWindow = "queue.show", "任务队列", tc = "cm_OpenTransferManager";
     CommandPalette = "palette", "命令面板";

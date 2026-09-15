@@ -129,6 +129,16 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
             app.ratio.set(0.5);
             ctx.mark_layout_dirty();
         }
+        Command::ToggleToolbar
+        | Command::ToggleDriveBar
+        | Command::ToggleTabBar
+        | Command::ToggleVbar
+        | Command::ToggleFkeyBar => {
+            let on = app.toggle_ui(cmd);
+            ctx.toast(format!("{}：{}", cmd.label(), if on { "开" } else { "关" }));
+            ctx.mark_layout_dirty();
+            ctx.mark_dirty_all();
+        }
         Command::DrivePrev => app.cycle_drive(pane, -1),
         Command::DriveNext => app.cycle_drive(pane, 1),
         Command::CopyDirPath => {

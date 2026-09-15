@@ -112,6 +112,12 @@ const MENUS: &[MenuDef] = &[
             Some(Command::TogglePaneLayout),
             Some(Command::SplitEven),
             Some(Command::ToggleTree),
+            None,
+            Some(Command::ToggleToolbar),
+            Some(Command::ToggleDriveBar),
+            Some(Command::ToggleTabBar),
+            Some(Command::ToggleVbar),
+            Some(Command::ToggleFkeyBar),
         ],
     ),
     (
@@ -241,6 +247,12 @@ fn build_menu(app: &Rc<AppCtx>, items: &[Option<Command>]) -> Vec<MenuItem> {
                 };
                 let checked = match cmd {
                     Command::TabLock => app.pane(pane).borrow().locked,
+                    Command::ToggleToolbar => app.config.borrow().show_toolbar,
+                    Command::ToggleDriveBar => app.config.borrow().show_drive_bar,
+                    Command::ToggleTabBar => app.config.borrow().tabs_always_show,
+                    Command::ToggleVbar => app.config.borrow().show_vbar,
+                    Command::ToggleFkeyBar => app.config.borrow().show_fkey_bar,
+                    Command::ToggleTree => app.show_tree.get(),
                     Command::ToggleHidden => app.show_hidden.get(),
                     Command::QuickView => app.quick_view.get(),
                     Command::TogglePaneLayout => app.single_layout.get(),

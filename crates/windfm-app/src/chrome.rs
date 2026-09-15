@@ -36,12 +36,14 @@ const PRESS_A: f32 = 0.12;
 /// 命令时整条重建（`AppCtx::refresh_chrome`）——按钮的着色随主题、开关态随状态。
 pub fn toolbar(app: Rc<AppCtx>) -> Element {
     let items_sig = app.toolbar;
+    let app_v = app.clone();
     Element::row()
         .width_match()
         .height(42)
         .padding_xy(6, 4)
         .cross(Align::Center)
         .bg_role(Role::Bg)
+        .visible_when(move || app_v.config.borrow().show_toolbar)
         .child(
             Element::host_signal(
                 items_sig,

@@ -43,6 +43,7 @@ pub struct SettingsUi {
     accent: Signal<usize>,
     accent_custom: Signal<String>,
     zebra: Signal<bool>,
+    show_toolbar: Signal<bool>,
     show_drive_bar: Signal<bool>,
     show_fkey_bar: Signal<bool>,
     show_vbar: Signal<bool>,
@@ -73,6 +74,7 @@ impl SettingsUi {
             accent: signal(0),
             accent_custom: signal(String::new()),
             zebra: signal(true),
+            show_toolbar: signal(true),
             show_drive_bar: signal(true),
             show_fkey_bar: signal(true),
             show_vbar: signal(true),
@@ -131,6 +133,7 @@ impl SettingsUi {
             }
         }
         self.zebra.set(c.zebra);
+        self.show_toolbar.set(c.show_toolbar);
         self.show_drive_bar.set(c.show_drive_bar);
         self.show_fkey_bar.set(c.show_fkey_bar);
         self.show_vbar.set(c.show_vbar);
@@ -199,6 +202,7 @@ impl SettingsUi {
             ACCENT_PRESETS[accent_idx].1.to_string()
         };
         cfg.zebra = self.zebra.get();
+        cfg.show_toolbar = self.show_toolbar.get();
         cfg.show_drive_bar = self.show_drive_bar.get();
         cfg.show_fkey_bar = self.show_fkey_bar.get();
         cfg.show_vbar = self.show_vbar.get();
@@ -211,7 +215,7 @@ impl SettingsUi {
         };
 
         let _ = std::fs::create_dir_all(&app.config_dir);
-        if let Err(e) = save_toml(&app.config_dir.join("config.toml"), &cfg) {
+        if let Err(e) = windfm_core::config::save_main_config(&app.config_dir, &cfg) {
             ctx.toast_err(format!("保存 config.toml 失败: {e}"));
             return;
         }
@@ -240,6 +244,88 @@ impl SettingsUi {
         }
         ctx.request_close();
     }
+}
+
+/// 「键位」页：当前生效的全部绑定（档位 + 覆盖），一行一个；改动仍在 `keymap.toml`
+/// （按钮直接打开），保存对话框后会重新加载。冲突（一个键绑了两个命令）在覆盖合并时
+/// 后者胜出，这里按最终结果显示，所以看到的就是实际生效的。
+fn keymap_page(app: &Rc<AppCtx>) -> Element {
+    use windfm_core::Command;
+    let mut lines: Vec<(String, String)> = Vec::new();
+    {
+        let km = app.keymap.borrow();
+        for cmd in Command::ALL {
+            for k in km.chords_of(*cmd) {
+                lines.push((k, cmd.label().to_string()));
+            }
+        }
+        for t in &app.config.borrow().tools {
+            for k in km.chords_of_tool(&t.id) {
+                let title = if t.title.is_empty() { &t.id } else { &t.title };
+                lines.push((k, format!("工具：{title}")));
+            }
+        }
+    }
+    lines.sort();
+    let mut list = Element::col().width_match().spacing(0).padding(6);
+    for (k, label) in lines {
+        list = list.child(
+            Element::row()
+                .width_match()
+                .height(24)
+                .spacing(12)
+                .cross(Align::Center)
+                .child(
+                    Element::label(k)
+                        .width(160)
+                        .font_family("Consolas")
+                        .font_size(12.5),
+                )
+                .child(
+                    Element::label(label)
+                        .weight(1.0)
+                        .max_lines(1)
+                        .font_size(12.5),
+                ),
+        );
+    }
+    let app_edit = app.clone();
+    Element::col()
+        .width_match()
+        .spacing(8)
+        .child(
+            Element::label(
+                "所有命令与外部工具都可绑键：keymap.toml 的 [bindings] 里写 \"Ctrl+K\" = \"mkdir\" \
+                 或 \"tool:vscode\"，值写 none 解绑；命令 id 见命令面板（Ctrl+Shift+P）。",
+            )
+            .width_match()
+            .fg_role(Role::TextMuted),
+        )
+        .child(
+            Element::row().width_match().child(Element::flex_spacer()).child(
+                Element::button("编辑 keymap.toml…")
+                    .small()
+                    .outline_soft()
+                    .neutral()
+                    .on_click(move |ctx| {
+                        crate::commands::dispatch(
+                            &app_edit,
+                            ctx,
+                            Command::EditKeymap,
+                            app_edit.active_pane(),
+                        );
+                    }),
+            ),
+        )
+        .child(
+            Element::scroll()
+                .width_match()
+                .height(290)
+                .bg_role(Role::Surface)
+                .border_role(Role::Divider, 1)
+                .corner(6.0)
+                .child(list),
+        )
 }
 
 fn row(label: &str, control: Element) -> Element {
@@ -323,6 +409,7 @@ fn settings_content(app: Rc<AppCtx>) -> Element {
             Element::text_input(s.accent_custom, "#RRGGBB，上面选「自定义」时生效"),
         ))
         .child(Element::checkbox("列表隔行淡底（斑马纹）", s.zebra))
+        .child(Element::checkbox("显示顶部工具栏", s.show_toolbar))
         .child(Element::checkbox("显示驱动器栏", s.show_drive_bar))
         .child(Element::checkbox(
             "显示底部功能键栏（F2…F8）",
@@ -342,9 +429,15 @@ fn settings_content(app: Rc<AppCtx>) -> Element {
                 .width_match()
                 .fg_role(Role::TextMuted),
         );
+    let keys = keymap_page(&app);
     let body = Element::tabs(
         s.tab,
-        vec![("常规", general), ("外观", appearance), ("程序", programs)],
+        vec![
+            ("常规", general),
+            ("外观", appearance),
+            ("程序", programs),
+            ("键位", keys),
+        ],
     )
     .width_match()
     .height(400);

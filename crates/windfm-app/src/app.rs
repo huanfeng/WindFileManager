@@ -16,7 +16,7 @@ use windui::prelude::*;
 use windfm_core::config::{HotDirsConfig, KeymapConfig};
 use windfm_core::format::{grouped, human_size};
 use windfm_core::{
-    sort_entries, Config, Entry, History, HotDir, Keymap, Selection, Session, SortSpec,
+    sort_entries, Command, Config, Entry, History, HotDir, Keymap, Selection, Session, SortSpec,
 };
 use windfm_ops::{Engine, JobEvent, JobId, JobKind, JobSpec};
 use windfm_shell::Drive;
@@ -968,6 +968,28 @@ impl AppCtx {
         } else {
             notes.join("；")
         }
+    }
+
+    /// 翻转一个界面元素的显隐（Alt+数字）并写回 `config.toml`——与设置对话框同一份真相。
+    /// 返回翻转后的值。
+    pub fn toggle_ui(&self, which: Command) -> bool {
+        let mut cfg = self.config.borrow_mut();
+        let slot: &mut bool = match which {
+            Command::ToggleToolbar => &mut cfg.show_toolbar,
+            Command::ToggleDriveBar => &mut cfg.show_drive_bar,
+            Command::ToggleTabBar => &mut cfg.tabs_always_show,
+            Command::ToggleVbar => &mut cfg.show_vbar,
+            Command::ToggleFkeyBar => &mut cfg.show_fkey_bar,
+            _ => return false,
+        };
+        *slot = !*slot;
+        let on = *slot;
+        let snapshot = cfg.clone();
+        drop(cfg);
+        if let Err(e) = windfm_core::config::save_main_config(&self.config_dir, &snapshot) {
+            log::warn!("写回 config.toml 失败: {e}");
+        }
+        on
     }
 
     /// 重建随状态着色的外壳（工具栏图标的开关态、着色随主题）。工具栏是 `host_signal`
