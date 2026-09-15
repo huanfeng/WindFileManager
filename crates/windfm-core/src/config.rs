@@ -100,6 +100,9 @@ pub struct Config {
     pub accent: String,
     /// 列表斑马纹（隔行淡底）。
     pub zebra: bool,
+    /// 一次解多个压缩包时各自解进以包名命名的子目录（TC 的 UnZIPSeparateSubdirs），
+    /// 不同包里的同名文件才不会互相覆盖；只解一个包时直接落到目标目录。
+    pub unpack_separate_subdirs: bool,
     /// 顶部工具栏。
     pub show_toolbar: bool,
     /// 每栏顶部的驱动器栏。
@@ -171,6 +174,7 @@ impl Default for Config {
             theme: ThemeMode::System,
             accent: String::new(),
             zebra: true,
+            unpack_separate_subdirs: true,
             show_toolbar: true,
             show_drive_bar: true,
             show_fkey_bar: true,

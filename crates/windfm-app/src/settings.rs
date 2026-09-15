@@ -29,6 +29,7 @@ pub struct SettingsUi {
     dirs_first: Signal<bool>,
     confirm_delete: Signal<bool>,
     confirm_copy: Signal<bool>,
+    unpack_separate: Signal<bool>,
     right_delay: Signal<String>,
     date_format: Signal<String>,
     size_format: Signal<usize>,
@@ -61,6 +62,7 @@ impl SettingsUi {
             dirs_first: signal(true),
             confirm_delete: signal(true),
             confirm_copy: signal(true),
+            unpack_separate: signal(true),
             right_delay: signal(String::new()),
             date_format: signal(String::new()),
             size_format: signal(0),
@@ -94,6 +96,7 @@ impl SettingsUi {
         self.dirs_first.set(c.dirs_first);
         self.confirm_delete.set(c.confirm_delete);
         self.confirm_copy.set(c.confirm_copy);
+        self.unpack_separate.set(c.unpack_separate_subdirs);
         self.right_delay.set(c.right_menu_delay_ms.to_string());
         self.date_format.set(c.date_format.clone());
         self.size_format.set(
@@ -175,6 +178,7 @@ impl SettingsUi {
         cfg.dirs_first = self.dirs_first.get();
         cfg.confirm_delete = self.confirm_delete.get();
         cfg.confirm_copy = self.confirm_copy.get();
+        cfg.unpack_separate_subdirs = self.unpack_separate.get();
         if let Ok(ms) = self.right_delay.get().trim().parse::<u64>() {
             cfg.right_menu_delay_ms = ms;
         }
@@ -362,6 +366,10 @@ fn settings_content(app: Rc<AppCtx>) -> Element {
         .child(Element::checkbox("目录始终排在文件前", s.dirs_first))
         .child(Element::checkbox("删除前确认", s.confirm_delete))
         .child(Element::checkbox("复制 / 移动前确认目标", s.confirm_copy))
+        .child(Element::checkbox(
+            "一次解多个压缩包时各建子目录",
+            s.unpack_separate,
+        ))
         .child(row(
             "日期格式",
             Element::text_input(s.date_format, "%Y-%m-%d %H:%M"),

@@ -1087,22 +1087,49 @@ pub fn input_ok(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
                     return;
                 }
             }
-            // 包根下的各项作为源，内容直接落到目标目录（TC 行为）
-            let mut sources = Vec::new();
+            // 包根下的各项作为源，内容直接落到目标目录（TC 行为）；多个包且开了
+            // unpack_separate_subdirs 时各自进 <目标>/<包名>/，不同包里的同名文件不互相覆盖
+            let separate = archives.len() > 1 && app.config.borrow().unpack_separate_subdirs;
+            let mut groups: Vec<(Vec<PathBuf>, PathBuf)> = Vec::new();
+            let mut all = Vec::new();
             for a in &archives {
-                match app.vfs.list(a, true) {
-                    Ok(entries) => sources.extend(entries.iter().map(|e| a.join(&e.name))),
+                let entries = match app.vfs.list(a, true) {
+                    Ok(v) => v,
                     Err(e) => {
                         app.toast_err(format!("{}: {e}", a.display()));
                         return;
                     }
+                };
+                let sources: Vec<PathBuf> = entries.iter().map(|e| a.join(&e.name)).collect();
+                if separate {
+                    let stem = a
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "unpacked".into());
+                    let sub = dest.join(stem);
+                    if let Err(e) = std::fs::create_dir_all(&sub) {
+                        app.toast_err(format!("创建 {} 失败: {e}", sub.display()));
+                        return;
+                    }
+                    if !sources.is_empty() {
+                        groups.push((sources, sub));
+                    }
+                } else {
+                    all.extend(sources);
                 }
             }
-            if sources.is_empty() {
+            if !separate {
+                groups.push((all, dest));
+            }
+            if groups.iter().all(|(s, _)| s.is_empty()) {
                 app.toast("压缩包是空的");
                 return;
             }
-            submit_transfer(app, ctx, true, sources, dest);
+            for (sources, d) in groups {
+                if !sources.is_empty() {
+                    submit_transfer(app, ctx, true, sources, d);
+                }
+            }
         }
     }
 }
