@@ -535,10 +535,10 @@ Rust 做动态插件确有不便，因此现在只做两件事，把成本推迟
 | ✅ | 双栏之间竖向快捷栏 | `toolbar.toml [[vertical]]`，`show_vbar` |
 | ✅ | 标签条完善 | 始终显示、右键菜单、锁定（TC 语义）、拖拽换序、复制 / 关闭其他、中键关闭 |
 | ✅ | 命令面板 Ctrl+Shift+P | `palette.rs`：命令 + 工具 + 常用目录，显示快捷键 |
-| ⏳ | 配置拆分与聚合 | `config.toml` 主文件 + `tools.toml`（`[[tools]]`）+ `config.d/*.toml` 片段按字典序覆盖合并；`hotdirs.toml` / `toolbar.toml` / `keymap.toml` 已独立 |
-| ⏳ | 快捷键全可定制 | 键位表已覆盖全部 `Command` 与 `tool:<id>`；待补：设置里的键位编辑页、冲突提示 |
-| ⏳ | TC 分析高优先级 | 橡皮筋框选；按类型 / 新旧着色规则（`colors.toml`）；Ctrl+0 同步另一栏路径、F12 设置、Alt+8 五五分；复制"仅文件名 / 仅目录"；常用目录预置系统已知文件夹分组；Everything 文件名搜索 |
-| ⏳ | TC 分析中优先级 | 撤销关闭标签；快速搜索"自动过滤"模式；Alt+数字切界面元素；Shift+←→ 循环驱动器；竖向栏补"属性 / 目录比较 / 标记同名"；zip 保留 unix 权限位 |
+| ✅ | 配置拆分与聚合 | `config.toml` + `tools.toml`（`[[tools]]` 追加）+ `config.d/*.toml`（字典序覆盖，表递归合并）；`hotdirs.toml` / `toolbar.toml` / `keymap.toml` / `colors.toml` 各自独立 |
+| ⏳ | 快捷键全可定制 | 键位表已覆盖全部 `Command` 与 `tool:<id>`，命令面板显示当前绑定；待补：设置里的键位页、冲突提示 |
+| ✅ | TC 分析高优先级（已做） | 橡皮筋框选；`colors.toml` 着色规则；Ctrl+0 同步另一栏、F12 设置、Alt+8 五五分；Ctrl+Shift+D 复制目录路径（文件名 / 完整路径原有）；常用目录预置系统已知文件夹；Shift+←→ 循环驱动器；Ctrl+Shift+T 重开标签；竖向栏补"属性" |
+| ⏳ | TC 分析待做 | Everything 文件名搜索（Ctrl+F）；快速搜索"自动过滤"模式；Alt+数字切界面元素；按目录自动切换列视图（TC [ViewModes]）；复制目录保留目录修改时间；解包多包各建子目录；F10 内容比较；F2 只选主名；面向用户的操作历史日志；ISO 只读 VFS；zip 保留 unix 权限位 |
 | 💤 | 多级工具栏、FTP、分卷 / 编解码 | 低优先级，仅记录 |
 
 **指令化原则**（用户 2026-09-15 定）：一切可触发的功能都是带稳定 id 的 `Command`（`command.rs`

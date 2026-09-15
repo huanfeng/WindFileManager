@@ -262,3 +262,18 @@ Total Commander 自身目录。全部用 `%$xxx%` 这种"Shell 已知文件夹"�
 补充说明：`Default.br2` / `Vertical.br2` 实为工具栏图标的二进制缓存文件（位图数据），并非
 可读配置，已确认跳过内容解析；`Plugins` 目录下各插件本体为已编译的 32/64 位 DLL，未反编译，
 清单信息来自 `Plugins.txt` 说明文档与目录结构比对。
+
+---
+
+## 附：第二份独立分析的补充要点（同一目录，另一位分析者）
+
+与上文一致的部分不再重复，只记增量：
+
+- `wincmd.ini` 里 `CopyDirTimeStamp=1`（复制目录保留目录本身修改时间）、`RenameSelOnlyName=1`（F2 默认只选主文件名）、`QuickSearchAutoFilter=1`——三条低成本细节，建议采纳。
+- `[ViewModes]` + `[ViewModeSwitch]`：按路径 / 扩展名规则自动切换列视图（系统目录 / 程序文件 / 图形图像 / 音频歌曲四套预设），正对应 DESIGN.md §5.5 规划的 `auto_switch` 规则，可直接当默认预设。
+- `[Colors]` 实际有 25 组 ColorFilter，含"临时文件 / 0 字节 / 本周新文件 / 今日新文件"这类时间维度；`colors.toml` 预置只取了最常用的七类，时间维度可再补"本周"。
+- `LogFile=Tclog.txt` + `LogOptions` + 轮转：面向用户的**操作历史日志**（谁在何时复制 / 删除了什么），与程序调试日志 `windfm.log` 不是一回事，值得单独做。
+- `[Packer]`：`LinuxCompatible=1`、`UnZIPSeparateSubdirs=1`、`InternalZipRate=9`。
+- `[DirMenu]` 的虚拟文件夹（我的电脑 / 控制面板 / 回收站 / 字体 / 网络 / 打印机）用 `cm_Open*` 命令而不是路径——常用目录条目应允许"执行一个命令"而不只是"跳到一个路径"。
+- TCCEE 定制包改了 F2（重命名）、F9（FTP）、F10（内容比较）三个功能键；WindFM 的 F10 尚未占用。
+- 插件反映的能力诉求：ISO 镜像浏览、EXIF / Office 属性 / PE 版本信息作为属性面板字段。
