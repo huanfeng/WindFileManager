@@ -940,6 +940,8 @@ impl Body {
                 true
             }
             PointerKind::Down if p.button == MouseButton::Left => {
+                // 在别处按下就收掉就地编辑框（改了一半不提交，与资源管理器一致）
+                self.app.end_inline_edit();
                 log::trace!(
                     "pane{} 左键按下 {:?} 行 {:?} 正文 {:?}",
                     self.pane,
@@ -1246,6 +1248,12 @@ impl Widget for Body {
 
     fn on_update(&mut self, ctx: &mut EventCtx) {
         commands::run_pending(&self.app, ctx);
+        // 就地编辑框刚收掉：焦点跟着它一起没了，按键分发会无处可去（windui 的
+        // dispatch_key 目标是 Option<NodeId>，None 时整个事件被丢弃），抢回来。
+        if self.app.refocus_panel.get() && self.app.active.get() == self.pane {
+            self.app.refocus_panel.set(false);
+            ctx.request_focus();
+        }
         if let Some((_, h)) = self.scroll_parent(ctx) {
             if h != self.view_h.get() {
                 self.view_h.set(h);
@@ -1300,6 +1308,12 @@ impl Widget for Body {
         let first = ((cull.y - bounds.y).max(0) / ROW_H) as usize;
         let last = (((cull.bottom() - bounds.y) / ROW_H) as usize + 1).min(n);
         let cols = column_rects(&p.columns, bounds.x, bounds.w);
+        // 记下名字文字的横向位置（内容坐标，即相对本节点左上角）：就地重命名的
+        // 输入框据此盖在名字上，不必再去猜列宽。
+        if let Some(&(_, cx, cw)) = cols.iter().find(|(id, _, _)| *id == ColumnId::Name) {
+            let x = cx + ICON + PAD - bounds.x;
+            self.app.name_cell[self.pane].set((x, (cw - ICON - PAD).max(80)));
+        }
         let has_ext_col = p.columns.iter().any(|c| c.id == ColumnId::Ext);
         let (date_fmt, size_fmt, zebra) = {
             let c = self.app.config.borrow();
@@ -1559,7 +1573,7 @@ mod pure_tests {
 #[cfg(test)]
 mod key_tests {
     use super::*;
-    use crate::app::{AppCtx, InputKind};
+    use crate::app::AppCtx;
     use windui::core::DispatchResult;
     use windui::event::KeyEvent;
 
@@ -1684,24 +1698,43 @@ mod key_tests {
         assert!(res.toast.is_some());
     }
 
+    /// F2 就地改名：不弹窗，输入框的状态落在光标那一行上，正文预填旧名。
+    /// 选主名 / 全选的分寸在 `windfm_core::stem_range`（有单测），这里只管触发。
     #[test]
-    fn f2_重命名框_预填旧名_只选主名() {
+    fn f2_就地重命名_不弹窗_落在光标行() {
         let mut fx = fixture("rename");
-        fx.press(Key::End);
+        fx.press(Key::End); // b.txt，第 3 行（`..`, sub, a.txt, b.txt）
         let res = fx.press(Key::F(2));
-        assert_eq!(res.open_windows.len(), 1);
-        assert_eq!(fx.app.dialogs.input_text.get(), "b.txt");
-        assert_eq!(fx.app.dialogs.input_select.get(), Some((0, 1)));
-        assert!(matches!(
-            fx.app.dialogs.input_kind.borrow().as_ref(),
-            Some(InputKind::Rename { old }) if old == "b.txt"
-        ));
-        // 目录：整名全选
-        fx.press(Key::Home);
-        fx.press(Key::Down);
-        fx.press(Key::F(2));
-        assert_eq!(fx.app.dialogs.input_text.get(), "sub");
-        assert_eq!(fx.app.dialogs.input_select.get(), None);
+        assert!(res.open_windows.is_empty(), "就地改名不该弹窗");
+        assert_eq!(fx.app.rename_text.get(), "b.txt");
+        let st = fx
+            .app
+            .inline_rename
+            .with(|v| v.first().cloned())
+            .expect("应在就地编辑");
+        assert_eq!(st.old, "b.txt");
+        assert_eq!(st.pane, 0);
+        assert_eq!(st.row, 3, "行号即内容坐标里的第几行");
+
+        // 收掉编辑框时要安排把焦点还给面板，否则按键分发无处可去
+        fx.app.end_inline_edit();
+        assert!(fx.app.inline_rename.with(|v| v.is_empty()));
+        assert!(fx.app.refocus_panel.get(), "结束编辑应请求把焦点抢回面板");
+    }
+
+    /// Ctrl+L 让地址栏就地变输入框，同样不弹窗。
+    #[test]
+    fn ctrl_l_地址栏就地编辑() {
+        let mut fx = fixture("goto");
+        let res = fx.press_mod(Key::Other(u32::from(b'L')), false, true);
+        assert!(res.open_windows.is_empty(), "就地编辑路径不该弹窗");
+        assert_eq!(
+            fx.app.edit_path[0].with(|v| v.first().cloned()),
+            Some(fx.dir.to_string_lossy().into_owned())
+        );
+        assert_eq!(fx.app.path_text[0].get(), fx.dir.to_string_lossy());
+        fx.app.end_inline_edit();
+        assert!(fx.app.edit_path[0].with(|v| v.is_empty()));
     }
 
     #[test]

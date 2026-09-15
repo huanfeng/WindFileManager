@@ -53,6 +53,7 @@ commands! {
     DriveMenuRight = "drive.right", "右栏驱动器", tc = "cm_TrgDrive";
     HotDirs = "hotdirs.menu", "常用目录", tc = "cm_DirectoryHotlist";
     GoTo = "goto", "跳转到路径", tc = "cm_EditPath";
+    GoToDialog = "goto.dialog", "跳转到路径（对话框）";
     HistoryMenu = "history.menu", "历史目录", tc = "cm_DirectoryHistory";
     TogglePaneLayout = "layout.toggle", "切换双栏 / 单栏";
     ToggleTree = "tree.toggle", "目录树侧栏";
@@ -98,6 +99,7 @@ commands! {
     Delete = "delete", "删除", tc = "cm_Delete";
     DeletePermanent = "delete_permanent", "永久删除";
     Rename = "rename", "重命名", tc = "cm_RenameOnly";
+    RenameDialog = "rename.dialog", "重命名（对话框）";
     MkDir = "mkdir", "新建目录", tc = "cm_MkDir";
     NewFile = "new_file", "新建文件";
     ClipboardCopy = "clipboard.copy", "复制到剪贴板", tc = "cm_CopyToClipboard";

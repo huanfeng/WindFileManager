@@ -171,6 +171,110 @@ fn pane_area(app: Rc<AppCtx>, idx: usize) -> Element {
     Element::stack().height_match().child(panel).child(preview)
 }
 
+/// 地址栏：平时是面包屑，Ctrl+L / 点空白处就地变成输入框（不弹框）。
+///
+/// 输入框走 `host_signal` 整块重建而不是 `visible_when` 显隐——`autofocus` 只在节点
+/// **首次**进入焦点环那一帧兑现，靠显隐切换的话第二次唤起焦点不会自动落进去。
+fn address_bar(app: Rc<AppCtx>, idx: usize) -> Element {
+    let editing = app.edit_path[idx];
+    let app_in = app.clone();
+    // 明确高度：stack 不声明高度的话会把这一列剩下的空间全吃掉，标签条与面板都被挤没
+    Element::stack()
+        .width_match()
+        .height(menubar::BC_ROW_H)
+        .child(
+            menubar::breadcrumb(app.clone(), idx)
+                .visible_when(move || editing.with(|v| v.is_empty())),
+        )
+        .child(Element::host_signal(editing, move |_initial: String| {
+            path_input(app_in.clone(), idx)
+        }))
+}
+
+fn path_input(app: Rc<AppCtx>, idx: usize) -> Element {
+    let text = app.path_text[idx];
+    let app_ok = app.clone();
+    let app_esc = app.clone();
+    Element::text_input(text, "输入路径，Enter 跳转，Esc 取消")
+        .width_match()
+        .height(26)
+        .margin_xy(4, 2)
+        .autofocus_select_all()
+        .on_submit(move |ctx| {
+            let t = text.get();
+            app_ok.end_inline_edit();
+            if !t.trim().is_empty() {
+                commands::go_to_text(&app_ok, ctx, idx, &t);
+            }
+            ctx.mark_layout_dirty();
+            ctx.mark_dirty_all();
+        })
+        .on_nav_key(move |ctx, ev| {
+            if ev.key == windui::event::Key::Escape {
+                app_esc.end_inline_edit();
+                ctx.mark_layout_dirty();
+                ctx.mark_dirty_all();
+                return true;
+            }
+            false
+        })
+}
+
+/// 就地重命名：盖在光标那一行名字上的输入框。不编辑时这一层是空的，既不占位也不挡点击。
+fn inline_rename_layer(app: Rc<AppCtx>, idx: usize) -> Element {
+    let app_b = app.clone();
+    Element::host_signal(app.inline_rename, move |st: crate::app::InlineRename| {
+        if st.pane != idx {
+            return Element::leaf().width(0).height(0);
+        }
+        let text = app_b.rename_text;
+        let app_ok = app_b.clone();
+        let app_esc = app_b.clone();
+        let old = st.old.clone();
+        let stem = windfm_core::stem_range(&st.old).map(|(_, e)| e);
+        let mut input = Element::text_input(text, "")
+            .width(st.w.clamp(120, 420))
+            .height(crate::panel::ROW_H)
+            .on_submit(move |ctx| {
+                let t = text.get();
+                app_ok.end_inline_edit();
+                commands::do_rename(&app_ok, idx, &old, &t);
+                ctx.mark_layout_dirty();
+                ctx.mark_dirty_all();
+            })
+            .on_nav_key(move |ctx, ev| {
+                if ev.key == windui::event::Key::Escape {
+                    app_esc.end_inline_edit();
+                    ctx.mark_layout_dirty();
+                    ctx.mark_dirty_all();
+                    return true;
+                }
+                false
+            });
+        // 与 F2 的老规矩一致：文件只选主名，目录与点开头的隐藏文件整名全选
+        input = match stem {
+            Some(e) => input.autofocus().select_range(0, e),
+            None => input.autofocus_select_all(),
+        };
+        Element::col()
+            .width_match()
+            .child(
+                // 前面 row 行的高度，把输入框顶到该在的那一行
+                Element::leaf()
+                    .width_match()
+                    .height(st.row as i32 * crate::panel::ROW_H),
+            )
+            .child(
+                Element::row()
+                    .width_match()
+                    .height(crate::panel::ROW_H)
+                    .child(Element::leaf().width(st.x.max(0)).height(1))
+                    .child(input),
+            )
+    })
+    .width_match()
+}
+
 fn preview_column(app: Rc<AppCtx>) -> Element {
     Element::col()
         .fill()
@@ -187,7 +291,7 @@ fn preview_column(app: Rc<AppCtx>) -> Element {
 
 fn pane_column(app: Rc<AppCtx>, idx: usize) -> Element {
     let status = app.status[idx];
-    let address = menubar::breadcrumb(app.clone(), idx);
+    let address = address_bar(app.clone(), idx);
 
     let header = Element::leaf()
         .widget(Header::new(app.clone(), idx))
@@ -197,10 +301,17 @@ fn pane_column(app: Rc<AppCtx>, idx: usize) -> Element {
         .weight(1.0)
         .bg_role(Role::Surface)
         .child(
-            Element::leaf()
-                .widget(Body::new(app.clone(), idx))
+            // 就地重命名的输入框与列表叠在同一个滚动容器里：编辑框的位置用内容坐标
+            // 表达（第 n 行），滚动时自然跟着走，不需要每帧换算。
+            Element::stack()
                 .width_match()
-                .reactive(),
+                .child(
+                    Element::leaf()
+                        .widget(Body::new(app.clone(), idx))
+                        .width_match()
+                        .reactive(),
+                )
+                .child(inline_rename_layer(app.clone(), idx)),
         );
 
     let app_drop = app.clone();

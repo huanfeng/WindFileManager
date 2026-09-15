@@ -682,6 +682,20 @@ pub enum CloseTab {
     Last,
 }
 
+/// 正在就地重命名的那一行。用 `Signal<Vec<_>>` 而不是 `Signal<Option<_>>`：
+/// 编辑框靠 `host_signal` 在状态变化时**整块重建**，行号与位置因此是重建那一刻的
+/// 常量，不必再有随行滚动的动态偏移。空 = 没在编辑。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlineRename {
+    pub pane: usize,
+    /// 行号（含首行 `..`），即内容坐标 `row * ROW_H`。
+    pub row: usize,
+    pub old: String,
+    /// 名称列在面板内的 x 与宽（由面板绘制时记下，见 `AppCtx::name_cell`）。
+    pub x: i32,
+    pub w: i32,
+}
+
 /// 标签条上的一项。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TabLabel {
@@ -746,6 +760,23 @@ pub struct AppCtx {
     pub theme: RefCell<Option<ThemeHandle>>,
     /// 每栏最近关闭的标签目录（Ctrl+Shift+T 重开），最多留 20 个。
     pub closed_tabs: [RefCell<Vec<PathBuf>>; 2],
+    /// 就地重命名（F2）：见 [`InlineRename`]。同一时刻只可能有一处。
+    pub inline_rename: Signal<Vec<InlineRename>>,
+    /// 就地重命名输入框的正文。
+    pub rename_text: Signal<String>,
+    /// 地址栏就地编辑中（Ctrl+L / 点地址栏空白处）：非空即在编辑，元素是进入时的路径。
+    ///
+    /// 用 `Vec` 而不是 `bool`，同 [`InlineRename`]：输入框靠 `host_signal` 整块重建，
+    /// `autofocus` 才会重新兑现——只靠 `visible_when` 显隐的话，第二次唤起时
+    /// 焦点不会自动落进去（见 windui `honor_autofocus` 的一次性标志）。
+    pub edit_path: [Signal<Vec<String>>; 2],
+    /// 地址栏输入框的正文。
+    pub path_text: [Signal<String>; 2],
+    /// 各栏名称列的 (x, 宽)：面板每帧绘制时记下，就地重命名据此对齐到名字上。
+    pub name_cell: [Cell<(i32, i32)>; 2],
+    /// 就地编辑结束后要把焦点还给面板：输入框消失那一帧焦点会变成 `None`，
+    /// 而没有焦点时 windui 的按键分发无处可去，快捷键会整个失灵。
+    pub refocus_panel: Cell<bool>,
     /// 文件着色规则（`colors.toml`）。
     pub colors: RefCell<windfm_core::colors::ColorsConfig>,
 }
@@ -857,6 +888,12 @@ impl AppCtx {
             settings: crate::settings::SettingsUi::new(),
             theme: RefCell::new(None),
             closed_tabs: [RefCell::new(Vec::new()), RefCell::new(Vec::new())],
+            inline_rename: signal(Vec::new()),
+            rename_text: signal(String::new()),
+            edit_path: [signal(Vec::new()), signal(Vec::new())],
+            path_text: [signal(String::new()), signal(String::new())],
+            name_cell: [Cell::new((0, 200)), Cell::new((0, 200))],
+            refocus_panel: Cell::new(false),
         });
         for i in 0..2 {
             let p = app.panes[i].borrow().path.clone();
@@ -892,6 +929,8 @@ impl AppCtx {
         push_history: bool,
     ) {
         let show_hidden = self.show_hidden.get();
+        // 换目录了，留着一个指向旧位置的就地编辑框没有意义
+        self.end_inline_edit();
         // 锁定的标签：用户导航（push_history）到别的目录时不动它，下一帧在旁边开新标签。
         // 刷新 / 历史回退（push_history=false）照常。
         {
@@ -1037,6 +1076,24 @@ impl AppCtx {
                 }
             })
             .collect()
+    }
+
+    /// 收掉所有就地编辑框（提交 / 取消 / 换目录都经这里），并安排把焦点还给面板。
+    pub fn end_inline_edit(&self) {
+        let mut any = false;
+        if self.inline_rename.with(|v| !v.is_empty()) {
+            self.inline_rename.set(Vec::new());
+            any = true;
+        }
+        for s in &self.edit_path {
+            if s.with(|v| !v.is_empty()) {
+                s.set(Vec::new());
+                any = true;
+            }
+        }
+        if any {
+            self.refocus_panel.set(true);
+        }
     }
 
     /// 有没有可以重开的已关闭标签（Ctrl+Shift+T 置灰用）。

@@ -302,6 +302,8 @@ pub fn breadcrumb(app: Rc<AppCtx>, idx: usize) -> Element {
 }
 
 const BC_H: i32 = 26;
+/// 地址栏整行的高度（面包屑本体 + 上下外边距），供外层 stack 明确尺寸。
+pub const BC_ROW_H: i32 = BC_H + 4;
 const BC_PAD: i32 = 8;
 const BC_ARROW_W: i32 = 16;
 const BC_FONT: f32 = 13.0;

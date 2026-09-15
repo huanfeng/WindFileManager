@@ -111,6 +111,16 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
         Command::DriveMenuRight => drive_menu(app, ctx, 1),
         Command::HotDirs => hotdirs_menu(app, ctx, pane),
         Command::GoTo => {
+            // 地址栏就地变输入框，不弹框——路径是"改这一处"，不是"填一张表"
+            let cur = app.pane(pane).borrow().path.to_string_lossy().into_owned();
+            app.path_text[pane].set(cur.clone());
+            app.edit_path[pane].set(vec![cur]);
+            app.active.set(pane);
+            ctx.mark_layout_dirty();
+            ctx.mark_dirty_all();
+            return true;
+        }
+        Command::GoToDialog => {
             let cur = app.pane(pane).borrow().path.to_string_lossy().into_owned();
             crate::ui::open_input(
                 app,
@@ -423,6 +433,26 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
             }
         }
         Command::Rename => {
+            let Some(name) = app.cursor_name(pane) else {
+                return true;
+            };
+            // 就地改：输入框直接盖在那一行的名字上，不弹框。压缩包内的条目改名也一样
+            // 走这条路（提交时由 vfs 分流）。
+            let (x, w) = app.name_cell[pane].get();
+            let row = app.pane(pane).borrow().sel.cursor;
+            app.rename_text.set(name.clone());
+            app.inline_rename.set(vec![crate::app::InlineRename {
+                pane,
+                row,
+                old: name,
+                x,
+                w,
+            }]);
+            ctx.mark_layout_dirty();
+            ctx.mark_dirty_all();
+            return true;
+        }
+        Command::RenameDialog => {
             let Some(name) = app.cursor_name(pane) else {
                 return true;
             };
@@ -1184,31 +1214,7 @@ pub fn input_ok(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
                 Err(e) => app.toast_err(format!("创建失败: {e}")),
             }
         }
-        InputKind::Rename { old } => {
-            if text.is_empty() || text == old {
-                return;
-            }
-            let dir = app.pane(pane).borrow().path.clone();
-            match app.vfs.rename(&dir.join(&old), &dir.join(&text)) {
-                Ok(()) => {
-                    // 标记跟着改名
-                    let mut p = app.pane(pane).borrow_mut();
-                    let entries = std::mem::take(&mut p.entries);
-                    if let Some(e) = entries.iter().find(|e| e.name == old) {
-                        if p.sel.is_marked(&old) {
-                            p.sel.set(e, false);
-                            let mut renamed = e.clone();
-                            renamed.name = text.clone();
-                            p.sel.set(&renamed, true);
-                        }
-                    }
-                    p.entries = entries;
-                    drop(p);
-                    app.navigate(pane, dir, Some(text), false);
-                }
-                Err(e) => app.toast_err(format!("重命名失败: {e}")),
-            }
-        }
+        InputKind::Rename { old } => do_rename(app, pane, &old, &text),
         InputKind::GoTo => {
             if text.is_empty() {
                 return;
@@ -1332,6 +1338,38 @@ pub fn go_to_text(app: &Rc<AppCtx>, _ctx: &mut EventCtx, pane: usize, text: &str
     } else {
         app.toast_err(format!("路径不存在: {}", target.display()));
         app.addr[pane].set(base.to_string_lossy().into_owned());
+    }
+}
+
+/// 改名并把光标 / 标记跟过去。就地编辑与对话框两条路都走这里。
+pub fn do_rename(app: &Rc<AppCtx>, pane: usize, old: &str, text: &str) {
+    let text = text.trim();
+    if text.is_empty() || text == old {
+        return;
+    }
+    if text.contains(['/', '\\']) {
+        app.toast_err("文件名里不能有路径分隔符");
+        return;
+    }
+    let dir = app.pane(pane).borrow().path.clone();
+    match app.vfs.rename(&dir.join(old), &dir.join(text)) {
+        Ok(()) => {
+            // 标记跟着改名
+            let mut p = app.pane(pane).borrow_mut();
+            let entries = std::mem::take(&mut p.entries);
+            if let Some(e) = entries.iter().find(|e| e.name == old) {
+                if p.sel.is_marked(old) {
+                    p.sel.set(e, false);
+                    let mut renamed = e.clone();
+                    renamed.name = text.to_string();
+                    p.sel.set(&renamed, true);
+                }
+            }
+            p.entries = entries;
+            drop(p);
+            app.navigate(pane, dir, Some(text.to_string()), false);
+        }
+        Err(e) => app.toast_err(format!("重命名失败: {e}")),
     }
 }
 
