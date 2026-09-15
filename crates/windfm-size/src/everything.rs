@@ -28,6 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windfm_vfs::walk::DirStats;
 
 const IPC_COPYDATA_QUERY2W: usize = 18;
+const REQUEST_FULL_PATH: u32 = 0x4;
 const REQUEST_SIZE: u32 = 0x10;
 const SEARCH_MATCHPATH: u32 = 0x4;
 const SORT_NAME_ASCENDING: u32 = 1;
@@ -136,14 +137,108 @@ fn parse_list2(b: &[u8]) -> Option<(u32, Vec<(u32, u64)>)> {
     Some((totitems, items))
 }
 
-/// 问 Everything 要 `dir` 子树的统计。它没在运行、没索引这个卷、或超时都返回 `None`。
-pub fn dir_stats(dir: &Path, timeout: Duration) -> Option<DirStats> {
-    let target = ipc_window()?;
+/// `dir` 作为 Everything 搜索词：反斜杠、带尾分隔符、整体加引号。含路径分隔符的词
+/// Everything 会拿去匹配完整路径，尾部反斜杠保证只命中子树。
+fn dir_term(dir: &Path) -> String {
     let mut prefix = dir.to_string_lossy().replace('/', "\\");
     if !prefix.ends_with('\\') {
         prefix.push('\\');
     }
-    let search = format!("\"{prefix}\"");
+    format!("\"{prefix}\"")
+}
+
+/// 解析请求了 FULL_PATH | SIZE 的 LIST2：每项数据区依次是
+/// `DWORD 字符数、UTF-16 串（带 NUL）、LARGE_INTEGER 大小`（字段按请求位从低到高排列）。
+fn parse_list2_paths(b: &[u8]) -> Option<Vec<Hit>> {
+    let u32_at = |o: usize| -> Option<u32> {
+        b.get(o..o + 4)
+            .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
+    };
+    let u64_at = |o: usize| -> Option<u64> {
+        b.get(o..o + 8)
+            .map(|s| u64::from_le_bytes(s.try_into().unwrap()))
+    };
+    let numitems = u32_at(4)?;
+    let request_flags = u32_at(12)?;
+    if request_flags & (REQUEST_FULL_PATH | REQUEST_SIZE) != (REQUEST_FULL_PATH | REQUEST_SIZE) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(numitems as usize);
+    for i in 0..numitems as usize {
+        let base = 20 + i * 8;
+        let flags = u32_at(base)?;
+        let mut off = u32_at(base + 4)? as usize;
+        let len = u32_at(off)? as usize;
+        off += 4;
+        let wide: Vec<u16> = b
+            .get(off..off + len * 2)?
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        off += (len + 1) * 2;
+        let is_dir = flags & ITEM_FOLDER != 0;
+        let size = if is_dir { 0 } else { u64_at(off)? };
+        out.push(Hit {
+            path: std::path::PathBuf::from(String::from_utf16_lossy(&wide)),
+            is_dir,
+            size,
+        });
+    }
+    Some(out)
+}
+
+/// 问 Everything 要 `dir` 子树的统计。它没在运行、没索引这个卷、或超时都返回 `None`。
+pub fn dir_stats(dir: &Path, timeout: Duration) -> Option<DirStats> {
+    let bytes = query_raw(
+        &dir_term(dir),
+        SEARCH_MATCHPATH,
+        REQUEST_SIZE,
+        u32::MAX,
+        timeout,
+    )?;
+    let (_, items) = parse_list2(&bytes)?;
+    let mut st = DirStats::default();
+    for (flags, size) in items {
+        if flags & ITEM_FOLDER != 0 {
+            st.dirs += 1;
+        } else {
+            st.files += 1;
+            st.bytes += size;
+        }
+    }
+    Some(st)
+}
+
+/// 搜索命中的一项。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hit {
+    pub path: std::path::PathBuf,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+/// 按文件名搜索：`needle` 是 Everything 语法的搜索词（空格分词、支持通配符），
+/// `scope` 限定在该目录子树内。最多 `max` 条。没在运行 / 超时返回 `None`。
+pub fn search(scope: Option<&Path>, needle: &str, max: u32, timeout: Duration) -> Option<Vec<Hit>> {
+    let search = match scope {
+        Some(d) => format!("{} {}", dir_term(d), needle),
+        None => needle.to_string(),
+    };
+    let bytes = query_raw(&search, 0, REQUEST_FULL_PATH | REQUEST_SIZE, max, timeout)?;
+    parse_list2_paths(&bytes)
+}
+
+/// 发一条 QUERY2 并等 LIST2 回信（原始字节）。
+fn query_raw(
+    search: &str,
+    search_flags: u32,
+    request_flags: u32,
+    max_results: u32,
+    timeout: Duration,
+) -> Option<Vec<u8>> {
+    let target = ipc_window()?;
     unsafe {
         let reply = reply_window()?;
         let result = (|| {
@@ -152,10 +247,10 @@ pub fn dir_stats(dir: &Path, timeout: Duration) -> Option<DirStats> {
             let push = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
             push(&mut buf, reply.0 as usize as u32);
             push(&mut buf, REPLY_ID as u32);
-            push(&mut buf, SEARCH_MATCHPATH);
+            push(&mut buf, search_flags);
             push(&mut buf, 0); // offset
-            push(&mut buf, u32::MAX); // max_results
-            push(&mut buf, REQUEST_SIZE);
+            push(&mut buf, max_results);
+            push(&mut buf, request_flags);
             push(&mut buf, SORT_NAME_ASCENDING);
             for u in search.encode_utf16().chain(std::iter::once(0)) {
                 buf.extend_from_slice(&u.to_le_bytes());
@@ -183,17 +278,7 @@ pub fn dir_stats(dir: &Path, timeout: Duration) -> Option<DirStats> {
             let deadline = Instant::now() + timeout;
             loop {
                 if let Some(bytes) = REPLY.with(|r| r.borrow_mut().take()) {
-                    let (_, items) = parse_list2(&bytes)?;
-                    let mut st = DirStats::default();
-                    for (flags, size) in items {
-                        if flags & ITEM_FOLDER != 0 {
-                            st.dirs += 1;
-                        } else {
-                            st.files += 1;
-                            st.bytes += size;
-                        }
-                    }
-                    return Some(st);
+                    return Some(bytes);
                 }
                 let left = deadline.checked_duration_since(Instant::now())?;
                 MsgWaitForMultipleObjects(None, false, left.as_millis() as u32, QS_ALLINPUT);
@@ -232,6 +317,41 @@ mod tests {
         assert_eq!(items, vec![(ITEM_FOLDER, 0), (0, 300)]);
     }
 
+    #[test]
+    fn 解析_list2_带完整路径() {
+        // 1 个文件 C:\\a.txt 大小 5，1 个文件夹 C:\\d
+        let mut b = Vec::new();
+        for v in [2u32, 2, 0, REQUEST_FULL_PATH | REQUEST_SIZE, 1] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut data = Vec::new();
+        let mut offs = Vec::new();
+        for (text, size) in [("C:\\a.txt", Some(5u64)), ("C:\\d", None)] {
+            offs.push(20 + 2 * 8 + data.len());
+            let w: Vec<u16> = text.encode_utf16().collect();
+            data.extend_from_slice(&(w.len() as u32).to_le_bytes());
+            for u in w.iter().chain(std::iter::once(&0)) {
+                data.extend_from_slice(&u.to_le_bytes());
+            }
+            if let Some(s) = size {
+                data.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+        for (i, off) in offs.iter().enumerate() {
+            let flags = if i == 1 { ITEM_FOLDER } else { 0 };
+            b.extend_from_slice(&flags.to_le_bytes());
+            b.extend_from_slice(&(*off as u32).to_le_bytes());
+        }
+        b.extend_from_slice(&data);
+        let hits = parse_list2_paths(&b).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].path, std::path::Path::new("C:\\a.txt"));
+        assert_eq!(hits[0].size, 5);
+        assert!(!hits[0].is_dir);
+        assert!(hits[1].is_dir);
+        assert_eq!(hits[1].path, std::path::Path::new("C:\\d"));
+    }
+
     /// 需要 Everything 正在运行：`cargo test -p windfm-size -- --ignored --nocapture`。
     #[test]
     #[ignore]
@@ -254,6 +374,41 @@ mod tests {
         // 索引可能略滞后，允许 5% 出入
         let diff = ev.bytes.abs_diff(walk.bytes) as f64 / walk.bytes.max(1) as f64;
         assert!(diff < 0.05, "字节数偏差 {diff:.3}");
+    }
+
+    /// 需要 Everything 正在运行。验证的是 LIST2 带路径的解析与"目录词限定子树"的搜索串口径。
+    #[test]
+    #[ignore]
+    fn 真机_搜文件名() {
+        if !available() {
+            eprintln!("Everything 没在运行，跳过");
+            return;
+        }
+        let dir = dirs_home().join(".cargo").join("registry");
+        let t = Instant::now();
+        let hits = search(Some(&dir), "Cargo.toml", 50, Duration::from_secs(5)).expect("应有回应");
+        eprintln!(
+            "search: {} 条 用时 {:?}，首条 {:?}",
+            hits.len(),
+            t.elapsed(),
+            hits.first()
+        );
+        assert!(!hits.is_empty());
+        assert!(hits.len() <= 50);
+        for h in &hits {
+            assert!(h.path.starts_with(&dir), "越出范围: {}", h.path.display());
+            assert!(
+                h.path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("cargo.toml"),
+                "名字不符: {}",
+                h.path.display()
+            );
+            assert!(h.path.exists(), "路径应存在: {}", h.path.display());
+            assert!(h.is_dir || h.size > 0, "大小字段应解析到: {:?}", h);
+        }
     }
 
     #[cfg(test)]

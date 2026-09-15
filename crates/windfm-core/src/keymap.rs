@@ -175,6 +175,8 @@ impl Keymap {
             ("Ctrl+F6", Command::SortBySize),
             ("Ctrl+F5", Command::SortByDate),
             ("Ctrl+S", Command::QuickFilter),
+            ("Alt+F7", Command::SearchFiles),
+            ("Ctrl+F", Command::SearchFiles),
             ("Alt+F4", Command::Quit),
             ("F1", Command::Help),
             ("Ctrl+Shift+C", Command::CopyFullPaths),

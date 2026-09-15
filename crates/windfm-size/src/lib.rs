@@ -13,6 +13,7 @@
 #[cfg(windows)]
 pub mod everything;
 pub mod fast_walk;
+pub mod search;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

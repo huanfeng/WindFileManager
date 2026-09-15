@@ -13,6 +13,7 @@ mod menubar;
 mod palette;
 mod panel;
 mod preview;
+mod search;
 mod settings;
 mod svg_icons;
 mod theme;

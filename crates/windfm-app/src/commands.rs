@@ -571,6 +571,7 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
         Command::Settings => app.settings.open(app, ctx),
         Command::QueueWindow => crate::ui::open_queue(app, ctx),
         Command::CommandPalette => crate::palette::open(app, ctx),
+        Command::SearchFiles => crate::search::open(app, ctx),
         Command::HistoryLog => {
             let path = crate::history::path(&app.config_dir);
             if !path.exists() {

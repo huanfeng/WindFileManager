@@ -93,6 +93,7 @@ const MENUS: &[MenuDef] = &[
             Some(Command::TabCloseOthers),
             Some(Command::TabReopen),
             None,
+            Some(Command::SearchFiles),
             Some(Command::OpenTerminal),
             Some(Command::QueueWindow),
             Some(Command::HistoryLog),
