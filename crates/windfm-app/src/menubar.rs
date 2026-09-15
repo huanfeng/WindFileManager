@@ -82,6 +82,7 @@ const MENUS: &[MenuDef] = &[
             Some(Command::OpenInOtherPane),
             None,
             Some(Command::OpenTerminal),
+            Some(Command::QueueWindow),
             Some(Command::Refresh),
         ],
     ),

@@ -13,6 +13,8 @@ use windfm_core::config::TitlebarMode;
 use windfm_core::Command;
 use windfm_ops::Decision;
 
+use windfm_ops::JobId;
+
 use crate::app::{AppCtx, ConfirmKind, InputKind};
 use crate::chrome;
 use crate::commands;
@@ -238,10 +240,24 @@ fn job_bar(app: Rc<AppCtx>) -> Element {
         .border_edges(Edges::TOP)
         .visible_signal(visible)
         .child(
-            Element::label_signal(job_text)
+            Element::row()
                 .weight(1.0)
-                .font_size(12.0)
-                .max_lines(1),
+                .cross(Align::Center)
+                .corner(4.0)
+                .padding_xy(6, 2)
+                .clickable()
+                .focusable(false)
+                .tooltip("打开任务队列（Ctrl+Shift+Q）")
+                .on_click({
+                    let app = app.clone();
+                    move |ctx| open_queue(&app, ctx)
+                })
+                .child(
+                    Element::label_signal(job_text)
+                        .weight(1.0)
+                        .font_size(12.0)
+                        .max_lines(1),
+                ),
         )
         .child(
             Element::progress(job_progress)
@@ -253,11 +269,163 @@ fn job_bar(app: Rc<AppCtx>) -> Element {
                 .width(220)
                 .visible_signal(scanning),
         )
-        .child(tool_button("取消", "取消当前任务").on_click(move |_ctx| {
-            if let Some(id) = app2.job.current.get() {
-                app2.engine.cancel(id);
-            }
-        }))
+        .child(
+            tool_button("取消", "取消当前任务（会先确认）").on_click(move |ctx| {
+                if let Some(id) = app2.job.current.get() {
+                    confirm_cancel_job(&app2, ctx, Some(id));
+                }
+            }),
+        )
+}
+
+/// 取消任务前先问一句：大任务跑到一半误点"取消"的代价比多点一次确认高得多。
+fn confirm_cancel_job(app: &Rc<AppCtx>, ctx: &mut EventCtx, id: Option<JobId>) {
+    let text = match id {
+        Some(id) => {
+            let title = app
+                .job
+                .rows
+                .with(|v| v.iter().find(|r| r.id == id).map(|r| r.title.clone()))
+                .unwrap_or_default();
+            format!("取消这个任务？\n{title}\n\n已经完成的部分不会回退。")
+        }
+        None => format!(
+            "取消队列里全部 {} 个未完成的任务？\n\n已经完成的部分不会回退。",
+            app.active_job_count()
+        ),
+    };
+    open_confirm(app, ctx, ConfirmKind::CancelJob(id), "取消任务", &text);
+}
+
+/// 任务队列窗口：归属主窗、**非模态**——看着进度继续用主窗才有意义。每行一个任务：
+/// 标题、状态、进度条、当前项 / 错误；未完成的可单独取消（先确认），完成的可一键清掉。
+pub fn open_queue(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
+    let app2 = app.clone();
+    ctx.open_window(
+        Window::new("任务队列", 620, 420)
+            .icon(crate::svg_icons::window_icon())
+            .owned(true)
+            .centered(true)
+            .min_size(420, 240)
+            .single("windfm.queue")
+            .content(move || queue_content(app2)),
+    );
+}
+
+fn queue_content(app: Rc<AppCtx>) -> Element {
+    let rows = app.job.rows;
+    let app_rows = app.clone();
+    let app_clear = app.clone();
+    let app_cancel_all = app.clone();
+    let count = rows.map(|v| {
+        let active = v.iter().filter(|r| !r.state.get().is_finished()).count();
+        if v.is_empty() {
+            "队列是空的".to_string()
+        } else if active == 0 {
+            format!("{} 个任务，全部完成", v.len())
+        } else {
+            format!("{} 个任务，{active} 个未完成", v.len())
+        }
+    });
+    let header = Element::row()
+        .width_match()
+        .spacing(8)
+        .cross(Align::Center)
+        .child(
+            Element::label_signal(count)
+                .weight(1.0)
+                .fg_role(Role::TextMuted),
+        )
+        .child(
+            tool_button("清除已完成", "把已完成 / 失败 / 取消的行从列表里去掉")
+                .on_click(move |_| app_clear.clear_finished_jobs()),
+        )
+        .child(
+            Element::button("全部取消")
+                .small()
+                .outline()
+                .danger()
+                .focusable(false)
+                .enabled_when({
+                    let app = app.clone();
+                    move || app.active_job_count() > 0
+                })
+                .on_click(move |ctx| confirm_cancel_job(&app_cancel_all, ctx, None)),
+        );
+    let list = Element::list_signal(rows, |r| r.id.0, move |r| queue_row(&app_rows, r))
+        .fill()
+        .weight(1.0)
+        .bg_role(Role::Surface)
+        .border_role(Role::Divider, 1)
+        .corner(6.0);
+    Element::col()
+        .fill()
+        .padding(16)
+        .spacing(10)
+        .child(header)
+        .child(list)
+}
+
+fn queue_row(app: &Rc<AppCtx>, r: crate::app::JobRow) -> Element {
+    let state = r.state;
+    let progress = r.progress;
+    let detail = r.detail;
+    let id = r.id;
+    let app2 = app.clone();
+    let status = state.map(|s| s.label().to_string());
+    Element::col()
+        .width_match()
+        .padding_xy(12, 8)
+        .spacing(4)
+        .border_edges(Edges::BOTTOM)
+        .child(
+            Element::row()
+                .width_match()
+                .spacing(8)
+                .cross(Align::Center)
+                .child(
+                    Element::image_svg(
+                        crate::svg_icons::svg(match r.kind {
+                            windfm_ops::JobKind::Copy => "copy",
+                            windfm_ops::JobKind::Move => "move",
+                            windfm_ops::JobKind::DeleteTrash
+                            | windfm_ops::JobKind::DeletePermanent => "trash",
+                            windfm_ops::JobKind::CalcSize => "sigma",
+                        })
+                        .unwrap_or("")
+                        .as_bytes(),
+                        None,
+                    )
+                    .tint(windui::theme::current().palette.text_muted)
+                    .size(16, 16),
+                )
+                .child(Element::label(r.title).weight(1.0).max_lines(1))
+                .child(
+                    Element::label_signal(status)
+                        .font_size(12.0)
+                        .fg_role(Role::TextMuted),
+                )
+                .child(
+                    Element::icon_button("×")
+                        .size(24, 24)
+                        .focusable(false)
+                        .tooltip("取消这个任务")
+                        .visible_when(move || !state.get().is_finished())
+                        .on_click(move |ctx| confirm_cancel_job(&app2, ctx, Some(id))),
+                ),
+        )
+        .child(
+            Element::progress(progress)
+                .width_match()
+                .visible_when(move || !matches!(state.get(), crate::app::JobState::Queued)),
+        )
+        .child(
+            Element::label_signal(detail)
+                .width_match()
+                .font_size(12.0)
+                .max_lines(1)
+                .fg_role(Role::TextMuted),
+        )
 }
 
 // ── 对话框：独立的模态窗口 ─────────────────────────────────────────────────
@@ -358,6 +526,9 @@ pub fn open_confirm(
     text: &str,
 ) {
     let d = &app.dialogs;
+    let (ok, cancel) = kind.labels();
+    d.confirm_ok_label.set(ok.to_string());
+    d.confirm_cancel_label.set(cancel.to_string());
     *d.confirm_kind.borrow_mut() = Some(kind);
     d.confirm_text.set(text.to_string());
     let app2 = app.clone();
@@ -376,7 +547,7 @@ fn confirm_content(app: Rc<AppCtx>) -> Element {
             .spacing(8)
             .child(Element::flex_spacer())
             .child(
-                Element::button("取消")
+                Element::button(app.dialogs.confirm_cancel_label)
                     .small()
                     .outline()
                     .neutral()
@@ -384,7 +555,7 @@ fn confirm_content(app: Rc<AppCtx>) -> Element {
                     .on_click(|ctx| ctx.request_close()),
             )
             .child(
-                Element::button("删除")
+                Element::button(app.dialogs.confirm_ok_label)
                     .small()
                     .danger()
                     .autofocus()

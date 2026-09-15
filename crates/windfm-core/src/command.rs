@@ -61,6 +61,8 @@ commands! {
     TabClose = "tab.close", "关闭标签", tc = "cm_CloseCurrentTab";
     TabNext = "tab.next", "下一个标签", tc = "cm_SwitchToNextTab";
     TabPrev = "tab.prev", "上一个标签", tc = "cm_SwitchToPreviousTab";
+    // ---- 任务 ----
+    QueueWindow = "queue.show", "任务队列", tc = "cm_OpenTransferManager";
     // ---- 选择 ----
     Mark = "mark", "标记 / 取消标记";
     MarkNext = "mark_next", "标记并下移";

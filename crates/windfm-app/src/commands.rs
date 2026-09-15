@@ -321,11 +321,15 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
                 };
                 crate::ui::open_confirm(app, ctx, kind, title, &text);
             } else {
-                app.engine.submit(JobSpec {
-                    kind: JobKind::DeleteTrash,
-                    sources: targets,
-                    dest_dir: None,
-                });
+                let title = format!("删除到回收站 {} 项", targets.len());
+                app.submit_job(
+                    JobSpec {
+                        kind: JobKind::DeleteTrash,
+                        sources: targets,
+                        dest_dir: None,
+                    },
+                    title,
+                );
             }
         }
         Command::Rename => {
@@ -502,6 +506,7 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
             ctx.mark_layout_dirty();
         }
         Command::Settings => app.settings.open(app, ctx),
+        Command::QueueWindow => crate::ui::open_queue(app, ctx),
         Command::OpenConfigDir => {
             let _ = std::fs::create_dir_all(&app.config_dir);
             if let Err(e) = windfm_shell::open_default(&app.config_dir) {
@@ -887,11 +892,20 @@ pub fn submit_transfer(
             return;
         }
     }
-    app.engine.submit(JobSpec {
-        kind: if copy { JobKind::Copy } else { JobKind::Move },
-        sources,
-        dest_dir: Some(dest),
-    });
+    let title = format!(
+        "{} {} 项 → {}",
+        if copy { "复制" } else { "移动" },
+        sources.len(),
+        dest.display()
+    );
+    app.submit_job(
+        JobSpec {
+            kind: if copy { JobKind::Copy } else { JobKind::Move },
+            sources,
+            dest_dir: Some(dest),
+        },
+        title,
+    );
 }
 
 /// 输入对话框按了确定。
@@ -1105,19 +1119,28 @@ pub fn confirm_ok(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
     ctx.request_close();
     match kind {
         Some(ConfirmKind::DeleteTrash(paths)) => {
-            app.engine.submit(JobSpec {
-                kind: JobKind::DeleteTrash,
-                sources: paths,
-                dest_dir: None,
-            });
+            let title = format!("删除到回收站 {} 项", paths.len());
+            app.submit_job(
+                JobSpec {
+                    kind: JobKind::DeleteTrash,
+                    sources: paths,
+                    dest_dir: None,
+                },
+                title,
+            );
         }
         Some(ConfirmKind::DeletePermanent(paths)) => {
-            app.engine.submit(JobSpec {
-                kind: JobKind::DeletePermanent,
-                sources: paths,
-                dest_dir: None,
-            });
+            let title = format!("永久删除 {} 项", paths.len());
+            app.submit_job(
+                JobSpec {
+                    kind: JobKind::DeletePermanent,
+                    sources: paths,
+                    dest_dir: None,
+                },
+                title,
+            );
         }
+        Some(ConfirmKind::CancelJob(id)) => app.cancel_jobs(id),
         None => {}
     }
 }

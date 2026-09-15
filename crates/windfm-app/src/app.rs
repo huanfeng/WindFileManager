@@ -243,6 +243,62 @@ pub struct DragState {
 pub enum ConfirmKind {
     DeleteTrash(Vec<PathBuf>),
     DeletePermanent(Vec<PathBuf>),
+    /// 取消一个后台任务（`None` = 队列里全部）。
+    CancelJob(Option<JobId>),
+}
+
+impl ConfirmKind {
+    /// 确认框的 (确定按钮, 取消按钮) 文字。取消任务时"取消"二字有歧义，按钮改叫"返回"。
+    pub fn labels(&self) -> (&'static str, &'static str) {
+        match self {
+            ConfirmKind::DeleteTrash(_) | ConfirmKind::DeletePermanent(_) => ("删除", "取消"),
+            ConfirmKind::CancelJob(_) => ("取消任务", "返回"),
+        }
+    }
+}
+
+/// 后台任务在队列窗口里的状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobState {
+    Queued,
+    Scanning,
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl JobState {
+    pub fn label(self) -> &'static str {
+        match self {
+            JobState::Queued => "排队中",
+            JobState::Scanning => "扫描中",
+            JobState::Running => "进行中",
+            JobState::Done => "已完成",
+            JobState::Failed => "有错误",
+            JobState::Cancelled => "已取消",
+        }
+    }
+    pub fn is_finished(self) -> bool {
+        matches!(
+            self,
+            JobState::Done | JobState::Failed | JobState::Cancelled
+        )
+    }
+}
+
+/// 队列窗口里的一行。进度与状态是各自的信号：任务事件很密，只改行内信号不重建列表；
+/// `JobUi::rows` 只在增删行时整体重设。
+#[derive(Clone, Debug)]
+pub struct JobRow {
+    pub id: JobId,
+    pub kind: JobKind,
+    /// "复制 3 项 → D:\x" 这类一句话描述。
+    pub title: String,
+    pub state: Signal<JobState>,
+    pub progress: Signal<f32>,
+    pub detail: Signal<String>,
+    pub errors: Signal<usize>,
 }
 
 /// 对话框绑定的状态。对话框是独立的模态窗口（`ui::open_input` 等打开），内容从这些
@@ -252,6 +308,8 @@ pub struct Dialogs {
     pub input_text: Signal<String>,
     pub input_kind: RefCell<Option<InputKind>>,
     pub confirm_text: Signal<String>,
+    pub confirm_ok_label: Signal<String>,
+    pub confirm_cancel_label: Signal<String>,
     pub confirm_kind: RefCell<Option<ConfirmKind>>,
     pub conflict_text: Signal<String>,
     pub conflict_reply: RefCell<Option<windfm_ops::ops::ConflictReply>>,
@@ -264,6 +322,8 @@ impl Dialogs {
             input_text: signal(String::new()),
             input_kind: RefCell::new(None),
             confirm_text: signal(String::new()),
+            confirm_ok_label: signal("确定".into()),
+            confirm_cancel_label: signal("取消".into()),
             confirm_kind: RefCell::new(None),
             conflict_text: signal(String::new()),
             conflict_reply: RefCell::new(None),
@@ -279,6 +339,8 @@ pub struct JobUi {
     /// 扫描阶段：进度未知，任务条显示不确定进度条。
     pub scanning: Signal<bool>,
     pub current: Cell<Option<JobId>>,
+    /// 队列窗口的行（容量计算不进队列窗口）。
+    pub rows: Signal<Vec<JobRow>>,
     /// 容量计算任务 → (面板, 目录路径, 条目名)，结果回来写进列表。
     pub size_jobs: RefCell<Vec<(JobId, usize, PathBuf, String)>>,
 }
@@ -437,6 +499,7 @@ impl AppCtx {
                 progress: signal(0.0),
                 scanning: signal(false),
                 current: Cell::new(None),
+                rows: signal(Vec::new()),
                 size_jobs: RefCell::new(Vec::new()),
             },
             clipboard: RefCell::new(Clipboard::default()),
@@ -931,6 +994,10 @@ impl AppCtx {
                 sources_total,
                 items_found,
             } => {
+                if let Some(r) = self.job_row(id) {
+                    r.state.set(JobState::Scanning);
+                    r.detail.set(format!("正在扫描… 已找到 {items_found} 项"));
+                }
                 if kind != JobKind::CalcSize {
                     self.job.current.set(Some(id));
                     self.job.visible.set(true);
@@ -953,6 +1020,10 @@ impl AppCtx {
                 total_items,
                 ..
             } => {
+                if let Some(r) = self.job_row(id) {
+                    r.state.set(JobState::Running);
+                    r.detail.set(format!("共 {total_items} 项"));
+                }
                 if kind != JobKind::CalcSize {
                     self.job.current.set(Some(id));
                     self.job.visible.set(true);
@@ -973,19 +1044,27 @@ impl AppCtx {
                 bytes_done,
                 total_bytes,
             } => {
+                let frac = if total_bytes > 0 {
+                    bytes_done as f32 / total_bytes as f32
+                } else if total_items > 0 {
+                    items_done as f32 / total_items as f32
+                } else {
+                    0.0
+                };
+                let name = current
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if let Some(r) = self.job_row(id) {
+                    r.progress.set(frac.clamp(0.0, 1.0));
+                    r.detail.set(format!(
+                        "{items_done} / {total_items} 项  {} / {}  {name}",
+                        human_size(bytes_done),
+                        human_size(total_bytes)
+                    ));
+                }
                 if self.job.current.get() == Some(id) {
-                    let frac = if total_bytes > 0 {
-                        bytes_done as f32 / total_bytes as f32
-                    } else if total_items > 0 {
-                        items_done as f32 / total_items as f32
-                    } else {
-                        0.0
-                    };
                     self.job.progress.set(frac.clamp(0.0, 1.0));
-                    let name = current
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
                     self.job.text.set(format!(
                         "{items_done} / {total_items} 项  {} / {}  {name}{}",
                         human_size(bytes_done),
@@ -1010,7 +1089,11 @@ impl AppCtx {
                 ));
                 crate::ui::open_conflict(self, ctx);
             }
-            JobEvent::Error { path, message, .. } => {
+            JobEvent::Error { id, path, message } => {
+                if let Some(r) = self.job_row(id) {
+                    r.errors.set(r.errors.get() + 1);
+                    r.detail.set(format!("{}: {message}", path.display()));
+                }
                 ctx.toast_err(format!("{}: {message}", path.display()));
             }
             JobEvent::Finished {
@@ -1025,6 +1108,19 @@ impl AppCtx {
                 if kind == JobKind::CalcSize {
                     self.finish_size_job(ctx, id, stats);
                     return;
+                }
+                if let Some(r) = self.job_row(id) {
+                    r.state.set(if cancelled {
+                        JobState::Cancelled
+                    } else if errors > 0 {
+                        JobState::Failed
+                    } else {
+                        JobState::Done
+                    });
+                    if !cancelled && errors == 0 {
+                        r.progress.set(1.0);
+                        r.detail.set("完成".into());
+                    }
                 }
                 if self.job.current.get() == Some(id) {
                     self.job.current.set(None);
@@ -1095,6 +1191,57 @@ impl AppCtx {
         drop(p);
         self.update_status(pane);
         ctx.mark_dirty_all();
+    }
+
+    /// 提交一个文件操作任务并在队列窗口里登记一行。`title` 是给人看的一句话。
+    pub fn submit_job(&self, spec: JobSpec, title: String) -> JobId {
+        let kind = spec.kind;
+        let id = self.engine.submit(spec);
+        let row = JobRow {
+            id,
+            kind,
+            title,
+            state: signal(JobState::Queued),
+            progress: signal(0.0),
+            detail: signal(String::new()),
+            errors: signal(0),
+        };
+        let mut rows = self.job.rows.get();
+        rows.push(row);
+        self.job.rows.set(rows);
+        id
+    }
+
+    fn job_row(&self, id: JobId) -> Option<JobRow> {
+        self.job
+            .rows
+            .with(|v| v.iter().find(|r| r.id == id).cloned())
+    }
+
+    /// 取消一个任务（`None` = 全部未完成的）。
+    pub fn cancel_jobs(&self, id: Option<JobId>) {
+        match id {
+            Some(id) => self.engine.cancel(id),
+            None => self.engine.cancel_all(),
+        }
+    }
+
+    /// 把已完成 / 失败 / 取消的行从队列窗口清掉。
+    pub fn clear_finished_jobs(&self) {
+        let rows: Vec<JobRow> = self.job.rows.with(|v| {
+            v.iter()
+                .filter(|r| !r.state.get().is_finished())
+                .cloned()
+                .collect()
+        });
+        self.job.rows.set(rows);
+    }
+
+    /// 队列里还没完成的行数。
+    pub fn active_job_count(&self) -> usize {
+        self.job
+            .rows
+            .with(|v| v.iter().filter(|r| !r.state.get().is_finished()).count())
     }
 
     /// 提交一个容量计算任务并登记回写目标。
