@@ -25,14 +25,17 @@ use windui::event::Key;
 use windui::prelude::*;
 
 use windfm_core::config::{config_dir, load_toml, save_toml, HotDirsConfig, KeymapConfig};
-use windfm_core::{Config, Session};
+use windfm_core::Session;
 
 use crate::app::{AppCtx, UiMsg};
 
 fn main() {
     let cfg_dir = config_dir();
     install_panic_log(cfg_dir.join("state").join("panic.log"));
-    let config: Config = load_or_warn(&cfg_dir.join("config.toml"));
+    let (config, cfg_notes) = windfm_core::config::load_config_layered(&cfg_dir);
+    for n in &cfg_notes {
+        eprintln!("[windfm] {n}，该层已跳过");
+    }
     let keymap: KeymapConfig = load_or_warn(&cfg_dir.join("keymap.toml"));
     let hotdirs: HotDirsConfig = load_or_warn(&cfg_dir.join("hotdirs.toml"));
     let session_path = cfg_dir.join("state").join("session.toml");

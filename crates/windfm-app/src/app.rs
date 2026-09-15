@@ -905,12 +905,11 @@ impl AppCtx {
     pub fn reload_config(&self) -> String {
         use windfm_core::config::{load_toml, HotDirsConfig, KeymapConfig};
         let mut notes = Vec::new();
-        match load_toml::<Config>(&self.config_dir.join("config.toml")) {
-            Ok(c) => {
-                self.size.set_use_everything(c.size_everything);
-                *self.config.borrow_mut() = c;
-            }
-            Err(e) => notes.push(e),
+        {
+            let (c, bad) = windfm_core::config::load_config_layered(&self.config_dir);
+            notes.extend(bad);
+            self.size.set_use_everything(c.size_everything);
+            *self.config.borrow_mut() = c;
         }
         match load_toml::<KeymapConfig>(&self.config_dir.join("keymap.toml")) {
             Ok(kc) => {

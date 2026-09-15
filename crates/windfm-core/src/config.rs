@@ -326,6 +326,88 @@ pub fn load_toml<T: Default + for<'de> Deserialize<'de>>(path: &Path) -> Result<
     }
 }
 
+/// 分层读取主配置：`config.toml` → `tools.toml`（只认 `[[tools]]`，追加）→ `config.d/*.toml`
+/// （按文件名字典序，后者覆盖前者；表递归合并，数组整体替换，只有 `tools` 追加）。
+///
+/// 为什么拆：外部工具、机器相关的路径（编辑器 / 终端）这类东西各机器不同、条数又多，
+/// 塞在一个 `config.toml` 里既难同步又难 diff。主文件放"我的习惯"，`tools.toml` 放工具，
+/// `config.d/` 放每台机器 / 每个场景的覆盖片段（比如 `config.d/50-work.toml` 只写 `editor`）。
+/// 设置对话框只写回 `config.toml`；片段里写过的键会盖住对话框里改的值，这是刻意的——
+/// 片段就是"这台机器上固定这样"。
+///
+/// 返回 (配置, 出错的文件说明)。任何一层解析失败都跳过它并记一条，其余层照常。
+pub fn load_config_layered(dir: &Path) -> (Config, Vec<String>) {
+    let mut notes = Vec::new();
+    let mut merged = toml::Table::new();
+    let mut layer = |path: &Path, tools_only: bool| {
+        let s = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                notes.push(format!("{}: {e}", path.display()));
+                return;
+            }
+        };
+        let table: toml::Table = match toml::from_str(&s) {
+            Ok(t) => t,
+            Err(e) => {
+                notes.push(format!("{}: {e}", path.display()));
+                return;
+            }
+        };
+        if tools_only {
+            if let Some(tools) = table.get("tools") {
+                merge_tools(&mut merged, tools);
+            }
+        } else {
+            merge_table(&mut merged, table);
+        }
+    };
+    layer(&dir.join("config.toml"), false);
+    layer(&dir.join("tools.toml"), true);
+    let mut fragments: Vec<PathBuf> = std::fs::read_dir(dir.join("config.d"))
+        .map(|rd| {
+            rd.filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().is_some_and(|x| x == "toml"))
+                .collect()
+        })
+        .unwrap_or_default();
+    fragments.sort();
+    for f in &fragments {
+        layer(f, false);
+    }
+    match toml::Value::Table(merged).try_into::<Config>() {
+        Ok(c) => (c, notes),
+        Err(e) => {
+            notes.push(format!("config: {e}"));
+            (Config::default(), notes)
+        }
+    }
+}
+
+/// 递归合并：表进表；`tools` 数组追加；其余值（含别的数组）后者整体替换。
+fn merge_table(dst: &mut toml::Table, src: toml::Table) {
+    for (k, v) in src {
+        match (dst.get_mut(&k), v) {
+            (Some(toml::Value::Table(d)), toml::Value::Table(s)) => merge_table(d, s),
+            (Some(_), v) if k == "tools" => merge_tools(dst, &v),
+            (_, v) => {
+                dst.insert(k, v);
+            }
+        }
+    }
+}
+
+fn merge_tools(dst: &mut toml::Table, src: &toml::Value) {
+    let Some(add) = src.as_array() else { return };
+    match dst.get_mut("tools") {
+        Some(toml::Value::Array(arr)) => arr.extend(add.iter().cloned()),
+        _ => {
+            dst.insert("tools".into(), toml::Value::Array(add.clone()));
+        }
+    }
+}
+
 pub fn save_toml<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     let s = toml::to_string_pretty(value).map_err(|e| e.to_string())?;
     if let Some(dir) = path.parent() {
@@ -337,6 +419,56 @@ pub fn save_toml<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 分层合并_工具追加_片段覆盖() {
+        let d = std::env::temp_dir().join(format!("windfm-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("config.d")).unwrap();
+        std::fs::write(
+            d.join("config.toml"),
+            "editor = \"notepad\"\nzebra = false\n[[tools]]\nid = \"a\"\nexe = \"a.exe\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("tools.toml"),
+            "[[tools]]\nid = \"b\"\nexe = \"b.exe\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("config.d/10-first.toml"),
+            "editor = \"code\"\ntheme = \"dark\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("config.d/20-second.toml"),
+            "editor = \"vim\"\n[[tools]]\nid = \"c\"\n",
+        )
+        .unwrap();
+        std::fs::write(d.join("config.d/README.txt"), "not toml").unwrap();
+        let (c, notes) = load_config_layered(&d);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(c.editor, "vim", "字典序靠后的片段覆盖靠前的");
+        assert_eq!(c.theme, ThemeMode::Dark);
+        assert!(!c.zebra, "主文件里的值没被片段动过就保留");
+        let ids: Vec<&str> = c.tools.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "b", "c"], "tools 三层追加而不是替换");
+        // 坏文件只记一条，其余层照常
+        std::fs::write(d.join("config.d/30-bad.toml"), "editor = [unclosed").unwrap();
+        let (c2, notes2) = load_config_layered(&d);
+        assert_eq!(notes2.len(), 1);
+        assert_eq!(c2.editor, "vim");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn 没有任何文件时是默认配置() {
+        let d = std::env::temp_dir().join(format!("windfm-cfg-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (c, notes) = load_config_layered(&d);
+        assert!(notes.is_empty());
+        assert_eq!(c.editor, Config::default().editor);
+    }
 
     #[test]
     fn 缺项回退默认且能往返() {

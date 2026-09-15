@@ -49,6 +49,21 @@ WINDFM_CONFIG_DIR=/tmp/cfg cargo run -p windfm-app -- --screenshot out.png --key
 配置目录：`WINDFM_CONFIG_DIR` 环境变量 > exe 旁的 `portable` 标记文件 > 系统配置目录
 （Windows `%APPDATA%\windfm`，macOS `~/Library/Application Support/windfm`）。
 
+配置分层（都是可选文件，缺省内置默认）：
+
+```
+config.toml        # 主配置：习惯类开关（设置对话框写回的就是它）
+tools.toml         # [[tools]] 外部工具，追加到 config.toml 的 tools 之后
+config.d/*.toml    # 片段，按文件名字典序覆盖前面各层（表递归合并，数组整体替换，tools 追加）
+                   # 例：config.d/50-this-pc.toml 只写 editor / terminal 这类机器相关的值
+keymap.toml        # 键位档 + 覆盖
+toolbar.toml       # 顶部工具栏 [[items]] 与竖向快捷栏 [[vertical]]
+hotdirs.toml       # 常用目录
+state/             # 程序自己写的：session.toml、windfm.log、panic.log
+```
+
+片段里写过的键会盖住设置对话框里改的值——片段的语义就是"这台机器上固定这样"。
+
 ## 日志与排障
 
 所有层（windui 平台层与宿主、WindFM 各 crate）经 `log` 门面写到同一个文件
