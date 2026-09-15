@@ -120,6 +120,22 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
             });
         }
         Command::TabCloseOthers => app.close_other_tabs(pane),
+        Command::TabReopen => {
+            if !app.reopen_tab(pane) {
+                ctx.toast("没有可重开的标签");
+            }
+        }
+        Command::SplitEven => {
+            app.ratio.set(0.5);
+            ctx.mark_layout_dirty();
+        }
+        Command::DrivePrev => app.cycle_drive(pane, -1),
+        Command::DriveNext => app.cycle_drive(pane, 1),
+        Command::CopyDirPath => {
+            let text = app.pane(pane).borrow().path.to_string_lossy().into_owned();
+            ctx.clipboard_set(&text);
+            ctx.toast("已复制所在目录路径");
+        }
         Command::Mark => {
             let mut p = app.pane(pane).borrow_mut();
             let entries = std::mem::take(&mut p.entries);
@@ -1369,6 +1385,7 @@ pub fn context_menu_items(app: &Rc<AppCtx>, pane: usize) -> Vec<MenuItem> {
             !app.clipboard.borrow().paths.is_empty(),
         ),
         item(Command::CopyFullPaths, has_target),
+        item(Command::CopyDirPath, true),
         MenuItem::separator(),
         item(Command::MkDir, true),
         item(Command::OpenTerminal, true),

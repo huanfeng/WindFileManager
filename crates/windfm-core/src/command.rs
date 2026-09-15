@@ -64,6 +64,10 @@ commands! {
     TabDuplicate = "tab.duplicate", "复制标签";
     TabLock = "tab.lock", "锁定 / 解锁标签", tc = "cm_ToggleLockCurrentTab";
     TabCloseOthers = "tab.close_others", "关闭其他标签", tc = "cm_CloseAllTabs";
+    TabReopen = "tab.reopen", "重新打开关闭的标签";
+    SplitEven = "layout.split_even", "双栏五五分", tc = "cm_50Percent";
+    DrivePrev = "drive.prev", "上一个驱动器", tc = "cm_GotoPreviousDrive";
+    DriveNext = "drive.next", "下一个驱动器", tc = "cm_GotoNextDrive";
     // ---- 任务 ----
     QueueWindow = "queue.show", "任务队列", tc = "cm_OpenTransferManager";
     CommandPalette = "palette", "命令面板";
@@ -91,6 +95,7 @@ commands! {
     ClipboardPaste = "clipboard.paste", "从剪贴板粘贴", tc = "cm_PasteFromClipboard";
     CopyNames = "copy_names", "复制文件名", tc = "cm_CopyNamesToClip";
     CopyFullPaths = "copy_full_paths", "复制完整路径", tc = "cm_CopyFullNamesToClip";
+    CopyDirPath = "copy_dir_path", "复制所在目录路径", tc = "cm_CopySrcPathToClip";
     // ---- 查看 / 工具 ----
     View = "view", "查看 (F3)", tc = "cm_List";
     Edit = "edit", "编辑 (F4)", tc = "cm_Edit";

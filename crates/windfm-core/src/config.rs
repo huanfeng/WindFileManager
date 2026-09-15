@@ -201,6 +201,33 @@ pub struct HotDirsConfig {
     pub dirs: Vec<HotDir>,
 }
 
+impl HotDirsConfig {
+    /// 第一次运行的预置：系统已知目录（桌面 / 文档 / 下载 / 图片 / 音乐 / 视频 / 主目录 /
+    /// AppData / 临时目录）。TC 老用户打开常用目录菜单第一眼找的就是这些；只放存在的。
+    pub fn defaults() -> Self {
+        let mut dirs = Vec::new();
+        let mut add = |title: &str, p: Option<PathBuf>| {
+            if let Some(p) = p.filter(|p| p.is_dir()) {
+                dirs.push(HotDir {
+                    title: title.to_string(),
+                    path: p.to_string_lossy().into_owned(),
+                });
+            }
+        };
+        add("桌面", dirs::desktop_dir());
+        add("文档", dirs::document_dir());
+        add("下载", dirs::download_dir());
+        add("图片", dirs::picture_dir());
+        add("音乐", dirs::audio_dir());
+        add("视频", dirs::video_dir());
+        add("主目录", dirs::home_dir());
+        add("AppData（漫游）", dirs::config_dir());
+        add("AppData（本地）", dirs::data_local_dir());
+        add("临时目录", Some(std::env::temp_dir()));
+        Self { dirs }
+    }
+}
+
 /// 工具栏的一项。`kind` 取 `command` / `tool` / `separator` / `spacer`。
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(default)]
@@ -262,6 +289,7 @@ impl ToolbarConfig {
             ToolbarItem::command("move", "移动到另一栏"),
             ToolbarItem::command("mkdir", "新建目录"),
             ToolbarItem::command("delete", "删除"),
+            ToolbarItem::command("properties", "属性"),
             ToolbarItem::separator(),
             ToolbarItem::command("swap_panes", "交换两栏"),
             ToolbarItem::command("target_eq_source", "另一栏同步到本栏"),

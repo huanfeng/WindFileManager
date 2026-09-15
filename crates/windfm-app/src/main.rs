@@ -37,7 +37,17 @@ fn main() {
         eprintln!("[windfm] {n}，该层已跳过");
     }
     let keymap: KeymapConfig = load_or_warn(&cfg_dir.join("keymap.toml"));
-    let hotdirs: HotDirsConfig = load_or_warn(&cfg_dir.join("hotdirs.toml"));
+    let hotdirs_path = cfg_dir.join("hotdirs.toml");
+    let hotdirs: HotDirsConfig = if hotdirs_path.exists() {
+        load_or_warn(&hotdirs_path)
+    } else {
+        // 第一次运行：预置系统已知目录并写成文件，用户看得见、改得动
+        let h = HotDirsConfig::defaults();
+        if let Err(e) = save_toml(&hotdirs_path, &h) {
+            eprintln!("[windfm] 写 hotdirs.toml 失败: {e}");
+        }
+        h
+    };
     let session_path = cfg_dir.join("state").join("session.toml");
     let session: Session = load_or_warn(&session_path);
 

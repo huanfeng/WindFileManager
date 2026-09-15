@@ -421,6 +421,8 @@ pub struct AppCtx {
     pub settings: crate::settings::SettingsUi,
     /// 宿主的主题句柄：设置里改明暗 / 强调色时热切换。`main` 建好窗口后放进来。
     pub theme: RefCell<Option<ThemeHandle>>,
+    /// 每栏最近关闭的标签目录（Ctrl+Shift+T 重开），最多留 20 个。
+    pub closed_tabs: [RefCell<Vec<PathBuf>>; 2],
 }
 
 impl AppCtx {
@@ -528,6 +530,7 @@ impl AppCtx {
             pending_ui: RefCell::new(None),
             settings: crate::settings::SettingsUi::new(),
             theme: RefCell::new(None),
+            closed_tabs: [RefCell::new(Vec::new()), RefCell::new(Vec::new())],
         });
         for i in 0..2 {
             let p = app.panes[i].borrow().path.clone();
@@ -744,7 +747,9 @@ impl AppCtx {
         {
             let mut slots = self.tabs[idx].borrow_mut();
             let keep = slots.remove(cur);
-            slots.clear();
+            for st in slots.drain(..).flatten() {
+                self.remember_closed(idx, st.path);
+            }
             slots.push(keep);
         }
         self.cur_tab[idx].set(0);
@@ -810,12 +815,35 @@ impl AppCtx {
         self.switch_tab(idx, cur + 1);
     }
 
+    fn remember_closed(&self, idx: usize, path: PathBuf) {
+        let mut v = self.closed_tabs[idx].borrow_mut();
+        v.push(path);
+        if v.len() > 20 {
+            v.remove(0);
+        }
+    }
+
+    /// 重开最近关闭的标签（浏览器的 Ctrl+Shift+T）。
+    pub fn reopen_tab(self: &Rc<Self>, idx: usize) -> bool {
+        let path = self.closed_tabs[idx].borrow_mut().pop();
+        match path {
+            Some(p) if p.is_dir() => {
+                self.new_tab(idx, Some(p));
+                true
+            }
+            Some(_) => self.reopen_tab(idx),
+            None => false,
+        }
+    }
+
     /// 关闭当前标签；只剩一个时不关。
     pub fn close_tab(self: &Rc<Self>, idx: usize) {
         let n = self.tab_count(idx);
         if n <= 1 {
             return;
         }
+        let closing = self.pane(idx).borrow().path.clone();
+        self.remember_closed(idx, closing);
         let cur = self.cur_tab[idx].get();
         let to = if cur + 1 < n { cur + 1 } else { cur - 1 };
         self.switch_tab(idx, to);
@@ -1276,6 +1304,40 @@ impl AppCtx {
         drop(p);
         self.update_status(pane);
         ctx.mark_dirty_all();
+    }
+
+    /// 当前路径所在驱动器在 `drives` 里的下标（最长前缀匹配）。
+    pub fn drive_index_of(&self, path: &Path) -> Option<usize> {
+        let p = path.to_string_lossy().to_lowercase().replace('/', "\\");
+        let drives = self.drives.borrow();
+        let mut best: Option<(usize, usize)> = None;
+        for (i, d) in drives.iter().enumerate() {
+            let root = d.path.to_string_lossy().to_lowercase().replace('/', "\\");
+            let root_t = root.trim_end_matches('\\');
+            let hit = p == root_t
+                || p.starts_with(&root)
+                || (p.starts_with(root_t) && p[root_t.len()..].starts_with('\\'));
+            if hit && best.is_none_or(|(_, l)| root_t.len() > l) {
+                best = Some((i, root_t.len()));
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+
+    /// 循环切到上一个 / 下一个驱动器的根（Shift+← / →）。
+    pub fn cycle_drive(&self, idx: usize, delta: isize) {
+        let n = self.drives.borrow().len() as isize;
+        if n == 0 {
+            return;
+        }
+        let cur_path = self.pane(idx).borrow().path.clone();
+        let cur = self
+            .drive_index_of(&cur_path)
+            .map(|i| i as isize)
+            .unwrap_or(0);
+        let next = (cur + delta).rem_euclid(n) as usize;
+        let path = self.drives.borrow()[next].path.clone();
+        self.navigate(idx, path, None, true);
     }
 
     /// 提交一个文件操作任务并在队列窗口里登记一行。`title` 是给人看的一句话。
