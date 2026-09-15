@@ -860,7 +860,14 @@ pub fn submit_transfer(
     dest: PathBuf,
 ) {
     // 提示发往主窗（`app.toast_*`）：从对话框里调到这儿时对话框正要关，它自己的提示会丢
-    if !app.is_dir(&dest) {
+    // 压缩包文件本身对外是普通文件（metadata 不报目录），但作为复制目标它就是"包根目录"：
+    // 打包（目标栏是 zip）走的正是这条路，不能被"不是目录"挡住
+    let dest_is_archive = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(windfm_vfs::is_archive_name)
+        && dest.is_file();
+    if !dest_is_archive && !app.is_dir(&dest) {
         app.toast_err(format!("目标不是目录: {}", dest.display()));
         return;
     }

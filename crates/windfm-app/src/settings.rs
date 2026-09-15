@@ -138,6 +138,7 @@ impl SettingsUi {
         let app2 = app.clone();
         ctx.open_window(
             Window::new("设置", 560, 520)
+                .icon(crate::svg_icons::window_icon())
                 .modal(true)
                 .centered(true)
                 .resizable(false)

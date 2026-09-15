@@ -270,6 +270,7 @@ fn job_bar(app: Rc<AppCtx>) -> Element {
 
 fn dialog_window(title: &str, w: i32, h: i32, single: &str) -> Window {
     Window::new(title, w, h)
+        .icon(crate::svg_icons::window_icon())
         .modal(true)
         .resizable(false)
         .centered(true)
@@ -485,6 +486,7 @@ pub fn open_help(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
     let app2 = app.clone();
     ctx.open_window(
         Window::new("快捷键", 560, 560)
+            .icon(crate::svg_icons::window_icon())
             .owned(true)
             .centered(true)
             .min_size(400, 300)
