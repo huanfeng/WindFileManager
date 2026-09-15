@@ -15,6 +15,35 @@ use crate::app::{AppCtx, ConfirmKind, InputKind, PendingUi};
 
 /// 执行命令。返回是否消费了触发它的按键（`SwitchPane` 刻意返回 false，让宿主的
 /// Tab 焦点导航把焦点真正移到另一栏）。
+/// 命令此刻可用吗。菜单项置灰、工具栏按钮置灰共用这一份判据——两处各写一遍必然走偏，
+/// 而"看得见但按不动"正是用户判断当前能做什么的主要依据。
+///
+/// 只回答**此刻显然做不了**的那些；拿不准的一律 true（禁用一个其实可用的命令，
+/// 比放行一个会自己提示"没有可操作的文件"的命令更糟）。
+pub fn is_enabled(app: &Rc<AppCtx>, cmd: Command, pane: usize) -> bool {
+    match cmd {
+        Command::Copy
+        | Command::Move
+        | Command::Rename
+        | Command::Delete
+        | Command::DeletePermanent
+        | Command::ClipboardCopy
+        | Command::ClipboardCut
+        | Command::CopyNames
+        | Command::CopyFullPaths
+        | Command::Pack
+        | Command::Unpack
+        | Command::CompareContent => !app.pane(pane).borrow().target_paths().is_empty(),
+        Command::ClipboardPaste => !app.clipboard.borrow().paths.is_empty(),
+        Command::Back => app.pane(pane).borrow().history.can_back(),
+        Command::Forward => app.pane(pane).borrow().history.can_forward(),
+        Command::Up | Command::Root => app.pane(pane).borrow().path.parent().is_some(),
+        Command::TabClose | Command::TabCloseOthers => app.tab_count(pane) > 1,
+        Command::TabReopen => app.has_closed_tabs(pane),
+        _ => true,
+    }
+}
+
 pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize) -> bool {
     let other = AppCtx::other(pane);
     match cmd {
@@ -104,6 +133,8 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
         Command::TabClose => {
             if app.tab_count(pane) <= 1 {
                 ctx.toast("只剩一个标签了");
+            } else if app.pane(pane).borrow().locked {
+                ctx.toast("标签已锁定，先解锁再关闭");
             } else {
                 app.close_tab(pane);
             }
@@ -119,7 +150,15 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
                 "标签已解锁"
             });
         }
-        Command::TabCloseOthers => app.close_other_tabs(pane),
+        Command::TabCloseOthers => {
+            // 锁定的标签留下，说清楚关了几个，免得"怎么还剩几个"
+            let n = app.close_other_tabs(pane);
+            if n == 0 {
+                ctx.toast("没有可关闭的标签（锁定的会留下）");
+            } else {
+                ctx.toast(format!("已关闭 {n} 个标签"));
+            }
+        }
         Command::TabReopen => {
             if !app.reopen_tab(pane) {
                 ctx.toast("没有可重开的标签");

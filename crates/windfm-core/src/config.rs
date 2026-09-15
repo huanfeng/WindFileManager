@@ -119,6 +119,9 @@ pub struct Config {
     pub show_vbar: bool,
     /// 标签条：`true` 始终显示（浏览器习惯，"+"随时可点）；`false` 只有一个标签时隐藏（TC 默认）。
     pub tabs_always_show: bool,
+    /// 标签上显示关闭按钮。默认关：一排 × 很吵，而中键、右键菜单、Ctrl+W 都能关，
+    /// 且少了这个位置标签能多显几个字。
+    pub tabs_show_close: bool,
     /// 标题栏：`integrated` = 无系统标题栏，菜单栏与窗口按钮合在一行（现代桌面应用的样子）；
     /// `system` = 系统标题栏。改动下次启动生效。
     pub titlebar: TitlebarMode,
@@ -188,6 +191,7 @@ impl Default for Config {
             show_fkey_bar: true,
             show_vbar: true,
             tabs_always_show: true,
+            tabs_show_close: false,
             titlebar: TitlebarMode::Integrated,
         }
     }

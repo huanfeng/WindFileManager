@@ -1559,9 +1559,7 @@ mod pure_tests {
 #[cfg(test)]
 mod key_tests {
     use super::*;
-    use crate::app::{AppCtx, InputKind, UiMsg};
-    use windfm_core::config::{Config, HotDirsConfig, KeymapConfig};
-    use windfm_core::Session;
+    use crate::app::{AppCtx, InputKind};
     use windui::core::DispatchResult;
     use windui::event::KeyEvent;
 
@@ -1572,30 +1570,7 @@ mod key_tests {
     }
 
     fn fixture(name: &str) -> Fx {
-        // 根目录下放 files/（被列的目录）与 cfg/（配置）：配置目录不能混进被列的目录
-        let root = std::env::temp_dir().join(format!("windfm-key-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let dir = root.join("files");
-        std::fs::create_dir_all(dir.join("sub")).unwrap();
-        std::fs::write(dir.join("a.txt"), b"a").unwrap();
-        std::fs::write(dir.join("b.txt"), b"b").unwrap();
-        let cfg_dir = root.join("cfg");
-        std::fs::create_dir_all(&cfg_dir).unwrap();
-        let mut session = Session::default();
-        session.panes[0].path = dir.clone();
-        session.panes[1].path = dir.clone();
-        // 通道只为拿到一个 Sender：这里没有事件循环，消息不会被消费
-        let mut win = windui::app::App::new("t", 300, 200);
-        let tx = win.channel::<UiMsg>(|_, _| {});
-        let app = AppCtx::new(
-            cfg_dir,
-            Config::default(),
-            KeymapConfig::default(),
-            HotDirsConfig::default(),
-            &session,
-            tx,
-        );
-        app.load_initial(0);
+        let (_root, dir, app) = crate::app::test_fixture::app_in_temp(&format!("key-{name}"));
         let body = Body::new(app.clone(), 0);
         Fx { dir, app, body }
     }

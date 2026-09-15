@@ -51,6 +51,7 @@ pub struct SettingsUi {
     show_fkey_bar: Signal<bool>,
     show_vbar: Signal<bool>,
     tabs_always_show: Signal<bool>,
+    tabs_show_close: Signal<bool>,
     titlebar: Signal<usize>,
 }
 
@@ -85,6 +86,7 @@ impl SettingsUi {
             show_fkey_bar: signal(true),
             show_vbar: signal(true),
             tabs_always_show: signal(true),
+            tabs_show_close: signal(false),
             titlebar: signal(0),
         }
     }
@@ -147,6 +149,7 @@ impl SettingsUi {
         self.show_fkey_bar.set(c.show_fkey_bar);
         self.show_vbar.set(c.show_vbar);
         self.tabs_always_show.set(c.tabs_always_show);
+        self.tabs_show_close.set(c.tabs_show_close);
         self.titlebar
             .set((c.titlebar == TitlebarMode::System) as usize);
         drop(c);
@@ -220,6 +223,7 @@ impl SettingsUi {
         cfg.show_fkey_bar = self.show_fkey_bar.get();
         cfg.show_vbar = self.show_vbar.get();
         cfg.tabs_always_show = self.tabs_always_show.get();
+        cfg.tabs_show_close = self.tabs_show_close.get();
         let old_titlebar = cfg.titlebar;
         cfg.titlebar = if self.titlebar.get() == 1 {
             TitlebarMode::System
@@ -447,6 +451,10 @@ fn settings_content(app: Rc<AppCtx>) -> Element {
         .child(Element::checkbox(
             "始终显示标签条（关掉则只有一个标签时隐藏）",
             s.tabs_always_show,
+        ))
+        .child(Element::checkbox(
+            "标签上显示关闭按钮（关掉后仍可中键 / 右键菜单 / Ctrl+W 关闭）",
+            s.tabs_show_close,
         ))
         .child(row(
             "标题栏",

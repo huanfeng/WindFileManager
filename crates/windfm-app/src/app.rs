@@ -245,6 +245,105 @@ impl PaneState {
 
 pub type PaneRef = Rc<RefCell<PaneState>>;
 
+/// 测试夹具：临时目录 + 真 VFS 的 `AppCtx`。放这里而不是各测试模块自己搭，
+/// 是因为构造它要凑齐配置、会话、通道三样，抄第二遍就会开始走样。
+#[cfg(test)]
+pub(crate) mod test_fixture {
+    use super::*;
+    use windfm_core::config::{Config, HotDirsConfig, KeymapConfig};
+
+    /// 返回 (根目录, 被列目录, app)。根目录下 `files/` 是被列的，`cfg/` 放配置——
+    /// 配置目录混进被列目录的话，条目里会凭空多一项。
+    pub(crate) fn app_in_temp(name: &str) -> (PathBuf, PathBuf, Rc<AppCtx>) {
+        let root = std::env::temp_dir().join(format!("windfm-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("files");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), b"a").unwrap();
+        std::fs::write(dir.join("b.txt"), b"b").unwrap();
+        let cfg_dir = root.join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let mut session = Session::default();
+        session.panes[0].path = dir.clone();
+        session.panes[1].path = dir.clone();
+        // 通道只为拿到一个 Sender：测试里没有事件循环，消息不会被消费
+        let mut win = windui::app::App::new("t", 300, 200);
+        let tx = win.channel::<UiMsg>(|_, _| {});
+        let app = AppCtx::new(
+            cfg_dir,
+            Config::default(),
+            KeymapConfig::default(),
+            HotDirsConfig::default(),
+            &session,
+            tx,
+        );
+        app.load_initial(0);
+        (root, dir, app)
+    }
+}
+
+#[cfg(test)]
+mod tab_tests {
+    use super::*;
+
+    /// 锁定的标签关不掉——锁定的用意正是"别把它弄丢"，而中键、右键菜单、Ctrl+W
+    /// 都通向 `close_tab`，任何一条都不该绕过它。
+    #[test]
+    fn 锁定的标签关不掉() {
+        let (root, dir, app) = test_fixture::app_in_temp("tab-lock");
+        app.new_tab(0, Some(dir.join("sub")));
+        assert_eq!(app.tab_count(0), 2);
+        assert!(app.toggle_tab_lock(0), "前置：当前标签已锁定");
+
+        assert_eq!(app.close_tab(0), CloseTab::Locked);
+        assert_eq!(app.tab_count(0), 2, "锁定的标签不该被关掉");
+
+        app.toggle_tab_lock(0);
+        assert_eq!(app.close_tab(0), CloseTab::Closed);
+        assert_eq!(app.tab_count(0), 1);
+        assert_eq!(app.close_tab(0), CloseTab::Last, "最后一个也不关");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// 「关闭其他标签」把锁定的留下：用户锁它就是为了它别被顺手关掉。
+    #[test]
+    fn 关闭其他标签时锁定的留下() {
+        let (root, dir, app) = test_fixture::app_in_temp("tab-others");
+        app.new_tab(0, Some(dir.join("sub")));
+        assert!(app.toggle_tab_lock(0), "第 2 个标签锁定");
+        app.new_tab(0, Some(dir.clone()));
+        app.new_tab(0, Some(dir.clone()));
+        assert_eq!(app.tab_count(0), 4);
+
+        // 当前在第 4 个（未锁）：关掉其他，留下它自己与那个锁定的
+        let closed = app.close_other_tabs(0);
+        assert_eq!(closed, 2, "两个未锁的被关掉");
+        assert_eq!(app.tab_count(0), 2);
+        assert_eq!(
+            app.tab_locked(0).iter().filter(|l| **l).count(),
+            1,
+            "锁定的那个还在"
+        );
+        let cur = app.cur_tab[0].get();
+        assert!(cur < app.tab_count(0), "当前下标不能越界");
+        assert!(!app.tab_locked(0)[cur], "当前仍是原来那个未锁的标签");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// 重开关闭的标签：没有可重开的时候不能假装成功（Ctrl+Shift+T 要据此置灰）。
+    #[test]
+    fn 有没有可重开的标签() {
+        let (root, dir, app) = test_fixture::app_in_temp("tab-reopen");
+        assert!(!app.has_closed_tabs(0));
+        app.new_tab(0, Some(dir.join("sub")));
+        app.close_tab(0);
+        assert!(app.has_closed_tabs(0), "关掉一个后应可重开");
+        assert!(app.reopen_tab(0));
+        assert!(!app.has_closed_tabs(0), "重开之后栈空了");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
 #[cfg(test)]
 mod quick_filter_tests {
     use super::*;
@@ -571,6 +670,16 @@ pub struct JobUi {
 pub struct Clipboard {
     pub paths: Vec<PathBuf>,
     pub cut: bool,
+}
+
+/// `close_tab` 的结果：用于给出准确的提示，而不是静默什么都不做。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseTab {
+    Closed,
+    /// 标签锁定，拒绝关闭。
+    Locked,
+    /// 只剩这一个了。
+    Last,
 }
 
 /// 标签条上的一项。
@@ -930,6 +1039,11 @@ impl AppCtx {
             .collect()
     }
 
+    /// 有没有可以重开的已关闭标签（Ctrl+Shift+T 置灰用）。
+    pub fn has_closed_tabs(&self, idx: usize) -> bool {
+        !self.closed_tabs[idx].borrow().is_empty()
+    }
+
     pub fn tab_count(&self, idx: usize) -> usize {
         self.tabs[idx].borrow().len()
     }
@@ -977,19 +1091,33 @@ impl AppCtx {
         self.new_tab(idx, None);
     }
 
-    /// 关掉除当前之外的全部标签。
-    pub fn close_other_tabs(self: &Rc<Self>, idx: usize) {
+    /// 关掉除当前之外的全部标签，锁定的留下。返回关掉了几个。
+    pub fn close_other_tabs(self: &Rc<Self>, idx: usize) -> usize {
         let cur = self.cur_tab[idx].get();
+        let mut closed = 0;
         {
             let mut slots = self.tabs[idx].borrow_mut();
             let keep = slots.remove(cur);
-            for st in slots.drain(..).flatten() {
-                self.remember_closed(idx, st.path);
+            let mut kept: Vec<Option<PaneState>> = Vec::new();
+            for st in slots.drain(..) {
+                match st {
+                    // 锁定的留下；当前标签的槽是 None，上面已经取走
+                    Some(st) if st.locked => kept.push(Some(st)),
+                    Some(st) => {
+                        self.remember_closed(idx, st.path);
+                        closed += 1;
+                    }
+                    None => {}
+                }
             }
-            slots.push(keep);
+            // 当前标签排在留下来的那些之后，位置不重要，但 cur_tab 要对得上
+            kept.push(keep);
+            *slots = kept;
         }
-        self.cur_tab[idx].set(0);
+        let n = self.tab_count(idx);
+        self.cur_tab[idx].set(n.saturating_sub(1));
         self.update_tab_labels(idx);
+        closed
     }
 
     /// 把第 `from` 个标签挪到第 `to` 个位置（拖拽换序）。当前标签跟着走。
@@ -1073,10 +1201,15 @@ impl AppCtx {
     }
 
     /// 关闭当前标签；只剩一个时不关。
-    pub fn close_tab(self: &Rc<Self>, idx: usize) {
+    /// 关闭当前标签。**锁定的标签关不掉**——锁定的用意正是"别把它弄丢"，
+    /// 而中键、右键菜单、Ctrl+W 都通向这里，任何一条都不该绕过它。
+    pub fn close_tab(self: &Rc<Self>, idx: usize) -> CloseTab {
         let n = self.tab_count(idx);
         if n <= 1 {
-            return;
+            return CloseTab::Last;
+        }
+        if self.pane(idx).borrow().locked {
+            return CloseTab::Locked;
         }
         let closing = self.pane(idx).borrow().path.clone();
         self.remember_closed(idx, closing);
@@ -1085,7 +1218,7 @@ impl AppCtx {
         self.switch_tab(idx, to);
         if self.cur_tab[idx].get() != to {
             // 没切成（槽位异常），不能再移除——否则 cur_tab 会越界
-            return;
+            return CloseTab::Last;
         }
         // 切走后原标签的状态已回到槽里，直接移除
         self.tabs[idx].borrow_mut().remove(cur);
@@ -1093,6 +1226,7 @@ impl AppCtx {
             self.cur_tab[idx].set(to - 1);
         }
         self.update_tab_labels(idx);
+        CloseTab::Closed
     }
 
     pub fn next_tab(self: &Rc<Self>, idx: usize, delta: isize) {

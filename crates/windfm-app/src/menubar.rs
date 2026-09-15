@@ -215,8 +215,6 @@ fn tools_menu(app: &Rc<AppCtx>) -> Vec<MenuItem> {
 /// 按模板现建菜单项：带当前绑定的快捷键，按状态置灰。
 fn build_menu(app: &Rc<AppCtx>, items: &[Option<Command>]) -> Vec<MenuItem> {
     let pane = app.active_pane();
-    let has_target = !app.pane(pane).borrow().target_paths().is_empty();
-    let clipboard_has = !app.clipboard.borrow().paths.is_empty();
     let km = app.keymap.borrow();
     items
         .iter()
@@ -235,19 +233,7 @@ fn build_menu(app: &Rc<AppCtx>, items: &[Option<Command>]) -> Vec<MenuItem> {
                 if let Some(k) = km.chords_of(cmd).first() {
                     mi = mi.shortcut(k.clone());
                 }
-                let enabled = match cmd {
-                    Command::Copy
-                    | Command::Move
-                    | Command::Rename
-                    | Command::Delete
-                    | Command::DeletePermanent
-                    | Command::ClipboardCopy
-                    | Command::ClipboardCut
-                    | Command::CopyNames
-                    | Command::CopyFullPaths => has_target,
-                    Command::ClipboardPaste => clipboard_has,
-                    _ => true,
-                };
+                let enabled = commands::is_enabled(app, cmd, pane);
                 let checked = match cmd {
                     Command::TabLock => app.pane(pane).borrow().locked,
                     Command::ToggleToolbar => app.config.borrow().show_toolbar,

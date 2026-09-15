@@ -166,7 +166,9 @@ fn pane_area(app: Rc<AppCtx>, idx: usize) -> Element {
     let panel = pane_column(app.clone(), idx)
         .visible_when(move || !(qv.get() && app_a.active.get() != idx));
     let preview = preview_column(app).visible_when(move || qv.get() && app_b.active.get() != idx);
-    Element::stack().fill().child(panel).child(preview)
+    // 只声明高度撑满：宽度交给调用处的权重。写 `fill()` 的话 width_match 会压过 weight，
+    // 这一栏占满整行，旁边的竖向快捷栏就浮在它上面（右侧还露出半条卡片边框）。
+    Element::stack().height_match().child(panel).child(preview)
 }
 
 fn preview_column(app: Rc<AppCtx>) -> Element {

@@ -5,7 +5,7 @@
 //! 底、图标着色也都由一处代码决定，两栏、明暗主题下观感一致。工具栏用 windui 的
 //! `icon_button`（每个按钮要独立的 tooltip，那是节点级能力），开关态靠重建。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use windui::core::{EventCtx, Widget};
@@ -61,24 +61,32 @@ pub fn toolbar(app: Rc<AppCtx>) -> Element {
 
 /// 双栏之间的竖向快捷栏：与顶部工具栏同一套项定义（`toolbar.toml` 的 `[[vertical]]`），
 /// 竖着排、只有图标。单栏模式、或设置里关掉时不显示。
+///
+/// 两侧各一条竖分隔线：右边本来就贴着分栏拖柄（看着像条线），左边不给就成了
+/// "左宽右窄"的错觉。给足一对，这一栏才读起来像夹在两栏之间的独立条。
 pub fn vbar(app: Rc<AppCtx>) -> Element {
     let items_sig = app.vbar;
     let single = app.single_layout;
     let app_v = app.clone();
     Element::col()
-        .width(34)
+        .width(VBAR_W)
         .height_match()
-        .padding_xy(1, 6)
+        .padding_xy(0, 4)
         .cross(Align::Center)
+        // 只画左边线：右边紧挨着的分栏拖柄本身就是一条同色细线（见 windui 的
+        // SplitHandle），再画一条就成了相距 3px 的双线——那正是这一栏此前看着
+        // "左右不对称"的由来。左一条 + 拖柄那条，恰好一边一条。
+        .border_role(Role::Divider, 1)
+        .border_edges(Edges::LEFT)
         .visible_when(move || !single.get() && app_v.config.borrow().show_vbar)
         .child(
             Element::host_signal(
                 items_sig,
                 move |items: Vec<windfm_core::config::ToolbarItem>| {
-                    let mut col = Element::col().width_match().spacing(2).cross(Align::Center);
+                    let mut col = Element::col().width_match().spacing(1).cross(Align::Center);
                     for it in items {
                         col = col.child(match it.kind.as_str() {
-                            "separator" => Element::divider().height(1).width(18).margin_xy(0, 4),
+                            "separator" => Element::divider().height(1).width(16).margin_xy(0, 3),
                             "spacer" => Element::flex_spacer(),
                             _ => toolbar_item(&app, &it),
                         });
@@ -89,6 +97,9 @@ pub fn vbar(app: Rc<AppCtx>) -> Element {
             .weight(1.0),
         )
 }
+
+/// 竖栏宽度。图标按钮 32 宽，两侧各留 1 给边线。
+const VBAR_W: i32 = 34;
 
 /// 命令的提示：名字 + 快捷键。
 fn cmd_tip(app: &AppCtx, cmd: Command, label: &str) -> String {
@@ -125,6 +136,10 @@ fn text_button(label: &str, tip: &str) -> Element {
 
 /// 图标按钮：30×30 圆角，hover 淡底；开关态开着时图标与淡底用强调色。
 fn icon_button(icon: &str, tip: &str, on: Option<bool>) -> Option<Element> {
+    icon_button_impl(icon, tip, on)
+}
+
+fn icon_button_impl(icon: &str, tip: &str, on: Option<bool>) -> Option<Element> {
     let th = windui::theme::current();
     let pal = &th.palette;
     let color = if on == Some(true) {
@@ -199,10 +214,16 @@ fn toolbar_item(app: &Rc<AppCtx>, it: &windfm_core::config::ToolbarItem) -> Elem
                     commands::dispatch(&app2, ctx, cmd, pane);
                 };
                 let on = toggle_state(app, cmd);
+                // 每帧求值：此刻做不了的命令（无历史可退、根目录没有上级、没选中文件）
+                // 置灰。用 enabled_when 而不是重建工具栏，导航一次就不必重搭整条栏。
+                let app_en = app.clone();
+                let enabled = move || commands::is_enabled(&app_en, cmd, app_en.active_pane());
                 match icon_name(&it.icon, Some(&it.id)) {
                     Some(icon) => match icon_button(icon, &tip, on) {
-                        Some(b) => b.on_click(run),
-                        None => text_button(&it.label, &tip).on_click(run),
+                        Some(b) => b.on_click(run).enabled_when(enabled),
+                        None => text_button(&it.label, &tip)
+                            .on_click(run)
+                            .enabled_when(enabled),
                     },
                     None => {
                         let label = if it.label.is_empty() {
@@ -210,7 +231,7 @@ fn toolbar_item(app: &Rc<AppCtx>, it: &windfm_core::config::ToolbarItem) -> Elem
                         } else {
                             it.label.as_str()
                         };
-                        text_button(label, &tip).on_click(run)
+                        text_button(label, &tip).on_click(run).enabled_when(enabled)
                     }
                 }
             }
@@ -554,6 +575,9 @@ const TAB_CLOSE: i32 = 16;
 const TAB_LOCK: i32 = 12;
 const TAB_FONT: f32 = 12.5;
 const TAB_MAX_W: i32 = 180;
+/// 压缩的下限：再挤也要看得见几个字，否则一排缝隙式的标签谁也认不出来。
+/// 到这个宽度还放不下就改为滚动 + 右侧的标签列表钮。
+const TAB_MIN_W: i32 = 72;
 /// 按下后移动超过这么多像素才算拖拽换序。
 const TAB_DRAG_THRESHOLD: i32 = 6;
 
@@ -562,6 +586,8 @@ enum TabHit {
     Tab(usize),
     Close(usize),
     New,
+    /// 右侧的"全部标签"下拉：标签多到放不下时才出现。
+    List,
 }
 
 pub struct TabStrip {
@@ -573,6 +599,8 @@ pub struct TabStrip {
     press_x: i32,
     /// 正在拖拽换序的标签下标（随换序更新）。
     dragging: Option<usize>,
+    /// 首个可见标签的下标（标签多到放不下时才非 0）。paint 里按活动标签调整。
+    scroll: Cell<usize>,
     hits: RefCell<Vec<(Rect, TabHit)>>,
 }
 
@@ -585,6 +613,7 @@ impl TabStrip {
             pressed: None,
             press_x: 0,
             dragging: None,
+            scroll: Cell::new(0),
             hits: RefCell::new(Vec::new()),
         }
     }
@@ -626,6 +655,61 @@ impl TabStrip {
                 self.dragging = Some(to);
             }
         }
+    }
+
+    /// 关闭当前标签并在拒绝时说明原因——静默不动会让人以为点漏了。
+    fn close_current(&self, ctx: &mut EventCtx) {
+        match self.app.close_tab(self.pane) {
+            crate::app::CloseTab::Closed => {}
+            crate::app::CloseTab::Locked => ctx.toast("标签已锁定，先解锁再关闭"),
+            crate::app::CloseTab::Last => ctx.toast("只剩一个标签了"),
+        }
+    }
+
+    /// 全部标签的列表菜单：标签多到放不下时的主要导航方式（右侧 ▾ 钮、标签条空白处
+    /// 右键都到这里）。当前标签打勾，锁定的标注一下。
+    fn tab_list_menu(&self, ctx: &mut EventCtx, pos: Point) {
+        use windui::event::MenuItem;
+        let idx = self.pane;
+        let app = &self.app;
+        app.active.set(idx);
+        let cur = app.cur_tab[idx].get();
+        let locked = app.tab_locked(idx);
+        let mut items: Vec<MenuItem> = app
+            .tab_paths(idx)
+            .into_iter()
+            .enumerate()
+            .map(|(k, path)| {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                let label = if locked.get(k).copied().unwrap_or(false) {
+                    format!("{name}  🔒")
+                } else {
+                    name
+                };
+                let app2 = app.clone();
+                MenuItem::run(
+                    label,
+                    move |_ctx| {
+                        app2.switch_tab(idx, k);
+                    },
+                    false,
+                )
+                .check(k == cur)
+            })
+            .collect();
+        items.push(MenuItem::separator());
+        let app_new = app.clone();
+        items.push(MenuItem::run(
+            "新建标签",
+            move |ctx| {
+                commands::dispatch(&app_new, ctx, Command::TabNew, idx);
+            },
+            false,
+        ));
+        ctx.show_context_menu(pos, items);
     }
 
     /// 标签右键菜单：新建 / 复制 / 锁定 / 关闭 / 关闭其他 / 在另一栏打开。
@@ -705,31 +789,69 @@ impl Widget for TabStrip {
         bold.weight = 600;
         let y = bounds.y + (TS_H - TAB_H) / 2;
         let new_r = Rect::new(bounds.right() - TAB_H, y, TAB_H, TAB_H);
-        let avail = new_r.x - bounds.x - TAB_GAP;
         let active_pane = self.app.active.get() == self.pane;
+        let want_close = self.app.config.borrow().tabs_show_close;
 
-        // 每个标签：[锁] 文字 + 内边距 + 关闭钮位（活动或悬停时才画，但宽度恒占，标签不抖）
-        let widths: Vec<i32> = labels
+        // 每个标签：[锁] 文字 + 内边距 + 关闭钮位（配置开了才留）
+        let ideal: Vec<i32> = labels
             .iter()
             .map(|l| {
                 let style = if l.active { &bold } else { &ts };
                 let lock_w = if l.locked { TAB_LOCK + 4 } else { 0 };
-                (canvas.measure_text(&l.title, style).w + TAB_PAD * 2 + TAB_CLOSE + 4 + lock_w)
+                let close_w = if want_close { TAB_CLOSE + 4 } else { 0 };
+                (canvas.measure_text(&l.title, style).w + TAB_PAD * 2 + close_w + lock_w)
                     .min(TAB_MAX_W)
             })
             .collect();
-        let total: i32 = widths.iter().map(|w| w + TAB_GAP).sum();
-        // 放不下就等比压缩到可用宽
-        let scale = if total > avail && total > 0 {
-            avail as f32 / total as f32
+        let want: i32 = ideal.iter().map(|w| w + TAB_GAP).sum();
+        // 放不下时右侧让出一个"全部标签"下拉钮
+        let full_avail = (new_r.x - TAB_GAP - bounds.x).max(0);
+        let overflow = want > full_avail;
+        let avail = if overflow {
+            (full_avail - TAB_H).max(0)
+        } else {
+            full_avail
+        };
+        // 等比压缩，但不低于 TAB_MIN_W：挤成一条缝的标签认不出是哪个目录，
+        // 不如少显几个、余下的走下拉列表。短标题不拉宽（下界取它自己的宽）。
+        let scale = if want > avail && want > 0 {
+            avail as f32 / want as f32
         } else {
             1.0
         };
+        let widths: Vec<i32> = ideal
+            .iter()
+            .map(|w| (((*w as f32) * scale) as i32).clamp(TAB_MIN_W.min(*w), *w))
+            .collect();
 
-        let mut hits = Vec::with_capacity(labels.len() * 2 + 1);
+        // 压到下限仍放不下 → 横向滚动，并保证活动标签始终露出来
+        let need: i32 = widths.iter().map(|w| w + TAB_GAP).sum();
+        let mut first = 0usize;
+        if need > avail {
+            first = self.scroll.get().min(labels.len().saturating_sub(1));
+            if let Some(act) = labels.iter().position(|l| l.active) {
+                if act < first {
+                    first = act;
+                }
+                while first < act {
+                    let used: i32 = widths[first..=act].iter().map(|w| w + TAB_GAP).sum();
+                    if used <= avail {
+                        break;
+                    }
+                    first += 1;
+                }
+            }
+        }
+        self.scroll.set(first);
+
+        let mut hits = Vec::with_capacity(labels.len() * 2 + 2);
         let mut x = bounds.x;
-        for (i, l) in labels.iter().enumerate() {
-            let w = ((widths[i] as f32) * scale) as i32;
+        for (i, l) in labels.iter().enumerate().skip(first) {
+            let w = widths[i];
+            // 放不下就停（至少画一个，否则窄窗口下标签条会整条空掉）
+            if i > first && x + w > bounds.x + avail {
+                break;
+            }
             let r = Rect::new(x, y, w, TAB_H);
             let hit = TabHit::Tab(i);
             let hovered = matches!(self.hover, Some(TabHit::Tab(k) | TabHit::Close(k)) if k == i);
@@ -756,7 +878,8 @@ impl Widget for TabStrip {
             } else if hovered {
                 chip_bg(canvas, r, pal.text.scale_alpha(HOVER_A), 6.0);
             }
-            let show_close = l.active || hovered;
+            // 关闭钮：配置开了才画，且只在活动 / 悬停的标签上（锁定的不给——它关不掉）
+            let show_close = want_close && (l.active || hovered) && !l.locked;
             let mut tx = x + TAB_PAD;
             if l.locked {
                 draw_icon(
@@ -808,6 +931,24 @@ impl Widget for TabStrip {
             }
             hits.push((r, hit));
             x += w + TAB_GAP;
+        }
+        // 全部标签下拉（放不下时才有）：标签多到一屏排不下时，这是找到某个标签的正路
+        if overflow {
+            let list_r = Rect::new(new_r.x - TAB_H, y, TAB_H, TAB_H);
+            if self.pressed == Some(TabHit::List) {
+                chip_bg(canvas, list_r, pal.text.scale_alpha(PRESS_A), 6.0);
+            } else if self.hover == Some(TabHit::List) {
+                chip_bg(canvas, list_r, pal.text.scale_alpha(HOVER_A), 6.0);
+            }
+            draw_icon(
+                canvas,
+                "chevron-down",
+                pal.text_muted,
+                list_r.x + (TAB_H - 14) / 2,
+                list_r.y + (TAB_H - 14) / 2,
+                14,
+            );
+            hits.push((list_r, TabHit::List));
         }
         // 新建标签
         let nh = self.hover == Some(TabHit::New);
@@ -863,9 +1004,23 @@ impl Widget for TabStrip {
                 true
             }
             PointerKind::Down if p.button == MouseButton::Right => {
-                if let Some(TabHit::Tab(k) | TabHit::Close(k)) = self.hit_at(p.pos) {
-                    self.context_menu(ctx, k, p.pos);
+                match self.hit_at(p.pos) {
+                    Some(TabHit::Tab(k) | TabHit::Close(k)) => self.context_menu(ctx, k, p.pos),
+                    // 空白处右键 = 全部标签列表：标签一多，这是最快的切换方式
+                    _ => self.tab_list_menu(ctx, p.pos),
                 }
+                true
+            }
+            // 空白处双击 = 复制当前标签（浏览器习惯：双击标签条空白开新页）
+            PointerKind::Down
+                if p.button == MouseButton::Left
+                    && p.click_count >= 2
+                    && self.hit_at(p.pos).is_none() =>
+            {
+                self.app.active.set(self.pane);
+                self.app.duplicate_tab(self.pane);
+                ctx.mark_layout_dirty();
+                ctx.mark_dirty_all();
                 true
             }
             PointerKind::Down
@@ -897,14 +1052,15 @@ impl Widget for TabStrip {
                     // 中键点标签 = 关闭它（浏览器习惯）
                     Some(TabHit::Tab(k)) if p.button == MouseButton::Middle => {
                         self.app.switch_tab(idx, k);
-                        self.app.close_tab(idx);
+                        self.close_current(ctx);
                     }
                     Some(TabHit::Tab(k)) => self.app.switch_tab(idx, k),
                     Some(TabHit::Close(k)) => {
                         self.app.switch_tab(idx, k);
-                        self.app.close_tab(idx);
+                        self.close_current(ctx);
                     }
                     Some(TabHit::New) => self.app.new_tab(idx, None),
+                    Some(TabHit::List) => self.tab_list_menu(ctx, p.pos),
                     None => {}
                 }
                 ctx.mark_dirty_all();
