@@ -29,6 +29,7 @@ pub struct SettingsUi {
     dirs_first: Signal<bool>,
     confirm_delete: Signal<bool>,
     confirm_copy: Signal<bool>,
+    quick_filter: Signal<bool>,
     unpack_separate: Signal<bool>,
     right_delay: Signal<String>,
     date_format: Signal<String>,
@@ -62,6 +63,7 @@ impl SettingsUi {
             dirs_first: signal(true),
             confirm_delete: signal(true),
             confirm_copy: signal(true),
+            quick_filter: signal(false),
             unpack_separate: signal(true),
             right_delay: signal(String::new()),
             date_format: signal(String::new()),
@@ -93,6 +95,7 @@ impl SettingsUi {
         self.ctx_menu
             .set(c.context_menu.eq_ignore_ascii_case("windfm") as usize);
         self.show_hidden.set(c.show_hidden);
+        self.quick_filter.set(c.quick_search_filter);
         self.dirs_first.set(c.dirs_first);
         self.confirm_delete.set(c.confirm_delete);
         self.confirm_copy.set(c.confirm_copy);
@@ -179,6 +182,7 @@ impl SettingsUi {
         cfg.dirs_first = self.dirs_first.get();
         cfg.confirm_delete = self.confirm_delete.get();
         cfg.confirm_copy = self.confirm_copy.get();
+        cfg.quick_search_filter = self.quick_filter.get();
         cfg.unpack_separate_subdirs = self.unpack_separate.get();
         if let Ok(ms) = self.right_delay.get().trim().parse::<u64>() {
             cfg.right_menu_delay_ms = ms;
@@ -367,6 +371,10 @@ fn settings_content(app: Rc<AppCtx>) -> Element {
         .child(Element::checkbox("目录始终排在文件前", s.dirs_first))
         .child(Element::checkbox("删除前确认", s.confirm_delete))
         .child(Element::checkbox("复制 / 移动前确认目标", s.confirm_copy))
+        .child(Element::checkbox(
+            "面板上打字即过滤列表（不勾选则跳到匹配项；Ctrl+S 随时切换）",
+            s.quick_filter,
+        ))
         .child(Element::checkbox(
             "一次解多个压缩包时各建子目录",
             s.unpack_separate,

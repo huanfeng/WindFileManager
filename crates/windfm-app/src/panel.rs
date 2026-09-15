@@ -598,8 +598,18 @@ impl Body {
         ctx.mark_dirty();
     }
 
-    /// 快速搜索：从光标之后找第一个以前缀开头的条目（不区分大小写），找不到再从头找。
+    /// 快速搜索：过滤态下按词重筛列表；否则从光标之后找第一个以前缀开头的条目
+    /// （不区分大小写），找不到再从头找。
     fn quick_jump(&mut self, ctx: &mut EventCtx) {
+        if self.app.pane(self.pane).borrow().filtering {
+            self.app.pane(self.pane).borrow_mut().rebuild_visible();
+            self.app.update_status(self.pane);
+            self.scroll_to_cursor(ctx);
+            // 行数变了，正文高度要重算
+            ctx.mark_layout_dirty();
+            ctx.mark_dirty();
+            return;
+        }
         let hit = {
             let p = self.app.pane(self.pane).borrow();
             let q = p.quick_search.to_lowercase();
@@ -1134,18 +1144,29 @@ impl Body {
         // 快速搜索：裸字符累积
         if let Key::Char(c) = ev.key {
             if plain && !c.is_control() {
-                self.app.pane(self.pane).borrow_mut().quick_search.push(c);
+                {
+                    let mut p = self.app.pane(self.pane).borrow_mut();
+                    if self.app.config.borrow().quick_search_filter {
+                        p.begin_filter();
+                    }
+                    p.quick_search.push(c);
+                }
                 self.quick_jump(ctx);
                 return true;
             }
         }
-        let qs_active = !self.app.pane(self.pane).borrow().quick_search.is_empty();
+        let qs_active = {
+            let p = self.app.pane(self.pane).borrow();
+            p.filtering || !p.quick_search.is_empty()
+        };
         match ev.key {
             // 面板上的 Escape 永远被消费：不消费会触发宿主的"关窗兜底"。
             Key::Escape => {
                 if qs_active {
-                    self.app.pane(self.pane).borrow_mut().quick_search.clear();
+                    self.app.pane(self.pane).borrow_mut().clear_quick_search();
                     self.app.update_status(self.pane);
+                    self.scroll_to_cursor(ctx);
+                    ctx.mark_layout_dirty();
                     ctx.mark_dirty();
                 }
                 return true;

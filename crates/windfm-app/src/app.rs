@@ -60,8 +60,12 @@ pub struct PaneState {
     pub sort: SortSpec,
     pub columns: Vec<Column>,
     pub history: History,
-    /// 快速搜索：面板上直接打字累积的前缀。
+    /// 快速搜索：面板上直接打字累积的前缀 / 过滤词。
     pub quick_search: String,
+    /// 快速搜索当前是"过滤列表"（`entries` 是子集）而不是"跳到匹配项"。
+    pub filtering: bool,
+    /// 过滤期间的完整目录列表；不过滤时为空（`entries` 就是全量，不多存一份）。
+    pub all_entries: Vec<Entry>,
     /// 代际号：每次发起读目录 +1，旧结果回来时按它丢弃。
     pub gen: u64,
     pub loading: bool,
@@ -89,6 +93,8 @@ impl PaneState {
             columns,
             history: History::default(),
             quick_search: String::new(),
+            filtering: false,
+            all_entries: Vec::new(),
             gen: 0,
             loading: false,
             error: None,
@@ -128,9 +134,214 @@ impl PaneState {
             false
         }
     }
+
+    // ---- 快速过滤 ----
+
+    /// 目录的完整列表：过滤期间在 `all_entries`，否则就是 `entries`。
+    pub fn full_entries(&self) -> &[Entry] {
+        if self.filtering {
+            &self.all_entries
+        } else {
+            &self.entries
+        }
+    }
+
+    /// 读目录 / 刷新后换上新列表；过滤开着就按当前词重新筛。
+    pub fn set_listing(&mut self, entries: Vec<Entry>) {
+        if self.filtering {
+            self.all_entries = entries;
+            // 新列表就是新列表：旧显示列表上算出的目录容量不往里带（与不过滤时刷新一致）
+            self.rebuild_visible_inner(false);
+        } else {
+            self.entries = entries;
+        }
+    }
+
+    /// 标记集只留还存在的名字（按完整列表判断，别把被过滤掉的项的标记也丢了）。
+    pub fn retain_marks(&mut self) {
+        let full = if self.filtering {
+            std::mem::take(&mut self.all_entries)
+        } else {
+            std::mem::take(&mut self.entries)
+        };
+        self.sel.retain_existing(&full);
+        if self.filtering {
+            self.all_entries = full;
+        } else {
+            self.entries = full;
+        }
+    }
+
+    /// 进入过滤态（Ctrl+S，或配置为"打字即过滤"时的第一个字符）。已在过滤则不动。
+    pub fn begin_filter(&mut self) {
+        if self.filtering {
+            return;
+        }
+        self.filtering = true;
+        self.all_entries = std::mem::take(&mut self.entries);
+        self.rebuild_visible();
+    }
+
+    /// 退出快速搜索 / 过滤：清词，恢复全量列表，光标尽量停在原条目上。
+    pub fn clear_quick_search(&mut self) {
+        self.quick_search.clear();
+        if self.filtering {
+            self.filtering = false;
+            let name = self.cursor_entry().map(|e| e.name.clone());
+            self.sync_sizes_back();
+            self.entries = std::mem::take(&mut self.all_entries);
+            match name {
+                Some(n) if self.cursor_to_name(&n) => {}
+                _ => self.sel.cursor = self.sel.cursor.min(self.entries.len().saturating_sub(1)),
+            }
+            self.ensure_visible = true;
+        }
+    }
+
+    /// 过滤态下按当前词重建显示列表（`..` 永远保留；不区分大小写的子串匹配）。
+    /// 光标跟着原条目走，它被筛掉了就落到第一个匹配项。
+    pub fn rebuild_visible(&mut self) {
+        self.rebuild_visible_inner(true);
+    }
+
+    fn rebuild_visible_inner(&mut self, sync_sizes: bool) {
+        debug_assert!(self.filtering);
+        let name = self.cursor_entry().map(|e| e.name.clone());
+        if sync_sizes {
+            self.sync_sizes_back();
+        }
+        let q = self.quick_search.to_lowercase();
+        self.entries = self
+            .all_entries
+            .iter()
+            .filter(|e| e.is_parent() || q.is_empty() || e.name.to_lowercase().contains(&q))
+            .cloned()
+            .collect();
+        let first_match = self
+            .entries
+            .iter()
+            .position(|e| !e.is_parent())
+            .unwrap_or(0);
+        match name {
+            Some(n) if !n.starts_with("..") && self.cursor_to_name(&n) => {}
+            _ => self.sel.cursor = first_match,
+        }
+        self.ensure_visible = true;
+    }
+
+    /// 显示列表上就地算出的目录容量同步回完整列表，免得一改过滤词就丢。
+    fn sync_sizes_back(&mut self) {
+        for e in self
+            .entries
+            .iter()
+            .filter(|e| e.is_dir_like() && e.size.is_some())
+        {
+            if let Some(a) = self.all_entries.iter_mut().find(|a| a.name == e.name) {
+                a.size = e.size;
+            }
+        }
+    }
 }
 
 pub type PaneRef = Rc<RefCell<PaneState>>;
+
+#[cfg(test)]
+mod quick_filter_tests {
+    use super::*;
+    use windfm_core::EntryKind;
+
+    fn file(name: &str) -> Entry {
+        Entry {
+            name: name.into(),
+            kind: EntryKind::File,
+            size: Some(1),
+            modified: None,
+            created: None,
+            attrs: Default::default(),
+        }
+    }
+    fn dir(name: &str) -> Entry {
+        Entry {
+            kind: EntryKind::Dir,
+            size: None,
+            ..file(name)
+        }
+    }
+    fn pane() -> PaneState {
+        let mut p = PaneState::new(PathBuf::from("C:/x"), SortSpec::default(), Vec::new());
+        p.set_listing(vec![
+            Entry::parent(),
+            dir("Docs"),
+            file("Report.txt"),
+            file("photo.jpg"),
+            file("notes.md"),
+        ]);
+        p
+    }
+
+    #[test]
+    fn 过滤只留含词的项_保留上级_退出恢复全量() {
+        let mut p = pane();
+        p.sel.cursor = 3; // photo.jpg
+        p.begin_filter();
+        p.quick_search.push_str("ot");
+        p.rebuild_visible();
+        let names: Vec<&str> = p.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["..", "photo.jpg", "notes.md"]);
+        assert_eq!(
+            p.cursor_entry().unwrap().name,
+            "photo.jpg",
+            "光标跟着原条目"
+        );
+        p.quick_search.push('e');
+        p.rebuild_visible();
+        assert_eq!(p.entries.len(), 2);
+        assert_eq!(
+            p.cursor_entry().unwrap().name,
+            "notes.md",
+            "原条目被筛掉落到第一个匹配"
+        );
+        p.clear_quick_search();
+        assert!(!p.filtering);
+        assert_eq!(p.entries.len(), 5);
+        assert!(p.all_entries.is_empty());
+        assert_eq!(p.cursor_entry().unwrap().name, "notes.md");
+    }
+
+    #[test]
+    fn 刷新时过滤保持_目录容量不丢() {
+        let mut p = pane();
+        p.begin_filter();
+        p.quick_search.push('d');
+        p.rebuild_visible();
+        p.entries
+            .iter_mut()
+            .find(|e| e.name == "Docs")
+            .unwrap()
+            .size = Some(42);
+        p.set_listing(vec![Entry::parent(), dir("Docs"), file("new.doc")]);
+        let names: Vec<&str> = p.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["..", "Docs", "new.doc"]);
+        p.quick_search.clear();
+        p.rebuild_visible();
+        assert_eq!(
+            p.entries.iter().find(|e| e.name == "Docs").unwrap().size,
+            None,
+            "刷新后的新列表不带旧容量（那是刷新语义），但过滤词变化不会自己丢"
+        );
+        p.entries
+            .iter_mut()
+            .find(|e| e.name == "Docs")
+            .unwrap()
+            .size = Some(7);
+        p.quick_search.push('d');
+        p.rebuild_visible();
+        assert_eq!(
+            p.entries.iter().find(|e| e.name == "Docs").unwrap().size,
+            Some(7)
+        );
+    }
+}
 
 /// 交给读目录线程的一次请求。
 struct LoadReq {
@@ -655,6 +866,9 @@ impl AppCtx {
         let name = p.cursor_entry().map(|e| e.name.clone());
         let sort = p.sort;
         sort_entries(&mut p.entries, &sort);
+        if p.filtering {
+            sort_entries(&mut p.all_entries, &sort);
+        }
         if let Some(n) = name {
             p.cursor_to_name(&n);
         }
@@ -674,7 +888,13 @@ impl AppCtx {
         if let Some((_, free)) = p.volume {
             s.push_str(&format!(" · 可用 {}", human_size(free)));
         }
-        if !p.quick_search.is_empty() {
+        if p.filtering {
+            let full = p.full_entries().iter().filter(|e| !e.is_parent()).count();
+            s.push_str(&format!(
+                "   过滤: {}  （{total} / {full}，Esc 退出）",
+                p.quick_search
+            ));
+        } else if !p.quick_search.is_empty() {
             s.push_str(&format!("   搜索: {}", p.quick_search));
         }
         if let Some(e) = &p.error {
@@ -1044,7 +1264,7 @@ impl AppCtx {
             let mut p = self.pane(idx).borrow_mut();
             match result {
                 Ok(entries) => {
-                    p.entries = entries;
+                    p.set_listing(entries);
                     p.error = None;
                     p.volume = windfm_shell::drives::volume_space(&path);
                 }
@@ -1078,11 +1298,13 @@ impl AppCtx {
                             p.error = None;
                             let changed = p.path != path;
                             p.path = path.clone();
-                            p.entries = entries;
+                            // 换了目录，上一个目录的过滤词 / 搜索前缀不带过去
+                            if changed {
+                                p.clear_quick_search();
+                            }
+                            p.set_listing(entries);
                             let pending = p.pending_cursor.take();
-                            let entries_snapshot = std::mem::take(&mut p.entries);
-                            p.sel.retain_existing(&entries_snapshot);
-                            p.entries = entries_snapshot;
+                            p.retain_marks();
                             match pending {
                                 Some(name) if p.cursor_to_name(&name) => {}
                                 // 进了别的目录又没指定停在谁上：光标回到第一项（`..`）。

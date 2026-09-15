@@ -87,6 +87,7 @@ commands! {
     InvertMark = "invert_mark", "反选", tc = "cm_ExchangeSelection";
     MarkSameExt = "mark_same_ext", "标记同扩展名", tc = "cm_SelectCurrentExtension";
     CalcAllSizes = "calc_all_sizes", "计算全部目录容量";
+    QuickFilter = "quick_filter", "快速过滤（打字筛当前列表）", tc = "cm_QuickSearch";
     // ---- 文件操作 ----
     Copy = "copy", "复制", tc = "cm_Copy";
     Move = "move", "移动", tc = "cm_RenMov";

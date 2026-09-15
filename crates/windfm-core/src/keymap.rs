@@ -174,6 +174,7 @@ impl Keymap {
             ("Ctrl+F4", Command::SortByExt),
             ("Ctrl+F6", Command::SortBySize),
             ("Ctrl+F5", Command::SortByDate),
+            ("Ctrl+S", Command::QuickFilter),
             ("Alt+F4", Command::Quit),
             ("F1", Command::Help),
             ("Ctrl+Shift+C", Command::CopyFullPaths),

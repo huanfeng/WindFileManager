@@ -68,6 +68,9 @@ pub struct HotDir {
 #[serde(default)]
 pub struct Config {
     pub selection_mode: SelectionMode,
+    /// 面板上直接打字：`true` 过滤列表（只留名字含输入的项，TC 的 QuickSearchAutoFilter），
+    /// `false` 跳到第一个以输入开头的项。Ctrl+S 可随时临时进入过滤。
+    pub quick_search_filter: bool,
     pub show_hidden: bool,
     pub dirs_first: bool,
     pub confirm_delete: bool,
@@ -156,6 +159,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             selection_mode: SelectionMode::Tc,
+            quick_search_filter: false,
             show_hidden: false,
             dirs_first: true,
             confirm_delete: true,
