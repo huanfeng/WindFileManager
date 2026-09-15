@@ -43,23 +43,26 @@ pub fn build(app: Rc<AppCtx>) -> Element {
         .fill()
         .cross(Align::Stretch)
         .child(
-            // 左栏 + 竖向快捷栏包成一个承载权重的容器：SplitHandle 按"两个加权子 + 一条
-            // 拖柄"反算比例，同一行里再插固定宽的节点会让拖柄跟不上指针（最多偏 31 px）
-            Element::row()
-                .cross(Align::Stretch)
+            pane_area(app.clone(), 0)
                 .weight_when(move || if single.get() { 1.0 } else { ratio.get() })
-                .child(
-                    pane_area(app.clone(), 0)
-                        .weight(1.0)
-                        .visible_when(move || !single.get() || app_l.active.get() == 0),
-                )
-                .child(chrome::vbar(app.clone())),
+                .visible_when(move || !single.get() || app_l.active.get() == 0),
         )
         .child(handle)
         .child(
-            pane_area(app.clone(), 1)
+            // 竖向快捷栏 + 右栏包成一个承载权重的容器，拖柄因此落在**竖栏左边**：
+            // 手要抓的是那条分界线，而它在视觉上就是竖栏的左沿。
+            //
+            // 包一层还有个硬理由：SplitHandle 按"两个加权子 + 一条拖柄"反算比例，
+            // 同一行里再插一个固定宽的节点会让拖柄跟不上指针（最多偏 31 px）。
+            Element::row()
+                .cross(Align::Stretch)
                 .weight_when(move || if single.get() { 1.0 } else { 1.0 - ratio.get() })
-                .visible_when(move || !single.get() || app_r.active.get() == 1),
+                .child(chrome::vbar(app.clone()))
+                .child(
+                    pane_area(app.clone(), 1)
+                        .weight(1.0)
+                        .visible_when(move || !single.get() || app_r.active.get() == 1),
+                ),
         );
     let _ = app_h;
 
@@ -175,6 +178,8 @@ fn pane_area(app: Rc<AppCtx>, idx: usize) -> Element {
 ///
 /// 输入框走 `host_signal` 整块重建而不是 `visible_when` 显隐——`autofocus` 只在节点
 /// **首次**进入焦点环那一帧兑现，靠显隐切换的话第二次唤起焦点不会自动落进去。
+/// 且必须用 `autofocus_take_select_all`：面板此刻正持有焦点，普通 `autofocus` 会对它
+/// 让位，表现为「地址栏光标在闪，打的字却进了面板的快速搜索」。
 fn address_bar(app: Rc<AppCtx>, idx: usize) -> Element {
     let editing = app.edit_path[idx];
     let app_in = app.clone();
@@ -186,9 +191,14 @@ fn address_bar(app: Rc<AppCtx>, idx: usize) -> Element {
             menubar::breadcrumb(app.clone(), idx)
                 .visible_when(move || editing.with(|v| v.is_empty())),
         )
-        .child(Element::host_signal(editing, move |_initial: String| {
-            path_input(app_in.clone(), idx)
-        }))
+        .child(
+            Element::host_signal(editing, move |_initial: String| {
+                path_input(app_in.clone(), idx)
+            })
+            // 不编辑时整层不可见：`host_signal` 的容器即使没有子节点也照样占位并
+            // 吃掉点击，压在面包屑上就成了「面包屑点不动、也点不出编辑框」。
+            .visible_when(move || editing.with(|v| !v.is_empty())),
+        )
 }
 
 fn path_input(app: Rc<AppCtx>, idx: usize) -> Element {
@@ -199,7 +209,7 @@ fn path_input(app: Rc<AppCtx>, idx: usize) -> Element {
         .width_match()
         .height(26)
         .margin_xy(4, 2)
-        .autofocus_select_all()
+        .autofocus_take_select_all()
         .on_submit(move |ctx| {
             let t = text.get();
             app_ok.end_inline_edit();
@@ -251,10 +261,12 @@ fn inline_rename_layer(app: Rc<AppCtx>, idx: usize) -> Element {
                 }
                 false
             });
-        // 与 F2 的老规矩一致：文件只选主名，目录与点开头的隐藏文件整名全选
+        // 与 F2 的老规矩一致：文件只选主名，目录与点开头的隐藏文件整名全选。
+        // `_take` 而不是普通 autofocus：唤出它的面板正持有焦点，让位的话就是
+        // 「输入框里有光标，字却打进了面板的快速搜索」。
         input = match stem {
-            Some(e) => input.autofocus().select_range(0, e),
-            None => input.autofocus_select_all(),
+            Some(e) => input.autofocus_take().select_range(0, e),
+            None => input.autofocus_take_select_all(),
         };
         Element::col()
             .width_match()

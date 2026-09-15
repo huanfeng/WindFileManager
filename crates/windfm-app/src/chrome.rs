@@ -62,44 +62,64 @@ pub fn toolbar(app: Rc<AppCtx>) -> Element {
 /// 双栏之间的竖向快捷栏：与顶部工具栏同一套项定义（`toolbar.toml` 的 `[[vertical]]`），
 /// 竖着排、只有图标。单栏模式、或设置里关掉时不显示。
 ///
-/// 两侧各一条竖分隔线：右边本来就贴着分栏拖柄（看着像条线），左边不给就成了
-/// "左宽右窄"的错觉。给足一对，这一栏才读起来像夹在两栏之间的独立条。
+/// 左边紧挨着分栏拖柄（拖动它调两栏比例），右边自己画一条线。图标在这两条线之间
+/// 居中——拖柄那条线落在本栏之外，故左侧留白要相应少几像素才看着对称。
 pub fn vbar(app: Rc<AppCtx>) -> Element {
     let items_sig = app.vbar;
     let single = app.single_layout;
     let app_v = app.clone();
-    Element::col()
+    Element::row()
         .width(VBAR_W)
         .height_match()
-        .padding_xy(0, 4)
-        .cross(Align::Center)
-        // 只画左边线：右边紧挨着的分栏拖柄本身就是一条同色细线（见 windui 的
-        // SplitHandle），再画一条就成了相距 3px 的双线——那正是这一栏此前看着
-        // "左右不对称"的由来。左一条 + 拖柄那条，恰好一边一条。
+        .cross(Align::Stretch)
+        // 只画右边线：左边紧挨着的分栏拖柄本身就是一条同色细线（windui 的 SplitHandle
+        // 静态画 1px 居中），再画一条就成了相距几像素的双线。右一条 + 拖柄那条，
+        // 恰好一边一条。
         .border_role(Role::Divider, 1)
-        .border_edges(Edges::LEFT)
+        .border_edges(Edges::RIGHT)
         .visible_when(move || !single.get() && app_v.config.borrow().show_vbar)
+        // 左边留白比右边少 VBAR_HANDLE_GAP：左侧那条线是拖柄画的，它落在本栏之外
+        // （拖柄 6px 宽、线在正中），少留这几像素，图标才在**两条看得见的线**之间居中。
+        .child(Element::leaf().width(VBAR_PAD_L).height(1))
         .child(
-            Element::host_signal(
-                items_sig,
-                move |items: Vec<windfm_core::config::ToolbarItem>| {
-                    let mut col = Element::col().width_match().spacing(1).cross(Align::Center);
-                    for it in items {
-                        col = col.child(match it.kind.as_str() {
-                            "separator" => Element::divider().height(1).width(16).margin_xy(0, 3),
-                            "spacer" => Element::flex_spacer(),
-                            _ => toolbar_item(&app, &it),
-                        });
-                    }
-                    col
-                },
-            )
-            .weight(1.0),
+            Element::col()
+                .width(VBAR_ICON)
+                .height_match()
+                .padding_xy(0, 4)
+                .cross(Align::Center)
+                .child(
+                    Element::host_signal(
+                        items_sig,
+                        move |items: Vec<windfm_core::config::ToolbarItem>| {
+                            let mut col =
+                                Element::col().width_match().spacing(1).cross(Align::Center);
+                            for it in items {
+                                col = col.child(match it.kind.as_str() {
+                                    "separator" => {
+                                        Element::divider().height(1).width(16).margin_xy(0, 3)
+                                    }
+                                    "spacer" => Element::flex_spacer(),
+                                    _ => toolbar_item(&app, &it),
+                                });
+                            }
+                            col
+                        },
+                    )
+                    .weight(1.0),
+                ),
         )
 }
 
-/// 竖栏宽度。图标按钮 32 宽，两侧各留 1 给边线。
-const VBAR_W: i32 = 34;
+/// 图标按钮的宽度（`icon_button` 里写死的 32）。
+const VBAR_ICON: i32 = 32;
+/// 分栏拖柄的线到竖栏左沿的距离：拖柄 6px 宽、线画在正中，故为 3。
+const VBAR_HANDLE_GAP: i32 = 3;
+/// 竖栏图标左边的留白。右边的留白是 `VBAR_W - VBAR_PAD_L - VBAR_ICON`，
+/// 两者相差 `VBAR_HANDLE_GAP`——差出来的那几像素由拖柄那条线补上，图标于是在
+/// 左右**两条看得见的线**之间居中。
+const VBAR_PAD_L: i32 = 2;
+/// 竖栏总宽（不含右边线，边框不参与布局）。
+const VBAR_W: i32 = VBAR_PAD_L + VBAR_ICON + VBAR_PAD_L + VBAR_HANDLE_GAP;
 
 /// 命令的提示：名字 + 快捷键。
 fn cmd_tip(app: &AppCtx, cmd: Command, label: &str) -> String {
