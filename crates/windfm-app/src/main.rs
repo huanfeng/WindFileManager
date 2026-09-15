@@ -82,6 +82,7 @@ fn main() {
         win = win.frameless();
     }
     let theme_handle = win.theme_handle();
+    preview::register_image_decoders();
 
     // 通道回调要用 AppCtx，AppCtx 又要通道的 Sender：先开通道，回调从槽里取。
     let slot: Rc<RefCell<Option<Rc<AppCtx>>>> = Rc::new(RefCell::new(None));

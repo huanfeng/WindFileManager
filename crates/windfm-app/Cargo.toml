@@ -22,3 +22,5 @@ log = "0.4"
 chrono.workspace = true
 # 目录监视自动刷新。
 notify = "8"
+# 快速预览的图片解码（preview.rs 注册进 windui 的解码器注册表）。
+image.workspace = true

@@ -24,6 +24,9 @@ chrono = "0.4"
 trash = "5"
 # 平台 API 绑定与 windui 同版本，同样是为了只编一份。
 windows = "0.62"
+# 预览用的位图解码器（windui 内置只有 PNG + SVG）。关掉默认 features，只开预览要认的
+# 格式，把 image 的解码器矩阵与 rayon 之类的重依赖挡在外面。
+image = { version = "0.25", default-features = false, features = ["jpeg", "gif", "bmp", "webp", "ico", "tiff", "png"] }
 
 [profile.dev]
 # 文件面板逐行自绘，debug 构建也要能流畅滚动（参照 wind-setting）。
