@@ -5,8 +5,16 @@
 //!   删除、重命名、覆盖这些"改旧条目"的操作靠**整包重写**——原样搬运压缩数据、跳过或改名
 //!   要动的条目、写到临时文件再替换。每次重写都是 O(包大小)，大包里逐个删文件会慢，
 //!   这是 zip 格式的限制，不是 bug。
-//! - **tar / tar.gz / tgz**：只读。tar 没有中央目录，索引一次要顺序扫完整个流，读一个条目
-//!   也得从头解压到它为止——够面板浏览、预览与复制出来。
+//! - **tar 家族**（tar / tar.gz / tar.bz2 / tar.xz / tar.zst 及 tgz / tbz2 / txz / tzst）：
+//!   只读。tar 没有中央目录，索引一次要顺序扫完整个流，读一个条目也得从头解压到它为止——
+//!   够面板浏览、预览与复制出来。各压缩变体只是换一层解压流，tar 那一层是同一份代码。
+//! - **7z**：只读。用纯 Rust 的 `sevenz-rust2`，编译期只开实际会遇到的解码器。
+//!   写入要重排块与重压，先不做。
+//! - **rar**：只读，且在 `rar` feature 之后（默认开）。关掉它 `.rar` 就不再当目录看待，
+//!   退回普通文件。
+//!
+//!   **许可证**：rar 走上游 unrar 源码，其许可证明确禁止"用这些代码反推 rar 压缩算法"，
+//!   因此本模块永远不会提供创建 / 写入 rar 的能力，只解不压。
 //!
 //! 索引按文件的 (修改时间, 大小) 缓存，包一变就重读。读取条目整体解压进内存。
 
@@ -29,12 +37,26 @@ pub enum Format {
     Zip,
     Tar,
     TarGz,
+    TarBz2,
+    TarXz,
+    TarZst,
+    SevenZ,
+    /// 只在 `rar` feature 开启时会被 [`archive_format`] 认出来。
+    Rar,
 }
 
 impl Format {
-    /// 能否往里写（追加 / 删除 / 重命名）。
+    /// 能否往里写（追加 / 删除 / 重命名）。只有 zip。
     pub fn writable(self) -> bool {
         matches!(self, Format::Zip)
+    }
+
+    /// 是不是"外面套一层压缩的 tar"——这些格式共用同一条索引与读取路径。
+    fn is_tar(self) -> bool {
+        matches!(
+            self,
+            Format::Tar | Format::TarGz | Format::TarBz2 | Format::TarXz | Format::TarZst
+        )
     }
 
     pub fn label(self) -> &'static str {
@@ -42,20 +64,44 @@ impl Format {
             Format::Zip => "zip",
             Format::Tar => "tar",
             Format::TarGz => "tar.gz",
+            Format::TarBz2 => "tar.bz2",
+            Format::TarXz => "tar.xz",
+            Format::TarZst => "tar.zst",
+            Format::SevenZ => "7z",
+            Format::Rar => "rar",
         }
     }
 }
 
+/// tar 的"双扩展名"与它们的单字母简写。放一张表而不是逐个 if，是为了让加格式只动一行。
+const TAR_SUFFIXES: &[(&str, Format)] = &[
+    (".tar.gz", Format::TarGz),
+    (".tgz", Format::TarGz),
+    (".tar.bz2", Format::TarBz2),
+    (".tbz2", Format::TarBz2),
+    (".tbz", Format::TarBz2),
+    (".tar.xz", Format::TarXz),
+    (".txz", Format::TarXz),
+    (".tar.zst", Format::TarZst),
+    (".tzst", Format::TarZst),
+    (".tar", Format::Tar),
+];
+
 /// 按文件名判断压缩包格式；不是可进入的压缩包返回 `None`。
 pub fn archive_format(name: &str) -> Option<Format> {
     let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-        return Some(Format::TarGz);
-    }
-    if lower.ends_with(".tar") {
-        return Some(Format::Tar);
+    // 先匹配 tar 家族：`.tar.gz` 比 `.gz` 长，必须在单扩展名之前判，否则会被切成 `gz`。
+    if let Some(&(_, fmt)) = TAR_SUFFIXES.iter().find(|(suf, _)| lower.ends_with(suf)) {
+        return Some(fmt);
     }
     let ext = windfm_core::entry::split_ext(name).1.to_ascii_lowercase();
+    // 关掉 rar feature 时 `.rar` 不认，面板里就是个普通文件，而不是"进得去但一进就报错"。
+    if cfg!(feature = "rar") && ext == "rar" {
+        return Some(Format::Rar);
+    }
+    if ext == "7z" {
+        return Some(Format::SevenZ);
+    }
     matches!(
         ext.as_str(),
         "zip" | "jar" | "war" | "ear" | "apk" | "ipa" | "nupkg" | "epub" | "xpi" | "whl" | "vsix"
@@ -256,12 +302,156 @@ fn zip_options(modified: Option<SystemTime>, size_hint: Option<u64>) -> SimpleFi
 
 // ---------- 读取 ----------
 
+/// zstd 的 `.zst` 允许把多个帧首尾相接，`tar | zstd` 分批写就会这样。ruzstd 的
+/// `StreamingDecoder` 解完一帧就报 EOF，直接用会把后半个 tar 当成"文件到此为止"，
+/// 表现是列表少一半条目而**不报错**——所以这里在帧边界上自己续下一帧。
+struct ZstdFrames<R: Read> {
+    /// 解完一帧后先取回底层 reader，再试着开下一帧；开不出来（真 EOF）就置空。
+    inner: Option<ruzstd::decoding::StreamingDecoder<R, ruzstd::decoding::FrameDecoder>>,
+}
+
+impl<R: Read> ZstdFrames<R> {
+    fn new(source: R) -> io::Result<Self> {
+        let inner = ruzstd::decoding::StreamingDecoder::new(source).map_err(io::Error::other)?;
+        Ok(Self { inner: Some(inner) })
+    }
+}
+
+impl<R: Read> Read for ZstdFrames<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let Some(dec) = self.inner.as_mut() else {
+                return Ok(0);
+            };
+            let n = dec.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            // 本帧读完：拿回底层流试下一帧，开不出来就是整个文件到头了。
+            let source = self.inner.take().expect("上面刚判过非空").into_inner();
+            self.inner = ruzstd::decoding::StreamingDecoder::new(source).ok();
+            if self.inner.is_none() {
+                return Ok(0);
+            }
+        }
+    }
+}
+
 fn tar_reader(archive: &Path, fmt: Format) -> io::Result<Box<dyn Read>> {
     let f = BufReader::new(File::open(archive)?);
     Ok(match fmt {
+        Format::Tar => Box::new(f),
+        // Multi* 变体认"多个压缩流首尾相接"，`cat a.gz b.gz` 与 pigz 分块都会产生这种流。
         Format::TarGz => Box::new(flate2::read::MultiGzDecoder::new(f)),
-        _ => Box::new(f),
+        Format::TarBz2 => Box::new(bzip2::read::MultiBzDecoder::new(f)),
+        // 第二个参数就是"允许多个 xz 流"。
+        Format::TarXz => Box::new(lzma_rust2::XzReader::new(f, true)),
+        Format::TarZst => Box::new(ZstdFrames::new(f)?),
+        other => return Err(io::Error::other(format!("{} 不是 tar 家族", other.label()))),
     })
+}
+
+fn sevenz_err(e: sevenz_rust2::Error) -> io::Error {
+    match e {
+        sevenz_rust2::Error::Io(e, _) => e,
+        other => io::Error::other(other.to_string()),
+    }
+}
+
+fn index_7z(archive: &Path, c: &mut Collector) -> io::Result<()> {
+    let reader = sevenz_rust2::ArchiveReader::open(archive, sevenz_rust2::Password::empty())
+        .map_err(sevenz_err)?;
+    for e in &reader.archive().files {
+        // 没有 has_stream 的空条目在 7z 里既可能是空文件也可能是目录，看 is_directory 就够。
+        let modified = e
+            .has_last_modified_date
+            .then(|| SystemTime::from(e.last_modified_date));
+        c.push(&e.name, e.is_directory, e.size, modified);
+    }
+    Ok(())
+}
+
+fn read_7z_entry(archive: &Path, rel: &str) -> io::Result<Vec<u8>> {
+    let mut reader = sevenz_rust2::ArchiveReader::open(archive, sevenz_rust2::Password::empty())
+        .map_err(sevenz_err)?;
+    // 条目名照 7z 原样存（Windows 下常带 `\`），得按规范化后的名字回查原名。
+    let raw = reader
+        .archive()
+        .files
+        .iter()
+        .find(|e| !e.is_directory && norm_name(&e.name) == rel)
+        .map(|e| e.name.clone())
+        .ok_or_else(|| not_found("包内没有该条目"))?;
+    reader.read_file(&raw).map_err(sevenz_err)
+}
+
+// ---------- rar（只读；许可证不允许拿它做压缩器） ----------
+
+/// DOS 时间戳（rar 与 zip 共用的那个 32 位格式）转本地时间。
+#[cfg(feature = "rar")]
+fn dos_time_to_system(dos: u32) -> Option<SystemTime> {
+    use chrono::{Local, NaiveDate, TimeZone};
+    let naive = NaiveDate::from_ymd_opt(
+        1980 + ((dos >> 25) & 0x7f) as i32,
+        (dos >> 21) & 0x0f,
+        (dos >> 16) & 0x1f,
+    )?
+    .and_hms_opt((dos >> 11) & 0x1f, (dos >> 5) & 0x3f, (dos & 0x1f) * 2)?;
+    Local
+        .from_local_datetime(&naive)
+        .single()
+        .map(SystemTime::from)
+}
+
+#[cfg(feature = "rar")]
+fn rar_err(e: unrar::error::UnrarError) -> io::Error {
+    io::Error::other(e.to_string())
+}
+
+#[cfg(feature = "rar")]
+fn index_rar(archive: &Path, c: &mut Collector) -> io::Result<()> {
+    let list = unrar::Archive::new(&archive)
+        .open_for_listing()
+        .map_err(rar_err)?;
+    for header in list {
+        let header = header.map_err(rar_err)?;
+        let is_dir = header.is_directory();
+        let name = header.filename.to_string_lossy().into_owned();
+        c.push(
+            &name,
+            is_dir,
+            if is_dir { 0 } else { header.unpacked_size },
+            dos_time_to_system(header.file_time),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "rar")]
+fn read_rar_entry(archive: &Path, rel: &str) -> io::Result<Vec<u8>> {
+    let mut cursor = unrar::Archive::new(&archive)
+        .open_for_processing()
+        .map_err(rar_err)?;
+    // rar 是流式的：只能从头一个个头部走过去，要么 read 要么 skip，没有随机访问。
+    while let Some(at_file) = cursor.read_header().map_err(rar_err)? {
+        let entry = at_file.entry();
+        let hit = !entry.is_directory() && norm_name(&entry.filename.to_string_lossy()) == rel;
+        if hit {
+            return at_file.read().map(|(data, _)| data).map_err(rar_err);
+        }
+        cursor = at_file.skip().map_err(rar_err)?;
+    }
+    Err(not_found("包内没有该条目"))
+}
+
+/// 关掉 `rar` feature 时的占位：正常路径进不来（[`archive_format`] 根本不认 `.rar`），
+/// 留着是为了让 `match` 不必到处加 cfg。
+#[cfg(not(feature = "rar"))]
+fn rar_disabled<T>() -> io::Result<T> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "本次构建未启用 rar 支持",
+    ))
 }
 
 fn index_zip(archive: &Path, c: &mut Collector) -> io::Result<()> {
@@ -278,6 +468,7 @@ fn index_zip(archive: &Path, c: &mut Collector) -> io::Result<()> {
 }
 
 fn index_tar(archive: &Path, fmt: Format, c: &mut Collector) -> io::Result<()> {
+    debug_assert!(fmt.is_tar());
     let mut ar = tar::Archive::new(tar_reader(archive, fmt)?);
     for entry in ar.entries()? {
         let entry = entry?;
@@ -431,7 +622,12 @@ impl ArchiveFs {
         let mut c = Collector::default();
         match fmt {
             Format::Zip => index_zip(archive, &mut c)?,
-            Format::Tar | Format::TarGz => index_tar(archive, fmt, &mut c)?,
+            Format::SevenZ => index_7z(archive, &mut c)?,
+            #[cfg(feature = "rar")]
+            Format::Rar => index_rar(archive, &mut c)?,
+            #[cfg(not(feature = "rar"))]
+            Format::Rar => rar_disabled()?,
+            _ => index_tar(archive, fmt, &mut c)?,
         }
         let idx = Arc::new(Index {
             entries: c.entries,
@@ -590,7 +786,12 @@ impl Vfs for ArchiveFs {
         let (archive, rel, fmt) = locate(path)?;
         let buf = match fmt {
             Format::Zip => read_zip_entry(&archive, &rel)?,
-            Format::Tar | Format::TarGz => read_tar_entry(&archive, fmt, &rel)?,
+            Format::SevenZ => read_7z_entry(&archive, &rel)?,
+            #[cfg(feature = "rar")]
+            Format::Rar => read_rar_entry(&archive, &rel)?,
+            #[cfg(not(feature = "rar"))]
+            Format::Rar => rar_disabled()?,
+            _ => read_tar_entry(&archive, fmt, &rel)?,
         };
         Ok(Box::new(io::Cursor::new(buf)))
     }
@@ -916,16 +1117,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    fn make_tar(dir: &Path, gz: bool) -> PathBuf {
-        let p = dir.join(if gz { "t.tar.gz" } else { "t.tar" });
+    /// tar 家族的样本：tar 那一层永远一样，只换外面那层压缩流。
+    fn make_tar(dir: &Path, fmt: Format) -> PathBuf {
+        let p = dir.join(format!("t.{}", fmt.label()));
         let f = File::create(&p).unwrap();
-        let sink: Box<dyn Write> = if gz {
-            Box::new(flate2::write::GzEncoder::new(
+        let sink: Box<dyn Write> = match fmt {
+            Format::Tar => Box::new(f),
+            Format::TarGz => Box::new(flate2::write::GzEncoder::new(
                 f,
                 flate2::Compression::fast(),
-            ))
-        } else {
-            Box::new(f)
+            )),
+            Format::TarBz2 => Box::new(bzip2::write::BzEncoder::new(f, bzip2::Compression::fast())),
+            Format::TarXz => Box::new(
+                lzma_rust2::XzWriter::new(f, lzma_rust2::XzOptions::with_preset(1)).unwrap(),
+            ),
+            // ruzstd 只有"整块压进 Vec"的编码入口，样本才几百字节，先攒后写就够。
+            Format::TarZst => Box::new(ZstdSink {
+                raw: Vec::new(),
+                out: Some(f),
+            }),
+            other => panic!("{other:?} 不是 tar 家族"),
         };
         let mut b = tar::Builder::new(sink);
         let mut h = tar::Header::new_gnu();
@@ -942,33 +1153,266 @@ mod tests {
         b.append_data(&mut h, "src/sub/x.rs", &b"x"[..]).unwrap();
         let mut sink = b.into_inner().unwrap();
         sink.flush().unwrap();
+        drop(sink);
         p
     }
 
+    /// 攒够再一次压完写盘。`flush` 就是收尾，因为 `tar::Builder` 结束时只会 flush。
+    struct ZstdSink {
+        raw: Vec<u8>,
+        out: Option<File>,
+    }
+
+    impl Write for ZstdSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.raw.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            let Some(mut f) = self.out.take() else {
+                return Ok(());
+            };
+            let packed = ruzstd::encoding::compress_to_vec(
+                &self.raw[..],
+                ruzstd::encoding::CompressionLevel::Fastest,
+            );
+            f.write_all(&packed)?;
+            f.flush()
+        }
+    }
+
+    /// 只读格式的写入必须是"明确拒绝"：Unsupported + 带格式名的中文说明，
+    /// 不能默默成功、也不能 panic。
+    fn assert_read_only(fs: &dyn Vfs, archive: &Path, label: &str) {
+        let err = fs
+            .create(&archive.join("n.txt"))
+            .err()
+            .expect("只读格式必须拒绝写入");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{label}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(label) && msg.contains("只读"),
+            "{label}: {msg}"
+        );
+        for e in [
+            fs.remove_file(&archive.join("readme.txt")).unwrap_err(),
+            fs.remove_dir(&archive.join("src")).unwrap_err(),
+            fs.mkdir(&archive.join("d")).unwrap_err(),
+            fs.rename(&archive.join("readme.txt"), &archive.join("r2.txt"))
+                .unwrap_err(),
+        ] {
+            assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{label}: {e}");
+        }
+    }
+
     #[test]
-    fn tar_与_tar_gz_只读() {
+    fn tar_家族只读() {
         let d = temp("tar");
         let fs = CompositeFs::new();
-        for gz in [false, true] {
-            let t = make_tar(&d, gz);
-            assert_eq!(names(&fs, &t), vec!["readme.txt", "src"], "gz={gz}");
-            assert_eq!(names(&fs, &t.join("src/sub")), vec!["x.rs"]);
-            assert_eq!(read_all(&fs, &t.join("readme.txt")), "hello");
-            assert_eq!(read_all(&fs, &t.join("src/sub/x.rs")), "x");
+        for fmt in [
+            Format::Tar,
+            Format::TarGz,
+            Format::TarBz2,
+            Format::TarXz,
+            Format::TarZst,
+        ] {
+            let t = make_tar(&d, fmt);
+            let label = fmt.label();
+            assert_eq!(names(&fs, &t), vec!["readme.txt", "src"], "{label}");
+            assert_eq!(names(&fs, &t.join("src/sub")), vec!["x.rs"], "{label}");
+            assert_eq!(read_all(&fs, &t.join("readme.txt")), "hello", "{label}");
+            assert_eq!(read_all(&fs, &t.join("src/sub/x.rs")), "x", "{label}");
             let md = fs.metadata(&t.join("readme.txt")).unwrap();
-            assert_eq!(md.size, 5);
+            assert_eq!(md.size, 5, "{label}");
             assert_eq!(
                 md.modified
                     .unwrap()
                     .duration_since(UNIX_EPOCH)
                     .unwrap()
                     .as_secs(),
-                1_600_000_000
+                1_600_000_000,
+                "{label}"
             );
-            let kind = fs.create(&t.join("n.txt")).err().map(|e| e.kind());
-            assert_eq!(kind, Some(io::ErrorKind::Unsupported));
-            assert!(fs.remove_file(&t.join("readme.txt")).is_err());
+            assert_read_only(&fs, &t, label);
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn make_7z(dir: &Path) -> PathBuf {
+        let p = dir.join("t.7z");
+        let mut w = sevenz_rust2::ArchiveWriter::create(&p).unwrap();
+        let mut e = sevenz_rust2::ArchiveEntry::new_file("readme.txt");
+        e.has_last_modified_date = true;
+        e.last_modified_date = (UNIX_EPOCH + Duration::from_secs(1_600_000_000))
+            .try_into()
+            .unwrap();
+        w.push_archive_entry(e, Some(&b"hello"[..])).unwrap();
+        // 不写 src / src/sub 的目录项，靠 Collector 补出来
+        w.push_archive_entry(
+            sevenz_rust2::ArchiveEntry::new_file("src/sub/x.rs"),
+            Some(&b"x"[..]),
+        )
+        .unwrap();
+        w.finish().unwrap();
+        p
+    }
+
+    #[test]
+    fn sevenz_只读() {
+        let d = temp("7z");
+        let z = make_7z(&d);
+        let fs = CompositeFs::new();
+        assert_eq!(names(&fs, &z), vec!["readme.txt", "src"]);
+        assert_eq!(names(&fs, &z.join("src")), vec!["sub"]);
+        assert_eq!(read_all(&fs, &z.join("readme.txt")), "hello");
+        assert_eq!(read_all(&fs, &z.join("src/sub/x.rs")), "x");
+        let md = fs.metadata(&z.join("readme.txt")).unwrap();
+        assert_eq!(md.size, 5);
+        assert_eq!(
+            md.modified
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            1_600_000_000
+        );
+        assert!(fs.metadata(&z.join("src/sub")).unwrap().is_dir);
+        assert!(fs.open_read(&z.join("nope.txt")).is_err());
+        assert_read_only(&fs, &z, "7z");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // ---------- rar 样本：现搭一个最小 RAR5 ----------
+    //
+    // 没有任何自由软件能"创建" rar（unrar 的许可证禁止反推压缩算法），所以这里不去调压缩器，
+    // 而是按 RAR5 规范手工拼一个只用 store（不压缩）的包：签名 + 主头 + 文件头 + 结束头。
+    // 这样测试既不用往仓库塞二进制样本，也不碰许可证红线。
+
+    /// RAR5 的变长整数：小端 7 位一组，最高位为 1 表示还有后续字节。
+    #[cfg(feature = "rar")]
+    fn rar_vint(mut v: u64, out: &mut Vec<u8>) {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                return;
+            }
+            out.push(b | 0x80);
+        }
+    }
+
+    /// 一个块 = CRC32 + 头长度(vint) + 头内容。CRC 覆盖"头长度字段起、到头结束"。
+    #[cfg(feature = "rar")]
+    fn rar_block(body: &[u8], out: &mut Vec<u8>) {
+        let mut hdr = Vec::new();
+        rar_vint(body.len() as u64, &mut hdr);
+        hdr.extend_from_slice(body);
+        let mut crc = flate2::Crc::new();
+        crc.update(&hdr);
+        out.extend_from_slice(&crc.sum().to_le_bytes());
+        out.extend_from_slice(&hdr);
+    }
+
+    #[cfg(feature = "rar")]
+    fn rar_file_block(name: &str, data: &[u8], is_dir: bool, out: &mut Vec<u8>) {
+        let mut crc = flate2::Crc::new();
+        crc.update(data);
+        let mut body = vec![0x02]; // 头类型 2 = 文件头
+        rar_vint(0x0002, &mut body); // 头标志：后面跟着数据区
+        rar_vint(data.len() as u64, &mut body); // 数据区长度（store，等于原始长度）
+                                                // 文件标志：bit0 目录、bit1 带 mtime、bit2 带 CRC32
+        rar_vint(if is_dir { 0x0001 } else { 0x0002 | 0x0004 }, &mut body);
+        rar_vint(data.len() as u64, &mut body); // 解压后大小
+        rar_vint(if is_dir { 0x10 } else { 0x20 }, &mut body); // Windows 文件属性
+        if !is_dir {
+            // mtime：DOS 时间戳。2020-01-01 00:00:00 → 年差 40。
+            let dos: u32 = (40 << 25) | (1 << 21) | (1 << 16);
+            body.extend_from_slice(&dos.to_le_bytes());
+            body.extend_from_slice(&crc.sum().to_le_bytes());
+        }
+        rar_vint(0, &mut body); // 压缩信息：版本 0 + 方法 0（store）
+        rar_vint(0, &mut body); // 来源系统：0 = Windows
+        rar_vint(name.len() as u64, &mut body);
+        body.extend_from_slice(name.as_bytes());
+        rar_block(&body, out);
+        out.extend_from_slice(data);
+    }
+
+    #[cfg(feature = "rar")]
+    fn make_rar(dir: &Path) -> PathBuf {
+        let mut buf = b"Rar!\x1a\x07\x01\x00".to_vec(); // RAR5 签名
+        rar_block(&[0x01, 0x00, 0x00], &mut buf); // 主头：类型 1，无标志，无归档标志
+        rar_file_block("readme.txt", b"hello", false, &mut buf);
+        rar_file_block("src", b"", true, &mut buf);
+        rar_file_block("src/sub/x.rs", b"x", false, &mut buf);
+        rar_block(&[0x05, 0x04, 0x00], &mut buf); // 结束头：类型 5
+        let p = dir.join("t.rar");
+        std::fs::write(&p, &buf).unwrap();
+        p
+    }
+
+    #[cfg(feature = "rar")]
+    #[test]
+    fn rar_只读() {
+        let d = temp("rar");
+        let r = make_rar(&d);
+        let fs = CompositeFs::new();
+        assert_eq!(names(&fs, &r), vec!["readme.txt", "src"]);
+        assert!(fs.metadata(&r.join("src")).unwrap().is_dir);
+        // src/sub 包里没有显式条目，靠 Collector 补
+        assert_eq!(names(&fs, &r.join("src")), vec!["sub"]);
+        assert_eq!(read_all(&fs, &r.join("readme.txt")), "hello");
+        assert_eq!(read_all(&fs, &r.join("src/sub/x.rs")), "x");
+        assert_eq!(fs.metadata(&r.join("readme.txt")).unwrap().size, 5);
+        assert!(fs.open_read(&r.join("nope.txt")).is_err());
+        assert_read_only(&fs, &r, "rar");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 多帧 `.tar.zst`：`zstd --rsyncable`、`cat a.zst b.zst`、分块写出的包都是这种。
+    ///
+    /// 没有续帧处理时错在哪：`ruzstd` 的 `StreamingDecoder` 解完**第一帧**就报 EOF，
+    /// tar 那层于是以为包到头了——列表只剩前半截，而且**不报任何错**。
+    /// 这里把两个独立压缩的 zstd 流首尾相接，断言两半的条目都能列出来、内容都读得到。
+    #[test]
+    fn 多帧_tar_zst_不被截断() {
+        use std::io::Write;
+        let d = temp("zst-multi");
+        // 先造一个正常的单帧包，把它的 tar 字节切成两半、各自压一帧再接起来
+        let src = make_tar(&d, Format::TarZst);
+        let packed = std::fs::read(&src).unwrap();
+        let mut raw = Vec::new();
+        ZstdFrames::new(&packed[..])
+            .unwrap()
+            .read_to_end(&mut raw)
+            .unwrap();
+        assert!(raw.len() > 2048, "tar 应有多个块，才切得开");
+        // 按 512 字节的 tar 块边界切，两半各自是合法的 tar 片段拼接
+        let cut = raw.len() / 512 / 2 * 512;
+        let mut out = Vec::new();
+        for part in [&raw[..cut], &raw[cut..]] {
+            out.extend_from_slice(&ruzstd::encoding::compress_to_vec(
+                part,
+                ruzstd::encoding::CompressionLevel::Fastest,
+            ));
+        }
+        let multi = d.join("multi.tar.zst");
+        File::create(&multi).unwrap().write_all(&out).unwrap();
+
+        // 两帧拼起来的内容必须与原始 tar 逐字节一致
+        let mut back = Vec::new();
+        ZstdFrames::new(&out[..])
+            .unwrap()
+            .read_to_end(&mut back)
+            .unwrap();
+        assert_eq!(back, raw, "多帧解出来应当与单帧一致，不能在帧边界截断");
+
+        // 走完整的 vfs 路径：条目与内容都在
+        let fs = CompositeFs::new();
+        assert_eq!(names(&fs, &multi), vec!["readme.txt", "src"]);
+        assert_eq!(read_all(&fs, &multi.join("readme.txt")), "hello");
+        assert_eq!(read_all(&fs, &multi.join("src/sub/x.rs")), "x");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -979,6 +1423,21 @@ mod tests {
         assert_eq!(archive_format("x.tar"), Some(Format::Tar));
         assert_eq!(archive_format("x.tar.gz"), Some(Format::TarGz));
         assert_eq!(archive_format("x.TGZ"), Some(Format::TarGz));
+        assert_eq!(archive_format("x.tar.bz2"), Some(Format::TarBz2));
+        assert_eq!(archive_format("x.TBZ2"), Some(Format::TarBz2));
+        assert_eq!(archive_format("x.tar.xz"), Some(Format::TarXz));
+        assert_eq!(archive_format("x.txz"), Some(Format::TarXz));
+        assert_eq!(archive_format("x.tar.zst"), Some(Format::TarZst));
+        assert_eq!(archive_format("x.tzst"), Some(Format::TarZst));
+        assert_eq!(archive_format("x.7Z"), Some(Format::SevenZ));
+        // 单独的 .bz2 / .xz / .zst 是单文件压缩，不是包，进不去
+        assert_eq!(archive_format("a.bz2"), None);
+        assert_eq!(archive_format("a.xz"), None);
+        assert_eq!(archive_format("a.zst"), None);
+        assert_eq!(
+            archive_format("x.RAR"),
+            cfg!(feature = "rar").then_some(Format::Rar)
+        );
         assert_eq!(archive_format("a.txt"), None);
         assert_eq!(archive_format("zip"), None);
         assert_eq!(archive_format("a.gz"), None);

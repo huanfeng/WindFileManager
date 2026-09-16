@@ -27,6 +27,16 @@ windows = "0.62"
 # 预览用的位图解码器（windui 内置只有 PNG + SVG）。关掉默认 features，只开预览要认的
 # 格式，把 image 的解码器矩阵与 rayon 之类的重依赖挡在外面。
 image = { version = "0.25", default-features = false, features = ["jpeg", "gif", "bmp", "webp", "ico", "tiff", "png"] }
+# 压缩包解压后端。挑选原则：能用纯 Rust 就不引 C，免得 MSVC / 交叉编译各自踩坑。
+# bzip2 0.6 的默认后端 libbz2-rs-sys 本身就是纯 Rust 重写，所以这里反而要留着默认 feature。
+bzip2 = "0.6"
+# xz 与 7z 共用 lzma-rust2 的 LZMA/LZMA2 实现，依赖树里只有一份。
+lzma-rust2 = { version = "0.20", default-features = false, features = ["std", "xz"] }
+ruzstd = { version = "0.9", default-features = false, features = ["std", "hash"] }
+# 7z 只解不压：关掉 compress / aes256，只留实际会遇到的解码器。
+sevenz-rust2 = { version = "0.22", default-features = false, features = ["bzip2", "ppmd", "deflate"] }
+# rar 是 C++ 库（unrar_sys 现编 unrar 源码）绑定，所以单独放在可选 feature 后面。
+unrar = "0.5"
 
 [profile.dev]
 # 文件面板逐行自绘，debug 构建也要能流畅滚动（参照 wind-setting）。

@@ -60,7 +60,9 @@ pub fn local() -> VfsRef {
     Arc::new(local::LocalFs)
 }
 
-/// 本地 + 压缩包（zip 可读写，tar / tar.gz 只读）的组合 provider：应用默认用这个。
+/// 本地 + 压缩包的组合 provider：应用默认用这个。
+/// zip 可读写；tar 家族（gz / bz2 / xz / zst）、7z、rar 只读，写入会返回
+/// [`io::ErrorKind::Unsupported`] 并说明是哪种格式。
 pub fn composite() -> VfsRef {
     Arc::new(archive::CompositeFs::new())
 }

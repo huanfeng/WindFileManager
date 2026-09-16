@@ -5,6 +5,14 @@ edition.workspace = true
 license.workspace = true
 description = "WindFM 虚拟文件系统：provider trait + 本地文件系统实现 + 目录容量遍历。"
 
+[features]
+default = ["rar"]
+# rar 解包。单独开关的原因是它唯一带 C++ 编译步骤（unrar_sys 现编上游 unrar 源码），
+# 交叉编译或没有 C++ 工具链的环境要能一键关掉。
+# 许可证注意：unrar 源码**只允许解包**，用它反推出 rar 压缩器是被明确禁止的，
+# 所以这条路径永远只读。
+rar = ["dep:unrar"]
+
 [dependencies]
 windfm-core.workspace = true
 chrono.workspace = true
@@ -13,3 +21,15 @@ zip = { version = "8", default-features = false, features = ["deflate-flate2-zli
 tar = { version = "0.4", default-features = false }
 # gzip 解压走 zlib-rs，与 zip 共用同一个 deflate 后端。
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+bzip2.workspace = true
+lzma-rust2.workspace = true
+ruzstd.workspace = true
+sevenz-rust2.workspace = true
+unrar = { workspace = true, optional = true }
+
+[dev-dependencies]
+# 造测试样本要用编码器，正式构建里一个都不开：
+# - sevenz-rust2 的 compress 只在 dev 依赖里出现，`cargo build` 不会启用；
+# - lzma-rust2 的 encoder 同理，用来现造 .tar.xz。
+sevenz-rust2 = { workspace = true, features = ["compress"] }
+lzma-rust2 = { workspace = true, features = ["encoder"] }

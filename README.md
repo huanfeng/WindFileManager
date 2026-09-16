@@ -28,7 +28,7 @@
 | 右键菜单 | 默认弹 **Windows 系统菜单**（打开方式、发送到、第三方扩展…），最前面附 WindFM 的打包 / 解包 / 计算容量与「WindFM 菜单…」；空白处弹目录背景菜单；`context_menu = "windfm"` 改回自绘菜单；压缩包内总是自绘菜单 |
 | 拖放 | 左键拖条目到对侧栏或任一目录行上（含 `..`）= 复制，按住 Shift = 移动；落点高亮、角标提示；按住的行已标记则拖整个标记集（资源管理器模式下按在已选行上不散选区，松开没拖出去才收成单选）；压缩包文件本身按文件拖；从资源管理器等外部程序拖文件进某一栏亦可（Shift 移动）；拖出窗口即交给系统拖放，可落到资源管理器、桌面或其它程序，对方做了移动即刻刷源栏 |
 | 查看 | F3 查看 / F4 编辑（可配置外部程序）、Ctrl+Q 快速预览（文本、PNG / SVG，含压缩包内文件）、Alt+Enter 属性、F9 终端、**F10 按内容比较**（本栏两个标记文件，或光标文件对另一栏光标 / 同名文件；内置逐字节报首个差异偏移，或交给 `compare_tool` 配的 WinMerge 等） |
-| 压缩包 | zip / jar / apk / epub 等当目录进入、浏览、预览、复制出来；**zip 可写**：往里复制 / 移动、包内 F7 新建目录、F2 重命名、F8 删除（整包重写）；tar / tar.gz / tgz 只读；Alt+F5 打包到目标栏（已存在则追加）、Alt+F9 解包到目标栏；包内文件 Enter / F3 / F4 解到临时目录再打开 |
+| 压缩包 | zip / jar / apk / epub、tar 家族（tar / tar.gz / tar.bz2 / tar.xz / tar.zst 与 tgz / tbz2 / txz / tzst）、7z、rar 都能当目录进入、浏览、预览、复制出来；**只有 zip 可写**：往里复制 / 移动、包内 F7 新建目录、F2 重命名、F8 删除（整包重写），其余格式写入会明确报「该格式的压缩包只读」；Alt+F5 打包到目标栏（已存在则追加）、Alt+F9 解包到目标栏；包内文件 Enter / F3 / F4 解到临时目录再打开 |
 | 外部工具 | `config.toml` 的 `[[tools]]`（TC 占位符 `%P %T %N %F %S`），出现在「工具」菜单，可放进工具栏、可绑快捷键（`"Ctrl+1" = "tool:vscode"`） |
 | 容量 | Space 标记目录并后台计算容量，写回大小列；Alt+Shift+Enter 计算全部。策略链：**Everything 正在运行时直接问它的索引**（毫秒级，可在设置里关）→ 多线程并行遍历；结果缓存 45 s，复制 / 删除过的目录自动作废 |
 | 命令 | 一切功能都是带稳定 id 的命令（认 TC 的 `cm_*` 别名）：菜单 / 右键 / 工具栏 / 竖向栏 / 键位 / **命令面板**（Ctrl+Shift+P，打几个字执行命令、外部工具或常用目录，显示当前快捷键）全部只引用 id；所有命令与 `tool:<id>` 都可绑键，设置「键位」页列出生效绑定 |
@@ -46,6 +46,23 @@ cargo clippy --workspace --all-targets
 # 离屏截图（与 windui 同一套参数：--click / --rclick / --drag / --type / --key）
 WINDFM_CONFIG_DIR=/tmp/cfg cargo run -p windfm-app -- --screenshot out.png --key Down --key Insert
 ```
+
+### 压缩包格式与可选依赖
+
+解压后端优先选纯 Rust 实现，免得 MSVC 与交叉编译各自踩 C 工具链的坑：
+7z 用 `sevenz-rust2`，xz 用 `lzma-rust2`，zstd 用 `ruzstd`，bzip2 用 `bzip2`
+（其默认后端 `libbz2-rs-sys` 已是纯 Rust 重写）。
+
+例外是 **rar**：它只能走上游 unrar 的 C++ 源码，因此单独放在 `windfm-vfs`
+的 `rar` feature 后面（默认开启）。没有 C++ 工具链或要精简体积时关掉即可，
+关掉后 `.rar` 在面板里就是普通文件，不再当目录进入：
+
+```bash
+cargo test -p windfm-vfs --no-default-features    # 不带 rar 的构建与测试
+```
+
+**许可证提醒**：unrar 的许可证明确禁止用其代码反推 RAR 压缩算法，所以 WindFM
+对 rar **永远只解不压**，不会提供创建或写入 rar 压缩包的功能。
 
 配置目录：`WINDFM_CONFIG_DIR` 环境变量 > exe 旁的 `portable` 标记文件 > 系统配置目录
 （Windows `%APPDATA%\windfm`，macOS `~/Library/Application Support/windfm`）。

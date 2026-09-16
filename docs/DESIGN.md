@@ -282,8 +282,19 @@ trait VfsProvider: Send + Sync {
 
 - **本地**：Windows 用 `NtQueryDirectoryFile`/`FindFirstFileExW(FIND_FIRST_EX_LARGE_FETCH)` 一次取回名字 + 大小 + 时间 + 属性，避免逐文件 `stat`；macOS 用 `getattrlistbulk`。
 - **压缩包**：进入 `.zip` 就像进入目录，`Location { provider: archive, root: "C:\a.zip", inner: "src/" }`。
-  - 读：zip（`zip` crate）✅、tar / tar.gz（`tar` + `flate2`，zlib-rs 后端与 zip 共用）✅；7z（`sevenz-rust`）、tar.bz2 / tar.xz / tar.zst、rar（`unrar`，可选 feature，仅解包）待做。
-  - 写：zip 原生 ✅——追加条目走 `new_append` 流式续写（`Vfs::create_with` 把修改时间与大小提示带进条目头），删除 / 重命名 / 覆盖靠**整包重写**（`raw_copy_file` 搬压缩数据不解压，临时文件替换）；tar 家族只读（无索引，读一个条目要顺序扫到它）；7z/tar 写入排后；其他格式通过 **外部打包器** 配置（TC 的做法：指定 7z.exe 命令行模板），保证覆盖面。
+  - 读：zip（`zip` crate）✅；tar 家族 ✅——`tar` 那一层是同一份代码，只换外面的解压流：
+    gz `flate2`（zlib-rs 后端与 zip 共用）、bz2 `bzip2`（默认后端 `libbz2-rs-sys` 是纯 Rust 重写）、
+    xz `lzma-rust2`、zst `ruzstd`；7z（`sevenz-rust2`，纯 Rust，只开 bzip2 / ppmd / deflate 解码器）✅；
+    rar（`unrar`，`rar` feature 默认开，仅解包）✅。
+    - **选型原则**：能用纯 Rust 就不引 C。除 rar 外全部做到了；rar 只有 unrar 的 C++ 源码一条路，
+      所以单独放在可选 feature 后面，关掉它 `.rar` 就退回普通文件而不是"进得去但一进就报错"。
+      MSVC 下 `unrar_sys` 的构建脚本漏声明 advapi32，`crates/windfm-vfs/build.rs` 补上这条链接库。
+    - **许可证**：unrar 许可证禁止用其代码反推 RAR 压缩算法，因此 rar 这条路径永远只读，
+      不会长出"创建 rar"的能力。
+    - 多流：gz / bz2 / xz 都用各自的 Multi* 解码器；zstd 的 `ruzstd::StreamingDecoder` 解完一帧
+      就报 EOF，直接用会把 `tar | zstd` 分批写出的后半个包**静默截断**，所以 `ZstdFrames`
+      在帧边界上自己续下一帧。
+  - 写：zip 原生 ✅——追加条目走 `new_append` 流式续写（`Vfs::create_with` 把修改时间与大小提示带进条目头），删除 / 重命名 / 覆盖靠**整包重写**（`raw_copy_file` 搬压缩数据不解压，临时文件替换）；tar 家族只读（无索引，读一个条目要顺序扫到它）；7z 写入要重排块与重压，排后；rar 永远不写（许可证）。只读格式的 `create` / `mkdir` / `rename` / `remove_*` 一律返回 `Unsupported` 并带上格式名（「tar.xz 包只读，不支持写入」），不静默失败。其他格式通过 **外部打包器** 配置（TC 的做法：指定 7z.exe 命令行模板），保证覆盖面。
   - 打包 Alt+F5：在目标栏建空 zip（或追加进已有 zip）后提交一个普通 Copy 任务；解包 Alt+F9：包根下各项作为源提交 Copy。两者都复用队列、进度与冲突询问。
   - 包内文件的 Enter / F3 / F4：解到 `%TEMP%/windfm/<包名>/<包内路径>` 再交给外部程序，改动不写回。
   - **包文件本身对外是普通文件**（`inside_archive` 只认包内路径）：复制 / 移动 / 删除 / 读 `x.zip` 都按文件走，只有"列它"才进入包内。曾因把包根也交给压缩包 provider（其 `metadata` 报目录），拖一个 zip 过去得到一个同名目录、移动还把源包逐条掏空。
