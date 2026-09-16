@@ -109,7 +109,21 @@ fn main() {
         let _ = &app_key;
         matches!(ev.key, Key::Escape)
     })
-    .on_close_request(move |_ctx| {
+    .on_close_request(move |ctx| {
+        // 还有任务在跑就先拦一下：直接关窗会 cancel_all，半途的复制 / 移动就这么没了，
+        // 而用户往往只是想关掉界面、并不知道后台还在搬东西。确认框由主窗弹，
+        // 用户点"仍然退出"再走真正的关闭（见 ConfirmKind::QuitWithJobs）。
+        let n = app_close.unfinished_jobs();
+        if n > 0 && !app_close.quit_confirmed.get() {
+            crate::ui::open_confirm(
+                &app_close,
+                ctx,
+                crate::app::ConfirmKind::QuitWithJobs,
+                "还有任务在进行",
+                &format!("还有 {n} 个任务没做完，现在退出会把它们全部取消。"),
+            );
+            return false;
+        }
         let s = app_close.session((0, 0));
         let mut s = s;
         // 窗口尺寸暂无读取途径，沿用上次记录的值。

@@ -1433,6 +1433,12 @@ pub fn confirm_ok(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
             );
         }
         Some(ConfirmKind::CancelJob(id)) => app.cancel_jobs(id),
+        Some(ConfirmKind::QuitWithJobs) => {
+            // 记下"问过了"，再请求一次关窗——这一次 on_close_request 会直接放行。
+            // 那条路上会 cancel_all，未完成的任务就此作废，用户刚刚点的正是这个。
+            app.quit_confirmed.set(true);
+            ctx.request_close();
+        }
         None => {}
     }
 }

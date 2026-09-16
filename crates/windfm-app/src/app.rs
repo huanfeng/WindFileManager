@@ -14,7 +14,7 @@ use windui::prelude::Sender;
 use windui::prelude::*;
 
 use windfm_core::config::{HotDirsConfig, KeymapConfig};
-use windfm_core::format::{grouped, human_size};
+use windfm_core::format::{grouped, human_duration, human_size};
 use windfm_core::{
     sort_entries, Command, Config, Entry, History, HotDir, Keymap, Selection, Session, SortSpec,
 };
@@ -279,6 +279,68 @@ pub(crate) mod test_fixture {
         );
         app.load_initial(0);
         (root, dir, app)
+    }
+}
+
+#[cfg(test)]
+mod job_tests {
+    use super::*;
+    use windfm_ops::JobSpec;
+
+    /// 进度那一行要把「百分之多少、多快、还要多久」一次说清——只报字节数的话，
+    /// 用户得自己心算，而这三样正是等待时唯一关心的。
+    #[test]
+    fn 进度行给出百分比_速度与剩余时间() {
+        let (root, dir, app) = test_fixture::app_in_temp("job-progress");
+        let id = app.submit_job(
+            JobSpec {
+                kind: JobKind::Copy,
+                sources: vec![dir.join("a.txt")],
+                dest_dir: Some(dir.clone()),
+            },
+            "复制 1 项".into(),
+        );
+        let ev = JobEvent::Progress {
+            id,
+            current: dir.join("a.txt"),
+            items_done: 3,
+            total_items: 10,
+            bytes_done: 25 * 1024 * 1024,
+            total_bytes: 100 * 1024 * 1024,
+            bytes_per_sec: 5 * 1024 * 1024,
+            eta: Some(std::time::Duration::from_secs(15)),
+            paused: false,
+        };
+        windui::testing::run_with_ctx(|ctx| app.on_msg(ctx, UiMsg::Job(ev)));
+        let row = app.job_row(id).expect("应有任务行");
+        let d = row.detail.get();
+        assert!(d.starts_with("25%"), "开头是百分比: {d}");
+        assert!(d.contains("3 / 10 项"), "项数: {d}");
+        assert!(d.contains("/s"), "速度: {d}");
+        assert!(d.contains("剩 15 秒"), "剩余时间: {d}");
+        assert_eq!(row.state.get(), JobState::Running);
+        assert!((row.progress.get() - 0.25).abs() < 1e-6);
+
+        // 暂停：写明已暂停，且不再报剩余时间（那个数字只会越看越不对）
+        let ev = JobEvent::Progress {
+            id,
+            current: dir.join("a.txt"),
+            items_done: 3,
+            total_items: 10,
+            bytes_done: 25 * 1024 * 1024,
+            total_bytes: 100 * 1024 * 1024,
+            bytes_per_sec: 0,
+            eta: None,
+            paused: true,
+        };
+        windui::testing::run_with_ctx(|ctx| app.on_msg(ctx, UiMsg::Job(ev)));
+        let row = app.job_row(id).expect("应有任务行");
+        let d = row.detail.get();
+        assert!(d.contains("已暂停"), "{d}");
+        assert!(!d.contains("剩 "), "暂停时不报剩余时间: {d}");
+        assert_eq!(row.state.get(), JobState::Paused);
+        assert_eq!(app.unfinished_jobs(), 1, "暂停中的任务算未完成，退出前要拦");
+        let _ = std::fs::remove_dir_all(root);
     }
 }
 
@@ -562,6 +624,8 @@ pub enum ConfirmKind {
     DeletePermanent(Vec<PathBuf>),
     /// 取消一个后台任务（`None` = 队列里全部）。
     CancelJob(Option<JobId>),
+    /// 退出时还有任务在跑，问一次要不要连任务一起放弃。
+    QuitWithJobs,
 }
 
 impl ConfirmKind {
@@ -570,6 +634,7 @@ impl ConfirmKind {
         match self {
             ConfirmKind::DeleteTrash(_) | ConfirmKind::DeletePermanent(_) => ("删除", "取消"),
             ConfirmKind::CancelJob(_) => ("取消任务", "返回"),
+            ConfirmKind::QuitWithJobs => ("仍然退出", "留下"),
         }
     }
 }
@@ -580,6 +645,7 @@ pub enum JobState {
     Queued,
     Scanning,
     Running,
+    Paused,
     Done,
     Failed,
     Cancelled,
@@ -591,6 +657,7 @@ impl JobState {
             JobState::Queued => "排队中",
             JobState::Scanning => "扫描中",
             JobState::Running => "进行中",
+            JobState::Paused => "已暂停",
             JobState::Done => "已完成",
             JobState::Failed => "有错误",
             JobState::Cancelled => "已取消",
@@ -777,6 +844,8 @@ pub struct AppCtx {
     /// 就地编辑结束后要把焦点还给面板：输入框消失那一帧焦点会变成 `None`，
     /// 而没有焦点时 windui 的按键分发无处可去，快捷键会整个失灵。
     pub refocus_panel: Cell<bool>,
+    /// 用户已确认"带着未完成的任务退出"：下一次关窗请求直接放行，不再问第二遍。
+    pub quit_confirmed: Cell<bool>,
     /// 文件着色规则（`colors.toml`）。
     pub colors: RefCell<windfm_core::colors::ColorsConfig>,
 }
@@ -894,6 +963,7 @@ impl AppCtx {
             path_text: [signal(String::new()), signal(String::new())],
             name_cell: [Cell::new((0, 200)), Cell::new((0, 200))],
             refocus_panel: Cell::new(false),
+            quit_confirmed: Cell::new(false),
         });
         for i in 0..2 {
             let p = app.panes[i].borrow().path.clone();
@@ -1094,6 +1164,31 @@ impl AppCtx {
         if any {
             self.refocus_panel.set(true);
         }
+    }
+
+    /// 暂停 / 恢复一个任务；`None` = 当前那个。返回操作后是否处于暂停。
+    pub fn toggle_pause(&self, id: Option<JobId>) -> bool {
+        let Some(id) = id.or_else(|| self.job.current.get()) else {
+            return false;
+        };
+        let on = !self.engine.is_paused(id);
+        self.engine.set_paused(id, on);
+        // 状态即时反映在行上：暂停期间没有新的进度事件，等它来更新就太迟了
+        if let Some(r) = self.job_row(id) {
+            r.state.set(if on {
+                JobState::Paused
+            } else {
+                JobState::Running
+            });
+        }
+        on
+    }
+
+    /// 还在跑（未完成）的任务数——退出前据此拦一下。
+    pub fn unfinished_jobs(&self) -> usize {
+        self.job
+            .rows
+            .with(|rows| rows.iter().filter(|r| !r.state.get().is_finished()).count())
     }
 
     /// 有没有可以重开的已关闭标签（Ctrl+Shift+T 置灰用）。
@@ -1611,6 +1706,9 @@ impl AppCtx {
                 total_items,
                 bytes_done,
                 total_bytes,
+                bytes_per_sec,
+                eta,
+                paused,
             } => {
                 let frac = if total_bytes > 0 {
                     bytes_done as f32 / total_bytes as f32
@@ -1623,10 +1721,25 @@ impl AppCtx {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
+                let pct = (frac.clamp(0.0, 1.0) * 100.0).round() as u32;
+                let rate = if paused {
+                    "已暂停".to_string()
+                } else {
+                    format!("{}/s", human_size(bytes_per_sec))
+                };
+                let left = match eta {
+                    Some(d) if !paused => format!("  剩 {}", human_duration(d)),
+                    _ => String::new(),
+                };
                 if let Some(r) = self.job_row(id) {
                     r.progress.set(frac.clamp(0.0, 1.0));
+                    r.state.set(if paused {
+                        JobState::Paused
+                    } else {
+                        JobState::Running
+                    });
                     r.detail.set(format!(
-                        "{items_done} / {total_items} 项  {} / {}  {name}",
+                        "{pct}%  {items_done} / {total_items} 项  {} / {}  {rate}{left}  {name}",
                         human_size(bytes_done),
                         human_size(total_bytes)
                     ));
@@ -1634,7 +1747,7 @@ impl AppCtx {
                 if self.job.current.get() == Some(id) {
                     self.job.progress.set(frac.clamp(0.0, 1.0));
                     self.job.text.set(format!(
-                        "{items_done} / {total_items} 项  {} / {}  {name}{}",
+                        "{pct}%  {items_done} / {total_items} 项  {} / {}  {rate}{left}  {name}{}",
                         human_size(bytes_done),
                         human_size(total_bytes),
                         self.queue_suffix()

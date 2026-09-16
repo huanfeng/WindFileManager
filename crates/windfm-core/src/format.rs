@@ -120,3 +120,59 @@ mod tests {
         assert_eq!(grouped(1234567), "1,234,567");
     }
 }
+
+/// 剩余时间的人话：`45 秒` / `3 分 20 秒` / `1 小时 5 分`。
+///
+/// 只给两级精度——"1 小时 5 分 33 秒"里的秒对判断"还要等多久"毫无帮助，反倒让这串
+/// 数字每秒都在跳。超过一天按天算，那种任务看的也不是秒。
+pub fn human_duration(d: std::time::Duration) -> String {
+    let secs = d.as_secs();
+    match secs {
+        0..=59 => format!("{secs} 秒"),
+        60..=3599 => {
+            let (m, s) = (secs / 60, secs % 60);
+            if s == 0 {
+                format!("{m} 分")
+            } else {
+                format!("{m} 分 {s} 秒")
+            }
+        }
+        3600..=86399 => {
+            let (h, m) = (secs / 3600, (secs % 3600) / 60);
+            if m == 0 {
+                format!("{h} 小时")
+            } else {
+                format!("{h} 小时 {m} 分")
+            }
+        }
+        _ => {
+            let (d, h) = (secs / 86400, (secs % 86400) / 3600);
+            if h == 0 {
+                format!("{d} 天")
+            } else {
+                format!("{d} 天 {h} 小时")
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod duration_tests {
+    use super::human_duration;
+    use std::time::Duration;
+
+    #[test]
+    fn 剩余时间只给两级精度() {
+        let s = |n| human_duration(Duration::from_secs(n));
+        assert_eq!(s(0), "0 秒");
+        assert_eq!(s(45), "45 秒");
+        assert_eq!(s(59), "59 秒");
+        assert_eq!(s(60), "1 分");
+        assert_eq!(s(200), "3 分 20 秒");
+        assert_eq!(s(3599), "59 分 59 秒");
+        assert_eq!(s(3600), "1 小时");
+        assert_eq!(s(3900), "1 小时 5 分");
+        assert_eq!(s(86400), "1 天");
+        assert_eq!(s(90000), "1 天 1 小时");
+    }
+}

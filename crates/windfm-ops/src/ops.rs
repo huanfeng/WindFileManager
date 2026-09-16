@@ -78,6 +78,12 @@ pub enum JobEvent {
         total_items: u64,
         bytes_done: u64,
         total_bytes: u64,
+        /// 最近一段的平均速度（字节 / 秒）。暂停的时间不计入，否则一恢复就显示成龟速。
+        bytes_per_sec: u64,
+        /// 按当前速度估的剩余时间。速度为 0 或总量未知时 `None`。
+        eta: Option<Duration>,
+        /// 正处于暂停中（用户按了暂停，工作线程停在两次读写之间）。
+        paused: bool,
     },
     Conflict {
         id: JobId,
@@ -111,6 +117,8 @@ pub(crate) struct Run<'a> {
     pub id: JobId,
     pub vfs: &'a dyn Vfs,
     pub cancel: &'a AtomicBool,
+    /// 暂停标志：工作线程在每个分块 / 每一项之间查它，为真就原地等。
+    pub pause: &'a AtomicBool,
     pub report: &'a dyn Fn(JobEvent),
     pub items_done: u64,
     pub total_items: u64,
@@ -120,6 +128,12 @@ pub(crate) struct Run<'a> {
     /// "对全部应用"记下的决定。
     pub sticky: Option<Decision>,
     last_progress: Instant,
+    /// 速度采样的上一个点：(时刻, 当时的 bytes_done)。
+    last_sample: (Instant, u64),
+    /// 平滑后的速度（字节 / 秒）。瞬时值抖得厉害，指数滑动平均之后才好读。
+    speed: f64,
+    /// 累计暂停时长——不从速度里扣掉的话，恢复后头几秒会显示成龟速。
+    paused_total: Duration,
 }
 
 /// 进度上报节流：一秒二十次足够肉眼平滑，也不会把 UI 通道刷爆。
@@ -131,6 +145,7 @@ impl<'a> Run<'a> {
         id: JobId,
         vfs: &'a dyn Vfs,
         cancel: &'a AtomicBool,
+        pause: &'a AtomicBool,
         report: &'a dyn Fn(JobEvent),
         size: Option<&'a dyn crate::SizeProvider>,
     ) -> Self {
@@ -138,6 +153,7 @@ impl<'a> Run<'a> {
             id,
             vfs,
             cancel,
+            pause,
             report,
             size,
             items_done: 0,
@@ -147,11 +163,35 @@ impl<'a> Run<'a> {
             errors: 0,
             sticky: None,
             last_progress: Instant::now() - PROGRESS_EVERY,
+            last_sample: (Instant::now(), 0),
+            speed: 0.0,
+            paused_total: Duration::ZERO,
         }
     }
 
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// 暂停期间原地等待，直到恢复或被取消。返回是否发生过等待。
+    ///
+    /// 轮询而不是条件变量：暂停是人按出来的、以秒计，50ms 的响应绰绰有余，
+    /// 而轮询不需要在取消路径上再维护一个唤醒点——取消标志本来就在同一个循环里查。
+    fn wait_while_paused(&mut self, current: &Path) -> bool {
+        if !self.pause.load(Ordering::Relaxed) {
+            return false;
+        }
+        let began = Instant::now();
+        // 先报一帧"已暂停"，否则界面上停在最后一次进度上，看不出是暂停还是卡死
+        self.emit_progress(current, true);
+        while self.pause.load(Ordering::Relaxed) && !self.cancelled() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let waited = began.elapsed();
+        self.paused_total += waited;
+        // 采样点跟着后移：这段时间没有传输，不能摊进速度里
+        self.last_sample.0 += waited;
+        true
     }
 
     fn error(&mut self, path: &Path, e: &io::Error) {
@@ -168,6 +208,34 @@ impl<'a> Run<'a> {
             return;
         }
         self.last_progress = Instant::now();
+        self.sample_speed();
+        self.emit_progress(current, false);
+    }
+
+    /// 更新平滑速度。两次采样间隔太短就不动——除以一个接近 0 的时间会得到荒谬的值。
+    fn sample_speed(&mut self) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_sample.0).as_secs_f64();
+        if dt < 0.2 {
+            return;
+        }
+        let delta = self.bytes_done.saturating_sub(self.last_sample.1) as f64;
+        let inst = delta / dt;
+        // 指数滑动平均：0.3 的新样本权重在"跟得上变化"与"不乱跳"之间大致居中
+        self.speed = if self.speed == 0.0 {
+            inst
+        } else {
+            self.speed * 0.7 + inst * 0.3
+        };
+        self.last_sample = (now, self.bytes_done);
+    }
+
+    fn emit_progress(&self, current: &Path, paused: bool) {
+        let bps = self.speed.max(0.0) as u64;
+        let left = self.total_bytes.saturating_sub(self.bytes_done);
+        // 暂停时不报剩余时间：那个数字只会越看越不对
+        let eta = (!paused && bps > 0 && self.total_bytes > 0)
+            .then(|| Duration::from_secs_f64(left as f64 / bps as f64));
         (self.report)(JobEvent::Progress {
             id: self.id,
             current: current.to_path_buf(),
@@ -175,6 +243,9 @@ impl<'a> Run<'a> {
             total_items: self.total_items,
             bytes_done: self.bytes_done,
             total_bytes: self.total_bytes,
+            bytes_per_sec: bps,
+            eta,
+            paused,
         });
     }
 
@@ -266,6 +337,7 @@ impl<'a> Run<'a> {
         let mut buf = vec![0u8; CHUNK];
         let result: io::Result<()> = (|| {
             loop {
+                self.wait_while_paused(from);
                 if self.cancelled() {
                     return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
                 }
@@ -295,10 +367,11 @@ impl<'a> Run<'a> {
         // `src_root` 的父目录 + item.rel = 源绝对路径
         let src_base = src_root.parent().map(Path::to_path_buf).unwrap_or_default();
         for item in items {
+            let from = src_base.join(&item.rel);
+            self.wait_while_paused(&from);
             if self.cancelled() {
                 return true;
             }
-            let from = src_base.join(&item.rel);
             let to = dest_dir.join(&item.rel);
             if same_path(&from, &to) {
                 self.error(&from, &io::Error::other("源与目标是同一路径，已跳过"));
@@ -356,10 +429,11 @@ impl<'a> Run<'a> {
     fn delete_tree(&mut self, src_root: &Path, items: &[WalkItem]) -> bool {
         let src_base = src_root.parent().map(Path::to_path_buf).unwrap_or_default();
         for item in items.iter().rev() {
+            let p = src_base.join(&item.rel);
+            self.wait_while_paused(&p);
             if self.cancelled() {
                 return true;
             }
-            let p = src_base.join(&item.rel);
             let r = if item.is_dir {
                 self.vfs.remove_dir(&p)
             } else {

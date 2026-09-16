@@ -396,6 +396,20 @@ fn job_bar(app: Rc<AppCtx>) -> Element {
                 .width(220)
                 .visible_signal(scanning),
         )
+        .child({
+            let app_p = app.clone();
+            let app_t = app.clone();
+            // 文案跟着状态走：停着的时候写"继续"，否则写"暂停"
+            let label = signal("暂停".to_string());
+            let label_w = label;
+            tool_button_signal(label, "暂停 / 继续当前任务")
+                .on_click(move |ctx| {
+                    let on = app_p.toggle_pause(None);
+                    label_w.set(if on { "继续" } else { "暂停" }.to_string());
+                    ctx.mark_dirty_all();
+                })
+                .visible_when(move || app_t.job.current.get().is_some())
+        })
         .child(
             tool_button("取消", "取消当前任务（会先确认）").on_click(move |ctx| {
                 if let Some(id) = app2.job.current.get() {
@@ -493,6 +507,52 @@ fn queue_content(app: Rc<AppCtx>) -> Element {
         .child(list)
 }
 
+/// 队列行上的暂停 / 继续钮。`want_paused` 为真的那个是"继续"（只在已暂停时露面），
+/// 为假的是"暂停"。分成两个而不是一个换图标，是因为 `icon_button_content` 的图标
+/// 在构建期就定死了。
+fn pause_button(
+    app: &Rc<AppCtx>,
+    id: JobId,
+    state: Signal<crate::app::JobState>,
+    want_paused: bool,
+) -> Element {
+    let app = app.clone();
+    let tip = if want_paused {
+        "继续这个任务"
+    } else {
+        "暂停这个任务"
+    };
+    let base = match crate::svg_icons::content(
+        if want_paused { "play" } else { "pause" },
+        windui::theme::current().palette.text,
+    ) {
+        Some(c) => Element::icon_button_content(c),
+        // 图标表里没有就退回字形，不能让按钮整个消失
+        None => Element::icon_button(if want_paused { "▶" } else { "‖" }),
+    };
+    base.size(24, 24)
+        .focusable(false)
+        .tooltip(tip)
+        .visible_when(move || {
+            let s = state.get();
+            !s.is_finished() && matches!(s, crate::app::JobState::Paused) == want_paused
+        })
+        .on_click(move |ctx| {
+            app.toggle_pause(Some(id));
+            ctx.mark_dirty_all();
+        })
+}
+
+/// 同 `tool_button`，但文字跟着信号走（任务条上的「暂停 / 继续」要换字）。
+fn tool_button_signal(label: Signal<String>, tip: &str) -> Element {
+    Element::button(label)
+        .small()
+        .outline_soft()
+        .neutral()
+        .focusable(false)
+        .tooltip(tip)
+}
+
 fn queue_row(app: &Rc<AppCtx>, r: crate::app::JobRow) -> Element {
     let state = r.state;
     let progress = r.progress;
@@ -532,6 +592,10 @@ fn queue_row(app: &Rc<AppCtx>, r: crate::app::JobRow) -> Element {
                         .font_size(12.0)
                         .fg_role(Role::TextMuted),
                 )
+                // 暂停 / 继续：两个按钮按状态互斥显示。图标内容在构建期定死，
+                // 换不了，故不做成一个
+                .child(pause_button(app, id, state, false))
+                .child(pause_button(app, id, state, true))
                 .child(
                     Element::icon_button("×")
                         .size(24, 24)

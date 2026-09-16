@@ -17,6 +17,14 @@ struct Queued {
     id: JobId,
     spec: JobSpec,
     cancel: Arc<AtomicBool>,
+    pause: Arc<AtomicBool>,
+}
+
+/// 一个在队列里的任务的两个开关。取消是一次性的，暂停可来回切。
+#[derive(Clone, Default)]
+struct Flags {
+    cancel: Arc<AtomicBool>,
+    pause: Arc<AtomicBool>,
 }
 
 /// 任务引擎句柄。`Clone` 后各处提交的是同一条队列。
@@ -24,7 +32,7 @@ struct Queued {
 pub struct Engine {
     tx: mpsc::Sender<Queued>,
     next: Arc<AtomicU64>,
-    cancels: Arc<Mutex<HashMap<JobId, Arc<AtomicBool>>>>,
+    flags: Arc<Mutex<HashMap<JobId, Flags>>>,
 }
 
 impl Engine {
@@ -40,52 +48,83 @@ impl Engine {
         report: impl Fn(JobEvent) + Send + 'static,
     ) -> Engine {
         let (tx, rx) = mpsc::channel::<Queued>();
-        let cancels: Arc<Mutex<HashMap<JobId, Arc<AtomicBool>>>> = Default::default();
-        let cancels_w = cancels.clone();
+        let flags: Arc<Mutex<HashMap<JobId, Flags>>> = Default::default();
+        let flags_w = flags.clone();
         thread::Builder::new()
             .name("windfm-ops".into())
             .spawn(move || {
                 for q in rx {
                     {
-                        let mut run =
-                            Run::new(q.id, vfs.as_ref(), &q.cancel, &report, size.as_deref());
+                        let mut run = Run::new(
+                            q.id,
+                            vfs.as_ref(),
+                            &q.cancel,
+                            &q.pause,
+                            &report,
+                            size.as_deref(),
+                        );
                         run_job(&mut run, &q.spec);
                     }
-                    cancels_w.lock().unwrap().remove(&q.id);
+                    flags_w.lock().unwrap().remove(&q.id);
                 }
             })
             .expect("spawn ops thread");
         Engine {
             tx,
             next: Arc::new(AtomicU64::new(1)),
-            cancels,
+            flags,
         }
     }
 
     pub fn submit(&self, spec: JobSpec) -> JobId {
         let id = JobId(self.next.fetch_add(1, Ordering::Relaxed));
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.cancels.lock().unwrap().insert(id, cancel.clone());
-        let _ = self.tx.send(Queued { id, spec, cancel });
+        let f = Flags::default();
+        self.flags.lock().unwrap().insert(id, f.clone());
+        let _ = self.tx.send(Queued {
+            id,
+            spec,
+            cancel: f.cancel,
+            pause: f.pause,
+        });
         id
     }
 
     /// 取消一个任务：进行中的尽快停下，排队中的启动即结束。
+    ///
+    /// 同时解除暂停：暂停中的任务停在 `wait_while_paused` 的轮询里，只置取消标志的话
+    /// 那个循环确实会退出（它也查取消），但先解暂停能让它立刻走，不必等下一次轮询。
     pub fn cancel(&self, id: JobId) {
-        if let Some(c) = self.cancels.lock().unwrap().get(&id) {
-            c.store(true, Ordering::Relaxed);
+        if let Some(f) = self.flags.lock().unwrap().get(&id) {
+            f.pause.store(false, Ordering::Relaxed);
+            f.cancel.store(true, Ordering::Relaxed);
         }
     }
 
     pub fn cancel_all(&self) {
-        for c in self.cancels.lock().unwrap().values() {
-            c.store(true, Ordering::Relaxed);
+        for f in self.flags.lock().unwrap().values() {
+            f.pause.store(false, Ordering::Relaxed);
+            f.cancel.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// 暂停 / 恢复一个任务。进行中的停在两次读写之间，排队中的等轮到它再停。
+    pub fn set_paused(&self, id: JobId, on: bool) {
+        if let Some(f) = self.flags.lock().unwrap().get(&id) {
+            f.pause.store(on, Ordering::Relaxed);
+        }
+    }
+
+    pub fn is_paused(&self, id: JobId) -> bool {
+        self.flags
+            .lock()
+            .unwrap()
+            .get(&id)
+            .is_some_and(|f| f.pause.load(Ordering::Relaxed))
     }
 
     /// 队列里（含进行中）还有多少任务。
     pub fn pending(&self) -> usize {
-        self.cancels.lock().unwrap().len()
+        self.flags.lock().unwrap().len()
     }
 }
 
@@ -198,6 +237,98 @@ mod tests {
             let m = fs::metadata(d.join(p)).unwrap().modified().unwrap();
             assert_eq!(m, old, "{p} 的修改时间应与源目录一致（TC 的 CopyDirDate）");
         }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// 暂停要真的把传输停住（而不是只改个标志），恢复后接着传完；
+    /// 暂停中取消也要能退出来——否则任务会卡在轮询里出不去。
+    #[test]
+    fn 暂停停住传输_恢复后继续_暂停中可取消() {
+        let d = temp("pause");
+        fs::create_dir(d.join("dst")).unwrap();
+        // 几个大文件：分块循环里才有机会查到暂停标志
+        for i in 0..4 {
+            fs::write(d.join(format!("big{i}.bin")), vec![7u8; 3 << 20]).unwrap();
+        }
+        let sources: Vec<PathBuf> = (0..4).map(|i| d.join(format!("big{i}.bin"))).collect();
+        let (e, rx) = engine();
+        let id = e.submit(JobSpec {
+            kind: JobKind::Copy,
+            sources: sources.clone(),
+            dest_dir: Some(d.join("dst")),
+        });
+
+        // 等它真的开始搬，再按暂停
+        let mut seen_progress = false;
+        while !seen_progress {
+            match rx.recv_timeout(Duration::from_secs(10)).expect("事件超时") {
+                JobEvent::Progress { bytes_done, .. } if bytes_done > 0 => seen_progress = true,
+                JobEvent::Finished { .. } => panic!("还没来得及暂停就复制完了，样本要更大"),
+                _ => {}
+            }
+        }
+        e.set_paused(id, true);
+        assert!(e.is_paused(id));
+
+        // 暂停后应当收到一帧 paused=true，且此后字节数不再增长
+        let mut at_pause = None;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(300)) {
+                Ok(JobEvent::Progress {
+                    paused, bytes_done, ..
+                }) => {
+                    if paused {
+                        at_pause = Some(bytes_done);
+                        break;
+                    }
+                }
+                Ok(JobEvent::Finished { .. }) => panic!("暂停没生效，任务跑完了"),
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+        let at_pause = at_pause.expect("应收到 paused=true 的进度");
+        std::thread::sleep(Duration::from_millis(300));
+        // 静默期内不应再有新的字节进度
+        while let Ok(ev) = rx.try_recv() {
+            if let JobEvent::Progress {
+                bytes_done, paused, ..
+            } = ev
+            {
+                assert!(
+                    paused || bytes_done == at_pause,
+                    "暂停期间不该继续传输：{bytes_done} > {at_pause}"
+                );
+            }
+        }
+
+        // 恢复，跑到完
+        e.set_paused(id, false);
+        assert!(!e.is_paused(id));
+        let (cancelled, errs, _) = drain(&rx, |_| (Decision::Overwrite, true));
+        assert!(!cancelled);
+        assert_eq!(errs, 0);
+        for i in 0..4 {
+            assert_eq!(
+                fs::metadata(d.join(format!("dst/big{i}.bin")))
+                    .unwrap()
+                    .len(),
+                3 << 20
+            );
+        }
+
+        // 暂停中取消：不能卡在轮询里
+        let id2 = e.submit(JobSpec {
+            kind: JobKind::Copy,
+            sources,
+            dest_dir: Some(d.join("dst")),
+        });
+        e.set_paused(id2, true);
+        e.cancel(id2);
+        let (cancelled, _, _) = drain(&rx, |_| (Decision::Overwrite, true));
+        assert!(cancelled, "暂停中取消应当能退出来");
+        assert!(!e.is_paused(id2), "取消时要顺手解掉暂停");
         let _ = fs::remove_dir_all(&d);
     }
 
