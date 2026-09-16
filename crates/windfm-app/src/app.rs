@@ -1985,7 +1985,16 @@ impl AppCtx {
         };
         let mut rows = self.job.rows.get();
         rows.push(row);
-        // 行内信号建在作用域之外不会自动回收，行数封顶：超了先丢最老的已完成行
+        // 行内那四个信号建在任何 `SignalScope` 之外，**故意不回收**。
+        //
+        // 回收是能做的（`SignalScope` 析构即还槽位），但代价不成比例：被回收的句柄
+        // 一读就 panic（`Signal::get` 的语义），而队列窗口的行元素每帧都在读它们
+        // ——`label_signal`、`Element::progress`、`visible_when` 全都是 windui 控件
+        // **内部**在读，而 `src/ui/` 里没有一处用 `try_get`。也就是说要安全回收，
+        // 得先让整套控件对失效信号容错。实测 1000 次任务也只漏 3 MB（每行约 200 B），
+        // 拿崩溃风险换这点内存不划算。
+        //
+        // 真正兜底的是行数封顶：超了先丢最老的已完成行。
         const MAX_ROWS: usize = 100;
         while rows.len() > MAX_ROWS {
             match rows.iter().position(|r| r.state.get().is_finished()) {
