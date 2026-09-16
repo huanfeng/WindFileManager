@@ -92,6 +92,10 @@ const HEX_LIMIT: usize = 4 * 1024;
 const LIST_LIMIT: usize = 500;
 /// 送进解码器的图片字节上限。超过这个尺寸的图解码本身就会卡住光标移动。
 const IMAGE_LIMIT: u64 = 32 * 1024 * 1024;
+/// 像素数上限。**压缩后的字节数说明不了解码后要占多少内存**：一张 32 MB 的 JPEG
+/// 可以是 10000×8000，解成 RGBA 就是 320 MB，光标扫过去那一下整个界面都会顿住。
+/// 四千万像素大约是 8000×5000，比任何相机直出都宽裕。
+const IMAGE_PIXEL_LIMIT: u64 = 40_000_000;
 
 /// 光标变化后调用；预览关闭或目标未变时什么都不做。
 pub fn maybe_refresh(app: &Rc<AppCtx>) {
@@ -279,6 +283,21 @@ fn make_image(vfs: &dyn windfm_vfs::Vfs, path: &Path, title: &str, size: u64) ->
     let is_svg = fmt == "SVG";
     if dims.is_none() && !is_svg {
         return None;
+    }
+    // 尺寸是从文件头读出来的，解码之前就能拦住——这正是不按字节数设限的意义
+    if let Some((w, h)) = dims {
+        if u64::from(w) * u64::from(h) > IMAGE_PIXEL_LIMIT {
+            return Some(Preview::Info {
+                title: title.to_string(),
+                lines: vec![
+                    format!("{w} × {h} · {fmt} · {}", human_size(size)),
+                    format!(
+                        "图片过大，不预览——解码后约需 {}",
+                        human_size(u64::from(w) * u64::from(h) * 4)
+                    ),
+                ],
+            });
+        }
     }
     let info = match dims {
         Some((w, h)) => format!("{w} × {h} · {fmt} · {}", human_size(size)),

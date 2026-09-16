@@ -392,6 +392,29 @@ mod tab_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// 切走的标签要把条目表还回去：切回来本来就重读，留着只是白占内存
+    /// （一个三万项的目录约 3.5 MB）。光标与标记按名字存，不受影响。
+    #[test]
+    fn 切走的标签释放条目表() {
+        let (root, dir, app) = test_fixture::app_in_temp("tab-entries");
+        app.new_tab(0, Some(dir.join("sub")));
+        // 回到第一个标签：刚才那个（第 2 个）被换进槽里，它的条目表该空了
+        app.switch_tab(0, 0);
+        let slot_has_entries = app.tabs[0]
+            .borrow()
+            .iter()
+            .flatten()
+            .any(|st| !st.entries.is_empty());
+        assert!(!slot_has_entries, "槽里的标签不该继续持有条目表");
+        // 切过去会重新读目录（异步，这里只断言已发起），所以释放掉是无损的
+        let p = app.pane(0).borrow();
+        assert!(
+            p.loading || p.pending_path.is_some() || !p.entries.is_empty(),
+            "切过去应当重读目录"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// 重开关闭的标签：没有可重开的时候不能假装成功（Ctrl+Shift+T 要据此置灰）。
     #[test]
     fn 有没有可重开的标签() {
@@ -1328,7 +1351,12 @@ impl AppCtx {
             let Some(incoming) = slots[to].take() else {
                 return;
             };
-            let outgoing = std::mem::replace(&mut *self.pane(idx).borrow_mut(), incoming);
+            let mut outgoing = std::mem::replace(&mut *self.pane(idx).borrow_mut(), incoming);
+            // 切走的标签把条目表还给系统：切回来时下面那句 `refresh` 本来就要重读，
+            // 留着只是白占内存——一个三万项的目录约 3.5 MB，访问过几个就很可观。
+            // 光标与标记按**名字**存（`Selection`），不受影响。
+            outgoing.entries = Vec::new();
+            outgoing.all_entries = Vec::new();
             slots[cur] = Some(outgoing);
         }
         self.cur_tab[idx].set(to);
