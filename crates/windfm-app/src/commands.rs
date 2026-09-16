@@ -294,17 +294,12 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
                 ctx.toast("没有可操作的文件");
                 return true;
             }
-            let dest = app.pane(other).borrow().path.to_string_lossy().into_owned();
-            let (kind, title) = if cmd == Command::Copy {
-                (InputKind::Copy, "复制")
-            } else {
-                (InputKind::Move, "移动")
-            };
-            let hint = format!("{title} {} 项到：", targets.len());
+            let dest = app.pane(other).borrow().path.clone();
+            let copy = cmd == Command::Copy;
             if app.config.borrow().confirm_copy {
-                crate::ui::open_input(app, ctx, kind, title, &hint, &dest);
+                crate::ui::open_transfer(app, ctx, copy, targets, &dest);
             } else {
-                submit_transfer(app, ctx, cmd == Command::Copy, targets, PathBuf::from(dest));
+                submit_transfer(app, ctx, copy, targets, dest);
             }
         }
         Command::Pack => {
@@ -1121,6 +1116,7 @@ pub fn submit_transfer(
     sources: Vec<PathBuf>,
     dest: PathBuf,
 ) {
+    app.remember_dest(&dest);
     // 提示发往主窗（`app.toast_*`）：从对话框里调到这儿时对话框正要关，它自己的提示会丢
     // 压缩包文件本身对外是普通文件（metadata 不报目录），但作为复制目标它就是"包根目录"：
     // 打包（目标栏是 zip）走的正是这条路，不能被"不是目录"挡住
@@ -1220,11 +1216,6 @@ pub fn input_ok(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
                 return;
             }
             go_to_text(app, ctx, pane, &text);
-        }
-        InputKind::Copy | InputKind::Move => {
-            let targets = app.pane(pane).borrow().target_paths();
-            let dest = expand_path(&text, &app.pane(pane).borrow().path);
-            submit_transfer(app, ctx, matches!(kind, InputKind::Copy), targets, dest);
         }
         InputKind::Pack => {
             if text.is_empty() {

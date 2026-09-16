@@ -571,8 +571,6 @@ pub enum InputKind {
         old: String,
     },
     GoTo,
-    Copy,
-    Move,
     /// 打包：文本是目标 zip 路径。
     Pack,
     /// 解包：文本是目标目录；列表是要解的压缩包。
@@ -688,6 +686,12 @@ pub struct JobRow {
 /// 对话框绑定的状态。对话框是独立的模态窗口（`ui::open_input` 等打开），内容从这些
 /// 信号读；`*_kind` / `conflict_reply` 记"确定之后要做什么"。全部是 `Copy` 句柄或 `RefCell`。
 pub struct Dialogs {
+    /// 复制 / 移动对话框：目标路径正文。
+    pub transfer_dest: Signal<String>,
+    /// 这次是复制还是移动（标题、按钮文字与提交分支都看它）。
+    pub transfer_copy: Cell<bool>,
+    /// 这次要搬的东西。对话框弹出时定下，期间面板的选择再变也不影响。
+    pub transfer_targets: RefCell<Vec<PathBuf>>,
     pub input_hint: Signal<String>,
     pub input_text: Signal<String>,
     /// 输入框打开时的预置选区（字符索引）；`None` 全选。重命名只选主名用。
@@ -704,6 +708,9 @@ pub struct Dialogs {
 impl Dialogs {
     fn new() -> Self {
         Self {
+            transfer_dest: signal(String::new()),
+            transfer_copy: Cell::new(true),
+            transfer_targets: RefCell::new(Vec::new()),
             input_hint: signal(String::new()),
             input_text: signal(String::new()),
             input_select: std::cell::Cell::new(None),
@@ -764,6 +771,9 @@ pub struct InlineRename {
 }
 
 /// 标签条上的一项。
+/// 传输目标历史的上限。再多就该去常用目录里找了。
+const DEST_HISTORY: usize = 12;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TabLabel {
     pub title: String,
@@ -827,6 +837,9 @@ pub struct AppCtx {
     pub theme: RefCell<Option<ThemeHandle>>,
     /// 每栏最近关闭的标签目录（Ctrl+Shift+T 重开），最多留 20 个。
     pub closed_tabs: [RefCell<Vec<PathBuf>>; 2],
+    /// 最近用过的复制 / 移动目标（新的在前，去重，上限 [`DEST_HISTORY`]）。
+    /// 搬东西常常是"再往同一个地方搬一次"，这份表比重新翻目录快得多。
+    pub dest_history: RefCell<Vec<PathBuf>>,
     /// 就地重命名（F2）：见 [`InlineRename`]。同一时刻只可能有一处。
     pub inline_rename: Signal<Vec<InlineRename>>,
     /// 就地重命名输入框的正文。
@@ -957,6 +970,7 @@ impl AppCtx {
             settings: crate::settings::SettingsUi::new(),
             theme: RefCell::new(None),
             closed_tabs: [RefCell::new(Vec::new()), RefCell::new(Vec::new())],
+            dest_history: RefCell::new(Vec::new()),
             inline_rename: signal(Vec::new()),
             rename_text: signal(String::new()),
             edit_path: [signal(Vec::new()), signal(Vec::new())],
@@ -1182,6 +1196,14 @@ impl AppCtx {
             });
         }
         on
+    }
+
+    /// 记一个用过的传输目标。同一个地方再用就提到最前，不堆重复项。
+    pub fn remember_dest(&self, p: &Path) {
+        let mut v = self.dest_history.borrow_mut();
+        v.retain(|x| x != p);
+        v.insert(0, p.to_path_buf());
+        v.truncate(DEST_HISTORY);
     }
 
     /// 还在跑（未完成）的任务数——退出前据此拦一下。

@@ -3,6 +3,7 @@
 //! 除两个面板正文外，所有按钮与输入框都 `focusable(false)`：Tab 焦点环因此只剩
 //! 左右两个面板，Tab 就是"切换活动栏"——TC 的手感。
 
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use windui::core::EventCtx;
@@ -660,6 +661,211 @@ fn dialog_footer(ok_label: &str, ok: impl FnMut(&mut EventCtx) + 'static) -> Ele
                 .on_click(|ctx| ctx.request_close()),
         )
         .child(Element::button(ok_label.to_string()).small().on_click(ok))
+}
+
+/// 复制 / 移动对话框：一个目标路径输入框，外加几条"少打字"的通路——另一栏、本栏、
+/// 最近去过的目标、常用目录、系统的选目录框。
+///
+/// 为什么不沿用那个通用的单行输入框：搬东西时最费事的从来不是敲确认，而是把目标
+/// 路径找出来。TC 在这里给了一排快捷入口，实测能省掉绝大多数手打。
+pub fn open_transfer(
+    app: &Rc<AppCtx>,
+    ctx: &mut EventCtx,
+    copy: bool,
+    targets: Vec<PathBuf>,
+    dest: &Path,
+) {
+    let d = &app.dialogs;
+    d.transfer_copy.set(copy);
+    *d.transfer_targets.borrow_mut() = targets;
+    d.transfer_dest.set(dest.to_string_lossy().into_owned());
+    let app2 = app.clone();
+    let title = if copy { "复制" } else { "移动" };
+    ctx.open_window(
+        dialog_window(title, 560, 300, "windfm.transfer").content(move || transfer_content(app2)),
+    );
+}
+
+fn transfer_content(app: Rc<AppCtx>) -> Element {
+    let d = &app.dialogs;
+    let text = d.transfer_dest;
+    let copy = d.transfer_copy.get();
+    let n = d.transfer_targets.borrow().len();
+    let what = d
+        .transfer_targets
+        .borrow()
+        .first()
+        .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    let head = if n == 1 {
+        format!("{} {what} 到：", if copy { "复制" } else { "移动" })
+    } else {
+        format!(
+            "{} {what} 等 {n} 项到：",
+            if copy { "复制" } else { "移动" }
+        )
+    };
+
+    let app_ok = app.clone();
+    let submit = move |ctx: &mut EventCtx| transfer_ok(&app_ok, ctx);
+    let submit2 = submit.clone();
+
+    let input = Element::text_input(text, "目标目录")
+        .width_match()
+        .autofocus_take_select_all()
+        .on_submit(move |ctx| submit(ctx));
+
+    // 一排快捷落点：另一栏 / 本栏 / 浏览…
+    let pane = app.active_pane();
+    let other_dir = app.pane(AppCtx::other(pane)).borrow().path.clone();
+    let cur_dir = app.pane(pane).borrow().path.clone();
+    let set_to = |text: Signal<String>, p: PathBuf| {
+        move |ctx: &mut EventCtx| {
+            text.set(p.to_string_lossy().into_owned());
+            ctx.mark_dirty_all();
+        }
+    };
+    let app_browse = app.clone();
+    let quick = Element::row()
+        .width_match()
+        .spacing(6)
+        .cross(Align::Center)
+        .child(
+            Element::button("另一栏")
+                .small()
+                .outline_soft()
+                .neutral()
+                .focusable(false)
+                .tooltip(other_dir.to_string_lossy().into_owned())
+                .on_click(set_to(text, other_dir)),
+        )
+        .child(
+            Element::button("本栏")
+                .small()
+                .outline_soft()
+                .neutral()
+                .focusable(false)
+                .tooltip(cur_dir.to_string_lossy().into_owned())
+                .on_click(set_to(text, cur_dir)),
+        )
+        .child(Element::flex_spacer())
+        .child(
+            Element::button("浏览…")
+                .small()
+                .outline_soft()
+                .neutral()
+                .focusable(false)
+                .on_click(move |ctx| {
+                    let start = crate::commands::expand_path(
+                        &text.get(),
+                        &app_browse.pane(app_browse.active_pane()).borrow().path,
+                    );
+                    let dlg = windui::platform::PickDialog::new()
+                        .title("选择目标目录")
+                        .directory(if start.is_dir() {
+                            start
+                        } else {
+                            std::env::temp_dir()
+                        });
+                    // 结果在对话框关闭、事件分发完全返回之后才回来，故这里只能写信号
+                    ctx.request_pick_folder(dlg, move |picked| {
+                        if let Some(p) = picked {
+                            text.set(p.to_string_lossy().into_owned());
+                        }
+                    });
+                }),
+        );
+
+    // 最近去过的目标 + 常用目录：点一下即填入
+    let mut recent = Element::col().width_match().spacing(2);
+    let mut any = false;
+    for p in app.dest_history.borrow().iter().take(6) {
+        any = true;
+        recent = recent.child(dest_shortcut(text, p.clone(), "recent"));
+    }
+    for h in app.hotdirs.borrow().iter().take(8) {
+        let path = crate::commands::expand_path(&h.path, &app.pane(pane).borrow().path);
+        any = true;
+        recent = recent.child(dest_shortcut(text, path, "star"));
+    }
+    if !any {
+        recent = recent.child(
+            Element::label("（还没有最近目标；常用目录见 hotdirs.toml）")
+                .fg_role(Role::TextMuted)
+                .font_size(12.0),
+        );
+    }
+
+    let body = Element::col()
+        .width_match()
+        .spacing(8)
+        .child(Element::label(head).width_match().fg_role(Role::TextMuted))
+        .child(input)
+        .child(quick)
+        .child(
+            Element::scroll()
+                .width_match()
+                .height(120)
+                .bg_role(Role::Surface)
+                .border_role(Role::Divider, 1)
+                .corner(6.0)
+                .child(recent.padding(4)),
+        );
+    dialog_body(
+        body,
+        dialog_footer(if copy { "复制" } else { "移动" }, move |ctx| {
+            submit2(ctx)
+        }),
+    )
+}
+
+/// 目标候选的一行：图标 + 路径，点一下填进输入框。
+fn dest_shortcut(text: Signal<String>, path: PathBuf, icon: &str) -> Element {
+    let th = windui::theme::current();
+    let label = path.to_string_lossy().into_owned();
+    let set = label.clone();
+    Element::row()
+        .width_match()
+        .height(24)
+        .spacing(6)
+        .padding_xy(6, 0)
+        .cross(Align::Center)
+        .corner(4.0)
+        .clickable()
+        .focusable(false)
+        .on_click(move |ctx| {
+            text.set(set.clone());
+            ctx.mark_dirty_all();
+        })
+        .child(
+            Element::image_svg(crate::svg_icons::svg(icon).unwrap_or("").as_bytes(), None)
+                .tint(th.palette.text_muted)
+                .size(14, 14),
+        )
+        .child(
+            Element::label(label)
+                .weight(1.0)
+                .max_lines(1)
+                .font_size(12.0),
+        )
+}
+
+/// 传输对话框的确定：关窗 + 提交任务。
+fn transfer_ok(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
+    ctx.request_close();
+    let text = app.dialogs.transfer_dest.get();
+    if text.trim().is_empty() {
+        return;
+    }
+    let copy = app.dialogs.transfer_copy.get();
+    let targets = std::mem::take(&mut *app.dialogs.transfer_targets.borrow_mut());
+    if targets.is_empty() {
+        return;
+    }
+    let pane = app.active_pane();
+    let base = app.pane(pane).borrow().path.clone();
+    let dest = crate::commands::expand_path(&text, &base);
+    commands::submit_transfer(app, ctx, copy, targets, dest);
 }
 
 /// 单行输入对话框（新建、重命名、复制到、跳转…）。`kind` 决定确定之后做什么。
