@@ -469,6 +469,34 @@ struct RightDrag {
     moved: bool,
     down_ms: u64,
     last_row: usize,
+    /// 指针最近的位置：进度环画在它旁边，菜单也从这里弹。
+    pos: Point,
+    /// 已按住的比例 0..1。由 on_update 算好放这儿——paint 拿不到 EventCtx，
+    /// 也就读不到时钟。
+    frac: f32,
+    /// 菜单是否已经弹过。弹过之后这次按住就只剩"等你松手"，别再弹第二次。
+    fired: bool,
+}
+
+/// 右键长按进度环的半径与线宽（逻辑像素）。
+const HOLD_RING_R: f32 = 9.0;
+const HOLD_RING_W: f32 = 2.5;
+
+/// 画一段从正上方顺时针扫过 `frac` 圈的弧。
+///
+/// Canvas 没有弧原语，用折线逼近；32 段在这个半径下已经看不出棱角。
+fn arc(canvas: &mut dyn Canvas, cx: f32, cy: f32, frac: f32, color: windui::geometry::Color) {
+    const SEGS: usize = 32;
+    let start = -std::f32::consts::FRAC_PI_2;
+    let sweep = std::f32::consts::TAU * frac.clamp(0.0, 1.0);
+    let n = ((SEGS as f32 * frac).ceil() as usize).max(1);
+    let pts: Vec<(f32, f32)> = (0..=n)
+        .map(|i| {
+            let t = start + sweep * (i as f32 / n as f32);
+            (cx + HOLD_RING_R * t.cos(), cy + HOLD_RING_R * t.sin())
+        })
+        .collect();
+    canvas.draw_polyline(&pts, HOLD_RING_W, &Paint::fill(color));
 }
 
 pub struct Body {
@@ -737,6 +765,33 @@ impl Body {
         );
     }
 
+    /// 右键按住期间，指针旁的一圈进度环：转满即弹菜单。
+    ///
+    /// TC 在这里也画一个小进度，作用是把"还要按多久"说清楚——没有它的话，长按
+    /// 与"右键点一下标记"在手感上完全分不开，只能靠试。
+    fn paint_right_hold(&self, canvas: &mut dyn Canvas, pal: &windui::theme::Palette) {
+        let Some(rd) = self.right.as_ref() else { return };
+        if rd.moved || rd.fired {
+            return;
+        }
+        let frac = rd.frac;
+        let (cx, cy) = (rd.pos.x as f32 + 16.0, rd.pos.y as f32 + 16.0);
+        // 底盘：环压在文件名上也要看得清
+        canvas.fill_circle(
+            cx,
+            cy,
+            HOLD_RING_R + HOLD_RING_W,
+            &Paint::fill(pal.surface),
+        );
+        arc(canvas, cx, cy, 1.0, pal.divider);
+        if frac > 0.0 {
+            arc(canvas, cx, cy, frac, pal.accent);
+        }
+        // 按住期间没有任何事件进来，靠这句把下一帧要出来——它同时也是 on_update
+        // 能发现"时间到了"的唯一动力。
+        windui::anim::request_repaint();
+    }
+
     fn update_drag(&mut self, ctx: &mut EventCtx, pos: Point) {
         // 拖出窗口：交给系统拖放（可落到资源管理器、桌面、别的程序）。内部拖放到此结束；
         // DoDragDrop 自带消息泵，必须在回调栈之外跑，所以 defer_blocking。
@@ -898,6 +953,7 @@ impl Body {
                     }
                 }
                 if let Some(rd) = self.right.as_mut() {
+                    rd.pos = p.pos;
                     if let Some(r) = row {
                         if r != rd.last_row {
                             rd.moved = true;
@@ -1062,6 +1118,9 @@ impl Body {
                             moved: false,
                             down_ms: ctx.now_ms(),
                             last_row: r,
+                            pos: p.pos,
+                            frac: 0.0,
+                            fired: false,
                         });
                         ctx.capture();
                     }
@@ -1084,10 +1143,10 @@ impl Body {
             PointerKind::Up if p.button == MouseButton::Right => {
                 if let Some(rd) = self.right.take() {
                     ctx.release_capture();
-                    let delay = self.app.config.borrow().right_menu_delay_ms;
-                    if !rd.moved && ctx.now_ms().saturating_sub(rd.down_ms) >= delay {
-                        self.context_menu(ctx, p.pos);
-                    }
+                    // 菜单已经在按住够时长的那一刻弹过了（见 on_update），这里只收尾。
+                    // 松手才弹的旧做法有两个毛病：按住期间毫无反馈，不知道还要按多久；
+                    // 以及"按住—松开"才生效，与所有系统的长按手势都不一样。
+                    let _ = rd;
                     ctx.mark_dirty();
                     return true;
                 }
@@ -1264,6 +1323,22 @@ impl Widget for Body {
     }
 
     fn on_update(&mut self, ctx: &mut EventCtx) {
+        // 右键按住够时长就**当场**弹菜单，不等松手。
+        //
+        // 放在 on_update 而不是某个事件里：按住不动时根本没有事件进来，只有每帧的
+        // 这一趟能发现"时间到了"。paint 里那圈进度环会持续请求下一帧（见
+        // `paint_right_hold`），这条路才有人走。
+        if let Some(rd) = self.right.as_mut() {
+            let delay = self.app.config.borrow().right_menu_delay_ms;
+            let held = ctx.now_ms().saturating_sub(rd.down_ms);
+            rd.frac = (held as f32 / delay.max(1) as f32).clamp(0.0, 1.0);
+            if !rd.moved && !rd.fired && held >= delay {
+                rd.fired = true;
+                let pos = rd.pos;
+                self.context_menu(ctx, pos);
+                ctx.mark_dirty();
+            }
+        }
         commands::run_pending(&self.app, ctx);
         // 就地编辑框刚收掉：焦点跟着它一起没了，按键分发会无处可去（windui 的
         // dispatch_key 目标是 Option<NodeId>，None 时整个事件被丢弃），抢回来。
@@ -1473,6 +1548,7 @@ impl Widget for Body {
         drop(p);
         self.paint_rubber_band(bounds, canvas, pal);
         self.paint_drag_overlay(bounds, canvas, pal);
+        self.paint_right_hold(canvas, pal);
     }
 
     fn on_event(&mut self, ctx: &mut EventCtx, ev: &Event) -> bool {
