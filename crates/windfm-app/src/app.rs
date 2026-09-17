@@ -38,6 +38,11 @@ pub enum UiMsg {
     },
     /// 图标线程取回的一批（见 `icons.rs`）。
     Icons(crate::icons::IconBatch),
+    /// 预览线程算好的一份（见 `preview.rs`）。`gen` 对不上就是过期结果，丢掉。
+    Preview {
+        gen: u64,
+        preview: crate::preview::Preview,
+    },
     Job(JobEvent),
     /// 当前目录有变化（监视器合并后的通知）。
     DirChanged {
@@ -879,6 +884,9 @@ pub struct AppCtx {
     pub quick_view: Signal<bool>,
     /// 快速预览的内容（文本或图片路径），随光标变化重建。
     pub preview: Signal<Vec<crate::preview::Preview>>,
+    /// 预览请求的代号：滚动很快时多个请求在路上，回来对不上号的丢掉。
+    pub preview_gen: Cell<u64>,
+    pub preview_worker: crate::preview::PreviewWorker,
     /// 面板内拖放进行中的状态。
     pub drag: RefCell<Option<DragState>>,
     /// 每栏正文控件的节点 id：拖放时据此从节点树读当前几何算落点。
@@ -933,6 +941,11 @@ impl AppCtx {
         ));
         let engine = Engine::with_size(vfs.clone(), Some(size.clone()), move |ev| {
             let _ = tx_engine.send(UiMsg::Job(ev));
+        });
+        // 预览工要在 vfs / tx 被移进结构体之前建好。
+        let preview_worker = crate::preview::PreviewWorker::new(vfs.clone(), {
+            let tx = tx.clone();
+            move |gen, preview| tx.send(UiMsg::Preview { gen, preview }).is_ok()
         });
         // 并发上限按卷算，见 windfm_ops::Limits 与配置项上的说明。
         engine.set_limits(windfm_ops::Limits {
@@ -1023,6 +1036,8 @@ impl AppCtx {
             drives: RefCell::new(windfm_shell::list_drives()),
             quick_view: signal(false),
             preview: signal(Vec::new()),
+            preview_gen: Cell::new(0),
+            preview_worker,
             drag: RefCell::new(None),
             pane_nodes: [Cell::new(None), Cell::new(None)],
             pending_ui: RefCell::new(Vec::new()),
@@ -1747,6 +1762,13 @@ impl AppCtx {
             }
             UiMsg::Icons(batch) => {
                 if self.icons.borrow_mut().deliver(batch) {
+                    ctx.mark_dirty_all();
+                }
+            }
+            UiMsg::Preview { gen, preview } => {
+                // 代号对不上 = 光标早就挪开了，这是一份过期结果。
+                if gen == self.preview_gen.get() {
+                    self.preview.set(vec![preview]);
                     ctx.mark_dirty_all();
                 }
             }

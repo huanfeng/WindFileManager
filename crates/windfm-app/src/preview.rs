@@ -7,12 +7,15 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::mpsc;
 
 use windui::prelude::*;
 
 use windfm_core::entry::EntryKind;
 use windfm_core::format::{format_time, human_size};
 use windfm_core::{natural_cmp, Entry};
+
+use windfm_vfs::VfsRef;
 
 use crate::app::AppCtx;
 
@@ -48,6 +51,10 @@ pub enum ImageSource {
 #[derive(Clone, Debug)]
 pub enum Preview {
     Empty,
+    /// 后台正在读。标题先摆出来，免得看着像还停在上一个文件上。
+    Loading {
+        title: String,
+    },
     Text {
         title: String,
         /// 编码 · 行数 · 大小
@@ -97,6 +104,59 @@ const IMAGE_LIMIT: u64 = 32 * 1024 * 1024;
 /// 四千万像素大约是 8000×5000，比任何相机直出都宽裕。
 const IMAGE_PIXEL_LIMIT: u64 = 40_000_000;
 
+/// 预览的后台工：一条线程，**只做最新**的那个请求。
+///
+/// 搬到后台是因为 `make_preview` 会真去开文件：一个大压缩包要把整张中央目录读进来
+/// 解析，在 UI 线程上就是光标一停、界面卡住一截。
+///
+/// 只做最新的那个同样要紧。按住方向键滚动时光标每帧都在变，若逐个都做，工人会排着队
+/// 把沿途每一个大包都完整打开一遍，等你停下时它还在补做几秒钟前的那些。取到一个请求
+/// 后先把通道里积压的抽干、只留末一个，才是"你停在哪就看哪"。
+pub struct PreviewWorker {
+    req: mpsc::Sender<Req>,
+}
+
+struct Req {
+    gen: u64,
+    path: Option<PathBuf>,
+    show_hidden: bool,
+}
+
+impl PreviewWorker {
+    /// `deliver` 在工作线程上被调用，把结果送回 UI 线程；返回 false 表示接收方已消失。
+    pub fn new(vfs: VfsRef, deliver: impl Fn(u64, Preview) -> bool + Send + 'static) -> Self {
+        let (req, rx) = mpsc::channel::<Req>();
+        std::thread::Builder::new()
+            .name("windfm-preview".into())
+            .spawn(move || {
+                while let Ok(first) = rx.recv() {
+                    // 积压的一律丢掉，只留最后一个——见类型上的说明。
+                    let mut r = first;
+                    while let Ok(newer) = rx.try_recv() {
+                        r = newer;
+                    }
+                    let p = match &r.path {
+                        Some(p) => make_preview(vfs.as_ref(), r.show_hidden, p),
+                        None => Preview::Empty,
+                    };
+                    if !deliver(r.gen, p) {
+                        break;
+                    }
+                }
+            })
+            .expect("spawn preview thread");
+        Self { req }
+    }
+
+    pub fn request(&self, gen: u64, path: Option<PathBuf>, show_hidden: bool) {
+        let _ = self.req.send(Req {
+            gen,
+            path,
+            show_hidden,
+        });
+    }
+}
+
 /// 光标变化后调用；预览关闭或目标未变时什么都不做。
 pub fn maybe_refresh(app: &Rc<AppCtx>) {
     if !app.quick_view.get() {
@@ -119,11 +179,21 @@ pub fn refresh(app: &Rc<AppCtx>) {
     }
     let path = app.pane(app.active_pane()).borrow().cursor_path();
     LAST.with(|l| *l.borrow_mut() = path.clone());
-    let p = match path {
-        Some(p) => make_preview(app.vfs.as_ref(), app.show_hidden.get(), &p),
+    // 递增代号：滚动很快时会有多个请求在路上，回来的结果对不上号就丢掉。
+    let gen = app.preview_gen.get().wrapping_add(1);
+    app.preview_gen.set(gen);
+    // 先把标题换成新目标、正文写"正在读取…"。不换的话，慢的那一下看着像光标没动；
+    // 换成空白又会在每次按方向键时闪一下。
+    app.preview.set(vec![match &path {
+        Some(p) => Preview::Loading {
+            title: p
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.to_string_lossy().into_owned()),
+        },
         None => Preview::Empty,
-    };
-    app.preview.set(vec![p]);
+    }]);
+    app.preview_worker.request(gen, path, app.show_hidden.get());
 }
 
 /// 注册 `image` crate 的位图解码器。windui 内置只有 PNG 与 SVG，JPEG/GIF/BMP/WebP/ICO/TIFF
@@ -578,6 +648,15 @@ pub fn build(p: Preview) -> Element {
             .fill()
             .padding(12)
             .child(Element::label("Ctrl+Q 快速预览：把光标移到文件上").fg_role(Role::TextMuted)),
+        Preview::Loading { title } => shell(
+            title,
+            "正在读取…".into(),
+            Element::col().fill().padding(12).child(
+                Element::label("正在读取…")
+                    .fg_role(Role::TextMuted)
+                    .font_size(12.0),
+            ),
+        ),
         // 一行一个 label：多行 label 在滚动容器里量出的高度与实际绘制对不上（内容被
         // 推到中间、末尾裁掉），逐行的高度是确定的，滚动条也才准。行数封顶，
         // 24 KB 的文本头最多也就几百行，超出的部分本来就在"只显示前 24 KB"之外。
