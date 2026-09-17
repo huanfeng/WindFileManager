@@ -474,8 +474,6 @@ struct RightDrag {
     /// 已按住的比例 0..1。由 on_update 算好放这儿——paint 拿不到 EventCtx，
     /// 也就读不到时钟。
     frac: f32,
-    /// 菜单是否已经弹过。弹过之后这次按住就只剩"等你松手"，别再弹第二次。
-    fired: bool,
 }
 
 /// 右键长按进度环的半径与线宽（逻辑像素）。
@@ -770,8 +768,9 @@ impl Body {
     /// TC 在这里也画一个小进度，作用是把"还要按多久"说清楚——没有它的话，长按
     /// 与"右键点一下标记"在手感上完全分不开，只能靠试。
     fn paint_right_hold(&self, canvas: &mut dyn Canvas, pal: &windui::theme::Palette) {
+        // 弹出后 `self.right` 已被清空，环自然就没了，不需要再判"弹过没有"。
         let Some(rd) = self.right.as_ref() else { return };
-        if rd.moved || rd.fired {
+        if rd.moved {
             return;
         }
         let frac = rd.frac;
@@ -1120,7 +1119,6 @@ impl Body {
                             last_row: r,
                             pos: p.pos,
                             frac: 0.0,
-                            fired: false,
                         });
                         ctx.capture();
                     }
@@ -1143,7 +1141,8 @@ impl Body {
             PointerKind::Up if p.button == MouseButton::Right => {
                 if let Some(rd) = self.right.take() {
                     ctx.release_capture();
-                    // 菜单已经在按住够时长的那一刻弹过了（见 on_update），这里只收尾。
+                    // 走到这里说明没按够时长（够了的话 on_update 早就弹过菜单并把
+                    // `self.right` 清空了）——那这次右键就只是"点一下标记"，无需再做什么。
                     // 松手才弹的旧做法有两个毛病：按住期间毫无反馈，不知道还要按多久；
                     // 以及"按住—松开"才生效，与所有系统的长按手势都不一样。
                     let _ = rd;
@@ -1328,16 +1327,26 @@ impl Widget for Body {
         // 放在 on_update 而不是某个事件里：按住不动时根本没有事件进来，只有每帧的
         // 这一趟能发现"时间到了"。paint 里那圈进度环会持续请求下一帧（见
         // `paint_right_hold`），这条路才有人走。
-        if let Some(rd) = self.right.as_mut() {
+        let fire_at = if let Some(rd) = self.right.as_mut() {
             let delay = self.app.config.borrow().right_menu_delay_ms;
             let held = ctx.now_ms().saturating_sub(rd.down_ms);
             rd.frac = (held as f32 / delay.max(1) as f32).clamp(0.0, 1.0);
-            if !rd.moved && !rd.fired && held >= delay {
-                rd.fired = true;
-                let pos = rd.pos;
-                self.context_menu(ctx, pos);
-                ctx.mark_dirty();
-            }
+            (!rd.moved && held >= delay).then_some(rd.pos)
+        } else {
+            None
+        };
+        if let Some(pos) = fire_at {
+            // 菜单弹出**即结束**这次右键交互：状态清空、捕获放开。
+            //
+            // 只标一个"已弹过"是不够的：那样状态上仍是"右键按着"，菜单开着时移动
+            // 鼠标照样走右键拖动刷选那条路。而且菜单是模态的，这次按下的 Up 很可能
+            // 永远回不到面板——状态就一直挂着，直到下一次右键才被顶掉。
+            //
+            // 先放捕获再弹：还握着捕获的话，弹出的菜单收不到鼠标。
+            self.right = None;
+            ctx.release_capture();
+            self.context_menu(ctx, pos);
+            ctx.mark_dirty();
         }
         commands::run_pending(&self.app, ctx);
         // 就地编辑框刚收掉：焦点跟着它一起没了，按键分发会无处可去（windui 的
@@ -1885,6 +1894,80 @@ mod key_tests {
             fx.app.pane(0).borrow().pending_path,
             Some(fx.dir.join("sub"))
         );
+    }
+
+    #[test]
+    fn 右键长按弹出菜单后_不再处于按下态() {
+        // 回归：此前弹完只标一个"已弹过"，`self.right` 仍是 Some——状态上还是
+        // 右键按着，菜单开着时一动鼠标就走右键拖动刷选那条路。而菜单是模态的，
+        // 这次按下的 Up 很可能永远回不到面板，状态便一直挂着。
+        let mut fx = fixture("right-hold");
+        fx.app.config.borrow_mut().right_menu_delay_ms = 0;
+
+        fx.body.right = Some(RightDrag {
+            mark_on: true,
+            moved: false,
+            down_ms: 0,
+            last_row: 1,
+            pos: Point::new(20, 30),
+            frac: 0.0,
+        });
+
+        let body = &mut fx.body;
+        let res = windui::testing::run_with_ctx(|ctx| {
+            body.on_update(ctx);
+        });
+
+        assert!(res.menu.is_some(), "按住够时长应当弹出菜单");
+        assert!(
+            fx.body.right.is_none(),
+            "弹出后必须结束这次右键交互，否则移动鼠标会继续刷选"
+        );
+    }
+
+    #[test]
+    fn 没按够时长不弹菜单_状态留着等松手() {
+        let mut fx = fixture("right-short");
+        fx.app.config.borrow_mut().right_menu_delay_ms = 60_000;
+
+        fx.body.right = Some(RightDrag {
+            mark_on: true,
+            moved: false,
+            down_ms: 0,
+            last_row: 1,
+            pos: Point::new(20, 30),
+            frac: 0.0,
+        });
+
+        let body = &mut fx.body;
+        let res = windui::testing::run_with_ctx(|ctx| {
+            body.on_update(ctx);
+        });
+        assert!(res.menu.is_none(), "没按够就不该弹");
+        assert!(fx.body.right.is_some(), "还按着，状态得留着");
+    }
+
+    #[test]
+    fn 按住期间移动过就不再弹菜单() {
+        // 右键拖着刷选是另一种手势，刷完松手不该冒出个菜单。
+        let mut fx = fixture("right-moved");
+        fx.app.config.borrow_mut().right_menu_delay_ms = 0;
+
+        fx.body.right = Some(RightDrag {
+            mark_on: true,
+            moved: true,
+            down_ms: 0,
+            last_row: 1,
+            pos: Point::new(20, 30),
+            frac: 0.0,
+        });
+
+        let body = &mut fx.body;
+        let res = windui::testing::run_with_ctx(|ctx| {
+            body.on_update(ctx);
+        });
+        assert!(res.menu.is_none(), "移动过就是刷选手势，不弹菜单");
+        assert!(fx.body.right.is_some());
     }
 
     #[test]
