@@ -1,0 +1,19 @@
+# 行尾约定：仓库里一律存 LF。
+#
+# 在此之前本仓库没有任何约束，core.autocrlf 又是 false（磁盘上什么样就存什么样），
+# 于是 57 个源文件里 28 个 CRLF、29 个 LF 混着。后果不是"不好看"：任何一次用
+# sed / 脚本 / 换个编辑器改动，都会把整个文件的行尾翻一遍，几十行的真实改动被放大
+# 成几千行假 diff——既没法审，也会把 blame 和将来的合并搅烂。这正是它已经造成过的。
+#
+# 选 LF 而不是 CRLF：与同作者的 windui 仓库一致（那边 core.autocrlf=true，仓库内
+# 100% LF），也是 Rust 生态的惯例。eol=lf 写死工作区行为，不受各人 core.autocrlf
+# 设置影响——否则换台机器又会漂回去。
+* text=auto eol=lf
+
+# 二进制：别让任何行尾转换碰它们。
+*.ico binary
+*.png binary
+*.jpg binary
+*.ttf binary
+*.otf binary
+*.zip binary
