@@ -77,6 +77,15 @@ pub struct Config {
     pub confirm_copy: bool,
     /// TC 模式下右键按住多久算"要菜单"而不是"要标记"（毫秒）。
     pub right_menu_delay_ms: u64,
+    /// 同一个卷上同时进行的**传输**任务数（复制 / 移动）。
+    ///
+    /// 默认 1：同一块盘上两个大传输并行，总耗时往往比串行还长（机械盘来回寻道、
+    /// SSD 队列争用）。跨卷不受此限——各卷各算各的，D: 上的复制拦不住 E: 上的。
+    pub jobs_transfer_per_volume: usize,
+    /// 同一个卷上同时进行的**轻量**任务数（删除、算容量）。
+    ///
+    /// 与传输分开限流：它们主要动元数据、几乎不占带宽，不该被一个大复制堵住。
+    pub jobs_light_per_volume: usize,
     /// 右键菜单：`shell` = 系统原生菜单（打开方式、发送到、第三方扩展…，最前面附几项
     /// WindFM 的）；`windfm` = 只用 WindFM 自己的菜单。压缩包内与不支持的平台总是后者。
     pub context_menu: String,
@@ -171,6 +180,8 @@ impl Default for Config {
             confirm_delete: true,
             confirm_copy: true,
             right_menu_delay_ms: 500,
+            jobs_transfer_per_volume: 1,
+            jobs_light_per_volume: 2,
             context_menu: "shell".to_string(),
             date_format: "%Y-%m-%d %H:%M".to_string(),
             size_format: SizeFormat::Auto,

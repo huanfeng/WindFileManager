@@ -781,7 +781,11 @@ pub struct JobUi {
     pub progress: Signal<f32>,
     /// 扫描阶段：进度未知，任务条显示不确定进度条。
     pub scanning: Signal<bool>,
+    /// 任务条当前**跟踪**的那个任务。并发之后同时可能有多个在跑，条上只跟一个
+    /// （最早开始的那个）；它收工就交棒给下一个。逐个的控制在队列窗口里。
     pub current: Cell<Option<JobId>>,
+    /// 所有在跑的任务（不含容量计算），按开始顺序。条的显隐与"另有几个在跑"看它。
+    pub running: RefCell<Vec<JobId>>,
     /// 队列窗口的行（容量计算不进队列窗口）。
     pub rows: Signal<Vec<JobRow>>,
     /// 容量计算任务 → (面板, 目录路径, 条目名)，结果回来写进列表。
@@ -930,6 +934,11 @@ impl AppCtx {
         let engine = Engine::with_size(vfs.clone(), Some(size.clone()), move |ev| {
             let _ = tx_engine.send(UiMsg::Job(ev));
         });
+        // 并发上限按卷算，见 windfm_ops::Limits 与配置项上的说明。
+        engine.set_limits(windfm_ops::Limits {
+            transfer_per_volume: config.jobs_transfer_per_volume,
+            light_per_volume: config.jobs_light_per_volume,
+        });
         let (keymap, bad) = keymap_cfg.build();
         for b in bad {
             eprintln!("[windfm] keymap: {b}");
@@ -1000,6 +1009,7 @@ impl AppCtx {
                 progress: signal(0.0),
                 scanning: signal(false),
                 current: Cell::new(None),
+            running: RefCell::new(Vec::new()),
                 rows: signal(Vec::new()),
                 size_jobs: RefCell::new(Vec::new()),
             },
@@ -1518,13 +1528,44 @@ impl AppCtx {
     }
 
     /// 任务条后缀：队列里还排着几个。
-    fn queue_suffix(&self) -> String {
-        let n = self.engine.pending();
-        if n > 1 {
-            format!("（队列中还有 {} 个）", n - 1)
-        } else {
-            String::new()
+    /// 记下一个刚开跑的任务；条没在跟谁时由它接手。
+    fn note_running(&self, id: JobId) {
+        let mut r = self.job.running.borrow_mut();
+        if !r.contains(&id) {
+            r.push(id);
         }
+        if self.job.current.get().is_none() {
+            self.job.current.set(Some(id));
+        }
+    }
+
+    /// 一个任务收工：从在跑表里去掉；条正跟着它就交棒给下一个。
+    /// 返回条是否还该显示。
+    fn drop_running(&self, id: JobId) -> bool {
+        let mut r = self.job.running.borrow_mut();
+        r.retain(|x| *x != id);
+        if self.job.current.get() == Some(id) {
+            self.job.current.set(r.first().copied());
+        }
+        !r.is_empty()
+    }
+
+    fn queue_suffix(&self) -> String {
+        // 排队的（还没开跑的）与并发在跑的分开说：两者含义不同，混成一个数字
+        // 会让人以为"还有 3 个"是都在动。
+        let running = self.job.running.borrow().len();
+        let waiting = self.engine.pending().saturating_sub(self.engine.running());
+        let mut s = String::new();
+        if running > 1 {
+            s.push_str(&format!("（另有 {} 个在跑", running - 1));
+            if waiting > 0 {
+                s.push_str(&format!("，{waiting} 个排队"));
+            }
+            s.push('）');
+        } else if waiting > 0 {
+            s.push_str(&format!("（队列中还有 {waiting} 个）"));
+        }
+        s
     }
 
     /// 重新读取配置文件（键位、常用目录、通用选项）。返回提示文本。
@@ -1738,7 +1779,7 @@ impl AppCtx {
                     r.detail.set(format!("正在扫描… 已找到 {items_found} 项"));
                 }
                 if kind != JobKind::CalcSize {
-                    self.job.current.set(Some(id));
+                    self.note_running(id);
                     self.job.visible.set(true);
                     self.job.scanning.set(true);
                     self.job.progress.set(0.0);
@@ -1764,7 +1805,7 @@ impl AppCtx {
                     r.detail.set(format!("共 {total_items} 项"));
                 }
                 if kind != JobKind::CalcSize {
-                    self.job.current.set(Some(id));
+                    self.note_running(id);
                     self.job.visible.set(true);
                     self.job.scanning.set(false);
                     self.job.progress.set(0.0);
@@ -1879,13 +1920,12 @@ impl AppCtx {
                         r.detail.set("完成".into());
                     }
                 }
-                if self.job.current.get() == Some(id) {
-                    self.job.current.set(None);
+                // 从在跑表里销账；条正跟着它就交棒给下一个在跑的。
+                // 还有别的在跑 / 在排队时条不收起，下一条事件会接着更新它。
+                let still = self.drop_running(id);
+                if !still && self.engine.pending() <= 1 {
                     self.job.scanning.set(false);
-                    // 队列里还有别的任务时条不收起，下一条 Scanning 会接着更新它。
-                    if self.engine.pending() <= 1 {
-                        self.job.visible.set(false);
-                    }
+                    self.job.visible.set(false);
                 }
                 crate::history::append(
                     &self.config_dir,

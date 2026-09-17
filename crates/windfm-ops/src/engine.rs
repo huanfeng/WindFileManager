@@ -1,23 +1,119 @@
-//! 队列与工作线程。
+//! 队列与调度。
+//!
+//! 并发模型有两条正交的轴：
+//!
+//! * **池**——传输（复制 / 移动）吃的是磁盘带宽，轻量（删除、算容量）主要动元数据。
+//!   两者放一起限流的话，一个大复制会把"删掉旁边那个临时目录"也堵住，而后者本来
+//!   几乎不占带宽。
+//! * **卷**——限流按卷各算各的。同一块盘上两个大传输并行，总耗时往往比串行还长
+//!   （磁头来回寻道 / SSD 队列争用），但 D: 上的复制不该拦住 C: 上的删除。
+//!
+//! 于是默认值是"同卷传输 1、同卷轻量 2"：你原地感觉到的是串行的稳，同时别处的操作
+//! 立刻就能开始。两个数都可配。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Component, Path, Prefix};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use windfm_vfs::VfsRef;
 
-use crate::ops::{run_job, JobEvent, JobSpec, Run};
+use crate::ops::{run_job, JobEvent, JobKind, JobSpec, Run};
 use crate::SizeProvider;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct JobId(pub u64);
 
+/// 任务归哪个池。见模块头。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Pool {
+    /// 复制 / 移动：吃磁盘带宽。
+    Transfer,
+    /// 删除 / 算容量：主要动元数据。
+    Light,
+}
+
+impl JobKind {
+    pub fn pool(self) -> Pool {
+        match self {
+            JobKind::Copy | JobKind::Move => Pool::Transfer,
+            JobKind::DeleteTrash | JobKind::DeletePermanent | JobKind::CalcSize => Pool::Light,
+        }
+    }
+}
+
+/// 并发上限，**按卷各算各的**。
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// 同一个卷上同时进行的传输任务数。
+    pub transfer_per_volume: usize,
+    /// 同一个卷上同时进行的轻量任务数。
+    pub light_per_volume: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            transfer_per_volume: 1,
+            light_per_volume: 2,
+        }
+    }
+}
+
+impl Limits {
+    fn of(&self, pool: Pool) -> usize {
+        match pool {
+            Pool::Transfer => self.transfer_per_volume,
+            Pool::Light => self.light_per_volume,
+        }
+        .max(1)
+    }
+}
+
+/// 一个任务占用的卷标识。
+///
+/// 用路径前缀而不去问系统要物理磁盘号：`D:` / `\\server\share` 这一层已经覆盖了
+/// 实际会遇到的情形（含网络路径），而卷→物理盘的映射要走 IOCTL、对挂载点和网络
+/// 路径又各有例外，复杂度不成比例。代价是卷内挂载点会被并到父卷，属可接受的近似。
+fn volume_of(p: &Path) -> String {
+    match p.components().next() {
+        Some(Component::Prefix(pre)) => match pre.kind() {
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => {
+                (d as char).to_ascii_uppercase().to_string()
+            }
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                format!("\\\\{}\\{}", server.to_string_lossy(), share.to_string_lossy())
+            }
+            _ => pre.as_os_str().to_string_lossy().to_uppercase(),
+        },
+        // 类 Unix：没有卷的概念，整棵树算一个。
+        _ => "/".to_string(),
+    }
+}
+
+/// 这个任务会碰到的卷（去重）。源与目标可能同卷，去重后才不会把同一个槽位扣两次。
+fn volumes_of(spec: &JobSpec) -> Vec<String> {
+    let mut v: Vec<String> = spec
+        .sources
+        .iter()
+        .map(|p| volume_of(p))
+        .chain(spec.dest_dir.iter().map(|p| volume_of(p)))
+        .collect();
+    v.sort();
+    v.dedup();
+    if v.is_empty() {
+        v.push("/".to_string());
+    }
+    v
+}
+
 struct Queued {
     id: JobId,
     spec: JobSpec,
-    cancel: Arc<AtomicBool>,
-    pause: Arc<AtomicBool>,
+    flags: Flags,
+    pool: Pool,
+    volumes: Vec<String>,
 }
 
 /// 一个在队列里的任务的两个开关。取消是一次性的，暂停可来回切。
@@ -27,17 +123,72 @@ struct Flags {
     pause: Arc<AtomicBool>,
 }
 
+/// 调度器状态。所有变更都在同一把锁下，避免"检查空位"与"占用空位"之间被插队。
+struct Sched {
+    pending: VecDeque<Queued>,
+    /// (卷, 池) → 正在跑的个数。
+    running: HashMap<(String, Pool), usize>,
+    flags: HashMap<JobId, Flags>,
+    limits: Limits,
+}
+
+impl Sched {
+    /// 这个任务要的每个卷在它那个池里都还有空位吗。
+    fn can_run(&self, q: &Queued) -> bool {
+        let cap = self.limits.of(q.pool);
+        q.volumes
+            .iter()
+            .all(|v| *self.running.get(&(v.clone(), q.pool)).unwrap_or(&0) < cap)
+    }
+
+    fn take_slots(&mut self, q: &Queued) {
+        for v in &q.volumes {
+            *self.running.entry((v.clone(), q.pool)).or_insert(0) += 1;
+        }
+    }
+
+    fn free_slots(&mut self, pool: Pool, volumes: &[String]) {
+        for v in volumes {
+            if let Some(n) = self.running.get_mut(&(v.clone(), pool)) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    self.running.remove(&(v.clone(), pool));
+                }
+            }
+        }
+    }
+
+    /// 取出第一个能跑的任务。**跳过**跑不了的继续往后找，这正是"大复制进行中，
+    /// 别处的删除立刻就能开始"的由来；FIFO 只在同一组受限任务之间成立。
+    fn pop_runnable(&mut self) -> Option<Queued> {
+        let idx = (0..self.pending.len()).find(|&i| self.can_run(&self.pending[i]))?;
+        let q = self.pending.remove(idx)?;
+        self.take_slots(&q);
+        Some(q)
+    }
+}
+
+/// 各工作线程共享的那份上下文。
+struct Shared {
+    sched: Mutex<Sched>,
+    vfs: VfsRef,
+    size: Option<Arc<dyn SizeProvider>>,
+    /// 事件回调。加锁是因为多个任务线程会同时报事件，而调用方给的闭包（通常捕获一个
+    /// 通道发送端）未必是 `Sync`。锁只在这一次调用期间持有——冲突询问的阻塞等待发生在
+    /// 回调返回**之后**，不会把别的任务一起锁住。
+    report: Mutex<Box<dyn FnMut(JobEvent) + Send>>,
+}
+
 /// 任务引擎句柄。`Clone` 后各处提交的是同一条队列。
 #[derive(Clone)]
 pub struct Engine {
-    tx: mpsc::Sender<Queued>,
+    shared: Arc<Shared>,
     next: Arc<AtomicU64>,
-    flags: Arc<Mutex<HashMap<JobId, Flags>>>,
 }
 
 impl Engine {
-    /// 启动工作线程。`report` 在工作线程上被调用，须自行把事件送回 UI 线程。
-    pub fn new(vfs: VfsRef, report: impl Fn(JobEvent) + Send + 'static) -> Engine {
+    /// 建引擎。`report` 在**工作线程**上被调用，须自行把事件送回 UI 线程。
+    pub fn new(vfs: VfsRef, report: impl FnMut(JobEvent) + Send + 'static) -> Engine {
         Self::with_size(vfs, None, report)
     }
 
@@ -45,47 +196,45 @@ impl Engine {
     pub fn with_size(
         vfs: VfsRef,
         size: Option<Arc<dyn SizeProvider>>,
-        report: impl Fn(JobEvent) + Send + 'static,
+        report: impl FnMut(JobEvent) + Send + 'static,
     ) -> Engine {
-        let (tx, rx) = mpsc::channel::<Queued>();
-        let flags: Arc<Mutex<HashMap<JobId, Flags>>> = Default::default();
-        let flags_w = flags.clone();
-        thread::Builder::new()
-            .name("windfm-ops".into())
-            .spawn(move || {
-                for q in rx {
-                    {
-                        let mut run = Run::new(
-                            q.id,
-                            vfs.as_ref(),
-                            &q.cancel,
-                            &q.pause,
-                            &report,
-                            size.as_deref(),
-                        );
-                        run_job(&mut run, &q.spec);
-                    }
-                    flags_w.lock().unwrap().remove(&q.id);
-                }
-            })
-            .expect("spawn ops thread");
         Engine {
-            tx,
+            shared: Arc::new(Shared {
+                sched: Mutex::new(Sched {
+                    pending: VecDeque::new(),
+                    running: HashMap::new(),
+                    flags: HashMap::new(),
+                    limits: Limits::default(),
+                }),
+                vfs,
+                size,
+                report: Mutex::new(Box::new(report)),
+            }),
             next: Arc::new(AtomicU64::new(1)),
-            flags,
         }
+    }
+
+    /// 改并发上限。对已在跑的任务无影响，只作用于此后的调度。
+    pub fn set_limits(&self, limits: Limits) {
+        self.shared.sched.lock().unwrap().limits = limits;
+        pump(&self.shared);
     }
 
     pub fn submit(&self, spec: JobSpec) -> JobId {
         let id = JobId(self.next.fetch_add(1, Ordering::Relaxed));
         let f = Flags::default();
-        self.flags.lock().unwrap().insert(id, f.clone());
-        let _ = self.tx.send(Queued {
-            id,
-            spec,
-            cancel: f.cancel,
-            pause: f.pause,
-        });
+        {
+            let mut s = self.shared.sched.lock().unwrap();
+            s.flags.insert(id, f.clone());
+            s.pending.push_back(Queued {
+                id,
+                pool: spec.kind.pool(),
+                volumes: volumes_of(&spec),
+                spec,
+                flags: f,
+            });
+        }
+        pump(&self.shared);
         id
     }
 
@@ -94,14 +243,14 @@ impl Engine {
     /// 同时解除暂停：暂停中的任务停在 `wait_while_paused` 的轮询里，只置取消标志的话
     /// 那个循环确实会退出（它也查取消），但先解暂停能让它立刻走，不必等下一次轮询。
     pub fn cancel(&self, id: JobId) {
-        if let Some(f) = self.flags.lock().unwrap().get(&id) {
+        if let Some(f) = self.shared.sched.lock().unwrap().flags.get(&id) {
             f.pause.store(false, Ordering::Relaxed);
             f.cancel.store(true, Ordering::Relaxed);
         }
     }
 
     pub fn cancel_all(&self) {
-        for f in self.flags.lock().unwrap().values() {
+        for f in self.shared.sched.lock().unwrap().flags.values() {
             f.pause.store(false, Ordering::Relaxed);
             f.cancel.store(true, Ordering::Relaxed);
         }
@@ -109,23 +258,80 @@ impl Engine {
 
     /// 暂停 / 恢复一个任务。进行中的停在两次读写之间，排队中的等轮到它再停。
     pub fn set_paused(&self, id: JobId, on: bool) {
-        if let Some(f) = self.flags.lock().unwrap().get(&id) {
+        if let Some(f) = self.shared.sched.lock().unwrap().flags.get(&id) {
             f.pause.store(on, Ordering::Relaxed);
         }
     }
 
     pub fn is_paused(&self, id: JobId) -> bool {
-        self.flags
+        self.shared
+            .sched
             .lock()
             .unwrap()
+            .flags
             .get(&id)
             .is_some_and(|f| f.pause.load(Ordering::Relaxed))
     }
 
     /// 队列里（含进行中）还有多少任务。
     pub fn pending(&self) -> usize {
-        self.flags.lock().unwrap().len()
+        self.shared.sched.lock().unwrap().flags.len()
     }
+
+    /// 正在跑的任务数（不含排队的）。
+    pub fn running(&self) -> usize {
+        let s = self.shared.sched.lock().unwrap();
+        s.flags.len() - s.pending.len()
+    }
+}
+
+/// 把当下能跑的任务都放出去。提交完、上限改动、以及每个任务结束后各调一次。
+fn pump(shared: &Arc<Shared>) {
+    loop {
+        let Some(q) = shared.sched.lock().unwrap().pop_runnable() else {
+            return;
+        };
+        // 先留一份收尾要用的账目：线程起失败时  已经被闭包吃掉了，拿不回来。
+        let (id, pool) = (q.id, q.pool);
+        let volumes = q.volumes.clone();
+        let sh = shared.clone();
+        let spawned = thread::Builder::new()
+            .name(format!("windfm-ops-{}", id.0))
+            .spawn(move || {
+                run_one(&sh, &q);
+                finish(&sh, q.id, q.pool, &q.volumes);
+            });
+        if let Err(e) = spawned {
+            // 起不了线程（资源耗尽）：把槽位还回去并丢弃这个任务，否则它会永远占着
+            // 槽位、把同卷后续任务一起卡死。
+            eprintln!("[windfm-ops] 无法为任务 {} 起线程: {e}", id.0);
+            finish(shared, id, pool, &volumes);
+            return;
+        }
+    }
+}
+
+fn run_one(shared: &Arc<Shared>, q: &Queued) {
+    let report = |ev: JobEvent| (shared.report.lock().unwrap())(ev);
+    let mut run = Run::new(
+        q.id,
+        shared.vfs.as_ref(),
+        &q.flags.cancel,
+        &q.flags.pause,
+        &report,
+        shared.size.as_deref(),
+    );
+    run_job(&mut run, &q.spec);
+}
+
+/// 任务收尾：还槽位、销账，再看看有没有因此能开跑的。
+fn finish(shared: &Arc<Shared>, id: JobId, pool: Pool, volumes: &[String]) {
+    {
+        let mut s = shared.sched.lock().unwrap();
+        s.free_slots(pool, volumes);
+        s.flags.remove(&id);
+    }
+    pump(shared);
 }
 
 #[cfg(test)]
@@ -134,7 +340,8 @@ mod tests {
     use crate::ops::{Decision, JobKind};
     use crate::DirStats;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc;
     use std::sync::mpsc::Receiver;
     use std::time::Duration;
 
@@ -792,4 +999,176 @@ mod tests {
         assert!(errs[0].contains("源目录之内"));
         let _ = fs::remove_dir_all(&d);
     }
+
+    // ------------------------------------------------------------ 调度语义
+
+    #[test]
+    fn 卷标识_盘符大小写归一_unc_取到共享名() {
+        assert_eq!(volume_of(Path::new(r"D:\a\b")), "D");
+        assert_eq!(volume_of(Path::new(r"d:\a")), "D");
+        assert_eq!(
+            volume_of(Path::new(r"\\srv\share\x")),
+            r"\\srv\share",
+            "网络路径按共享算一个卷，而不是按服务器"
+        );
+    }
+
+    #[test]
+    fn 同卷的源与目标只占一个槽位() {
+        // 去重前会把同一个卷扣两次，默认上限 1 时任务就永远排不进去——死锁。
+        let spec = JobSpec {
+            kind: JobKind::Copy,
+            sources: vec![PathBuf::from(r"D:\a")],
+            dest_dir: Some(PathBuf::from(r"D:\b")),
+        };
+        assert_eq!(volumes_of(&spec), vec!["D".to_string()]);
+
+        let cross = JobSpec {
+            kind: JobKind::Copy,
+            sources: vec![PathBuf::from(r"D:\a")],
+            dest_dir: Some(PathBuf::from(r"E:\b")),
+        };
+        assert_eq!(volumes_of(&cross), vec!["D".to_string(), "E".to_string()]);
+    }
+
+    #[test]
+    fn 传输与轻量分属两池_互不占用() {
+        assert_eq!(JobKind::Copy.pool(), Pool::Transfer);
+        assert_eq!(JobKind::Move.pool(), Pool::Transfer);
+        assert_eq!(JobKind::DeleteTrash.pool(), Pool::Light);
+        assert_eq!(JobKind::DeletePermanent.pool(), Pool::Light);
+        assert_eq!(JobKind::CalcSize.pool(), Pool::Light);
+    }
+
+    /// 造一个只有调度状态、不真跑任务的 `Sched`，直接验放行判定。
+    fn sched(limits: Limits) -> Sched {
+        Sched {
+            pending: VecDeque::new(),
+            running: HashMap::new(),
+            flags: HashMap::new(),
+            limits,
+        }
+    }
+
+    fn queued(id: u64, kind: JobKind, src: &str, dst: Option<&str>) -> Queued {
+        let spec = JobSpec {
+            kind,
+            sources: vec![PathBuf::from(src)],
+            dest_dir: dst.map(PathBuf::from),
+        };
+        Queued {
+            id: JobId(id),
+            pool: kind.pool(),
+            volumes: volumes_of(&spec),
+            spec,
+            flags: Flags::default(),
+        }
+    }
+
+    #[test]
+    fn 同卷传输排队_别卷的传输与同卷的轻量都照跑() {
+        // 这条钉的正是这次改动的由来：大复制进行中，别处的删除不该被堵住。
+        let mut s = sched(Limits::default()); // 同卷传输 1、轻量 2
+        s.pending.push_back(queued(1, JobKind::Copy, r"D:\big", Some(r"E:\")));
+        s.pending.push_back(queued(2, JobKind::Copy, r"D:\other", Some(r"E:\")));
+        s.pending.push_back(queued(3, JobKind::DeleteTrash, r"D:\tmp", None));
+        s.pending.push_back(queued(4, JobKind::Copy, r"F:\x", Some(r"G:\")));
+
+        let a = s.pop_runnable().expect("首个传输应放行");
+        assert_eq!(a.id, JobId(1));
+        // 2 号与 1 号同卷同池 → 跳过；3 号是轻量池 → 放行
+        let b = s.pop_runnable().expect("同卷的轻量任务不该被传输堵住");
+        assert_eq!(b.id, JobId(3), "跳过排在前面但跑不了的 2 号，先放 3 号");
+        // 4 号在完全不同的卷 → 放行
+        let c = s.pop_runnable().expect("别的卷上的传输应并行");
+        assert_eq!(c.id, JobId(4));
+        // 只剩 2 号，D: 的传输槽仍被 1 号占着
+        assert!(s.pop_runnable().is_none(), "同卷第二个传输必须等");
+
+        // 1 号收工，2 号立刻能上
+        s.free_slots(Pool::Transfer, &a.volumes);
+        assert_eq!(s.pop_runnable().map(|q| q.id), Some(JobId(2)));
+    }
+
+    #[test]
+    fn 轻量池同卷放行两个_第三个才等() {
+        let mut s = sched(Limits::default());
+        for i in 1..=3 {
+            s.pending
+                .push_back(queued(i, JobKind::DeleteTrash, r"D:\t", None));
+        }
+        assert!(s.pop_runnable().is_some());
+        assert!(s.pop_runnable().is_some());
+        assert!(s.pop_runnable().is_none(), "轻量池默认同卷上限是 2");
+    }
+
+    #[test]
+    fn 上限调高后同卷传输可并行() {
+        let mut s = sched(Limits {
+            transfer_per_volume: 2,
+            light_per_volume: 2,
+        });
+        s.pending.push_back(queued(1, JobKind::Copy, r"D:\a", Some(r"E:\")));
+        s.pending.push_back(queued(2, JobKind::Copy, r"D:\b", Some(r"E:\")));
+        assert!(s.pop_runnable().is_some());
+        assert!(s.pop_runnable().is_some(), "上限放到 2 就该都放行");
+    }
+
+    #[test]
+    fn 上限为零按一处理_不得把队列锁死() {
+        let mut s = sched(Limits {
+            transfer_per_volume: 0,
+            light_per_volume: 0,
+        });
+        s.pending.push_back(queued(1, JobKind::Copy, r"D:\a", Some(r"E:\")));
+        assert!(
+            s.pop_runnable().is_some(),
+            "配成 0 也必须能跑，否则任务永远出不去且毫无提示"
+        );
+    }
+
+    #[test]
+    fn 两个任务真并发_互不阻塞() {
+        // 端到端：一个大复制跑着的同时，另一个卷上的复制也要能开工并完成。
+        let d = temp("concurrent");
+        fs::create_dir_all(d.join("s1")).unwrap();
+        fs::create_dir_all(d.join("s2")).unwrap();
+        fs::write(d.join("s1/a.bin"), vec![7u8; 512 * 1024]).unwrap();
+        fs::write(d.join("s2/b.bin"), vec![9u8; 512 * 1024]).unwrap();
+        fs::create_dir_all(d.join("dst1")).unwrap();
+        fs::create_dir_all(d.join("dst2")).unwrap();
+
+        let (e, rx) = engine();
+        // 同一个临时目录必然同卷；把传输上限放到 2 才谈得上并发。
+        e.set_limits(Limits {
+            transfer_per_volume: 2,
+            light_per_volume: 2,
+        });
+        e.submit(JobSpec {
+            kind: JobKind::Copy,
+            sources: vec![d.join("s1")],
+            dest_dir: Some(d.join("dst1")),
+        });
+        e.submit(JobSpec {
+            kind: JobKind::Copy,
+            sources: vec![d.join("s2")],
+            dest_dir: Some(d.join("dst2")),
+        });
+
+        // 两个都得完成（各自发一次 Finished）
+        let mut done = 0;
+        while done < 2 {
+            match rx.recv_timeout(Duration::from_secs(20)).expect("事件超时") {
+                JobEvent::Conflict { reply, .. } => {
+                    let _ = reply.send((Decision::Skip, false));
+                }
+                JobEvent::Finished { .. } => done += 1,
+                _ => {}
+            }
+        }
+        assert!(d.join("dst1/s1/a.bin").exists());
+        assert!(d.join("dst2/s2/b.bin").exists());
+        assert_eq!(e.pending(), 0, "收尾后账目应销干净");
+    }
+
 }
