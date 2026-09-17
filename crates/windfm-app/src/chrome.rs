@@ -236,14 +236,19 @@ fn toolbar_item(app: &Rc<AppCtx>, it: &windfm_core::config::ToolbarItem) -> Elem
         _ => match Command::from_id(&it.id) {
             Some(cmd) => {
                 let app2 = app.clone();
-                let tip = if it.tooltip.is_empty() {
+                let mut tip = if it.tooltip.is_empty() {
                     cmd_tip(app, cmd, &it.label)
                 } else {
                     it.tooltip.clone()
                 };
+                // 藏起来的修饰键要说出来，否则没人会去试。
+                if commands::shift_variant(cmd).is_some() {
+                    tip.push_str("\n按住 Shift：永久删除");
+                }
                 let run = move |ctx: &mut EventCtx| {
                     let pane = app2.active_pane();
-                    commands::dispatch(&app2, ctx, cmd, pane);
+                    // 带修饰键：按住 Shift 点删除 = 永久删除（Windows 通行约定）。
+                    commands::dispatch_with_mods(&app2, ctx, cmd, pane);
                 };
                 let on = toggle_state(app, cmd);
                 // 每帧求值：此刻做不了的命令（无历史可退、根目录没有上级、没选中文件）

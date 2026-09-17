@@ -383,7 +383,11 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
                     return true;
                 }
             }
-            let permanent = cmd == Command::DeletePermanent || in_archive.is_some();
+            // 目标位置到底有没有回收站：网络共享、某些可移动介质上，"删除到回收站"
+            // 实际执行的就是永久删除，而界面照样写着"移到回收站"——用户以为还能捞回来。
+            // 有一个目标落在没有回收站的位置，就按永久删除对待并如实说明。
+            let no_recycle = targets.iter().any(|p| !windfm_shell::recycle_available(p));
+            let permanent = cmd == Command::DeletePermanent || in_archive.is_some() || no_recycle;
             let n = targets.len();
             let first = targets[0]
                 .file_name()
@@ -402,10 +406,17 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
                         format!("从压缩包中删除 {what}？\n压缩包会整体重写，此操作不可恢复。"),
                     )
                 } else if permanent {
+                    // 说清楚"为什么是永久的"：用户按的是普通删除，弹出来却是永久删除，
+                    // 不给理由会以为点错了键。
+                    let why = if cmd == Command::DeletePermanent {
+                        String::new()
+                    } else {
+                        "\n该位置不支持回收站（网络共享 / 可移动介质）。".into()
+                    };
                     (
                         ConfirmKind::DeletePermanent(targets),
                         "永久删除",
-                        format!("永久删除 {what}？\n此操作不可恢复。"),
+                        format!("永久删除 {what}？\n此操作不可恢复。{why}"),
                     )
                 } else {
                     (
@@ -416,6 +427,8 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
                 };
                 crate::ui::open_confirm(app, ctx, kind, title, &text);
             } else {
+                // 走到这儿说明既没开确认、目标也都支持回收站（不支持时 permanent
+                // 为真，上面那条分支一定会弹确认）。
                 let title = format!("删除到回收站 {} 项", targets.len());
                 app.submit_job(
                     JobSpec {
@@ -1464,6 +1477,28 @@ pub fn conflict_reply(app: &Rc<AppCtx>, ctx: &mut EventCtx, decision: Decision, 
 /// 和文件列表的右键菜单不是一回事：那里的对象是"选中的文件"，给的是复制 / 删除；
 /// 这里的对象是"一个目录"，用户想的是"到那儿去"——所以是三种打开方式加上路径与属性。
 /// 此前这两处根本没接右键，点了毫无反应。
+/// 按住 Shift 时这个命令该换成哪一个。
+///
+/// 工具栏按钮与菜单项都没法从点击事件里拿到修饰键（`on_click` 只给 ctx），所以在
+/// 执行的那一刻问一次系统。Shift+删除 = 永久删除是 Windows 通行的约定，工具栏上
+/// 的删除按钮此前不认这个修饰，按住 Shift 点它照样进回收站。
+pub fn shift_variant(cmd: Command) -> Option<Command> {
+    match cmd {
+        Command::Delete => Some(Command::DeletePermanent),
+        _ => None,
+    }
+}
+
+/// 同 [`dispatch`]，但先套用 Shift 变体。工具栏与快捷方式类入口走它。
+pub fn dispatch_with_mods(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize) -> bool {
+    let cmd = if windfm_shell::shift_held() {
+        shift_variant(cmd).unwrap_or(cmd)
+    } else {
+        cmd
+    };
+    dispatch(app, ctx, cmd, pane)
+}
+
 pub fn location_menu(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize, path: PathBuf, at: Point) {
     let other = AppCtx::other(pane);
     let name = path

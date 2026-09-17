@@ -7,11 +7,13 @@ pub mod ctxmenu;
 pub mod drives;
 pub mod icons;
 pub mod open;
+pub mod recycle;
 
 pub use ctxmenu::{show_shell_menu, MenuChoice};
 pub use drives::{list_drives, Drive, DriveKind};
 pub use icons::{file_icon_rgba, IconKey, RgbaIcon};
 pub use open::{open_default, open_terminal, run_tool, show_properties};
+pub use recycle::recycle_available;
 
 /// 在**当前线程**初始化 COM（单线程套间）。给要调 Shell API 的工作线程用：
 /// `SHGetFileInfo` 解析 lnk 走 `IShellLink`，没初始化 COM 会失败或直接崩。

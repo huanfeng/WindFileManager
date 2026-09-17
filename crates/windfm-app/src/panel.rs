@@ -1897,6 +1897,33 @@ mod key_tests {
     }
 
     #[test]
+    fn 删除到不支持回收站的位置时_提示说永久删除() {
+        // 临时目录在本地盘上，必然有回收站 -> 普通删除应当还是"移到回收站"。
+        let mut fx = fixture("del-recycle");
+        fx.press(Key::Down); // sub
+        fx.press(Key::Delete);
+        let text = fx.app.dialogs.confirm_text.get();
+        assert!(
+            text.contains("回收站") && !text.contains("不可恢复"),
+            "本地盘上应当提示移到回收站，实为：{text}"
+        );
+    }
+
+    #[test]
+    fn shift变体只作用于删除() {
+        use windfm_core::Command;
+        assert_eq!(
+            commands::shift_variant(Command::Delete),
+            Some(Command::DeletePermanent),
+            "Shift+删除 = 永久删除，Windows 通行约定"
+        );
+        // 别的命令不能被悄悄换掉：按住 Shift 点复制仍应是复制
+        assert_eq!(commands::shift_variant(Command::Copy), None);
+        assert_eq!(commands::shift_variant(Command::Move), None);
+        assert_eq!(commands::shift_variant(Command::DeletePermanent), None);
+    }
+
+    #[test]
     fn 右键长按弹出菜单后_不再处于按下态() {
         // 回归：此前弹完只标一个"已弹过"，`self.right` 仍是 Some——状态上还是
         // 右键按着，菜单开着时一动鼠标就走右键拖动刷选那条路。而菜单是模态的，
