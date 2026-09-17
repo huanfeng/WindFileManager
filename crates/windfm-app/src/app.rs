@@ -585,6 +585,19 @@ fn spawn_loader(pane: usize, vfs: VfsRef, tx: Sender<UiMsg>) -> mpsc::Sender<Loa
     req_tx
 }
 
+/// 输入框里那条路径的**目标目录**该怎么处理——决定要不要挂快捷目标区，
+/// 以及点中一个目录之后怎么写回输入框。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DestMode {
+    /// 不是路径（新建、重命名）：不挂快捷区。
+    None,
+    /// 整条就是目录：点中即整条替换。
+    Dir,
+    /// 「目录 + 文件名」（打包的目标包路径）：只换目录段，末尾文件名留着——
+    /// 否则点一下就把刚起好的包名冲掉了。
+    FileIn,
+}
+
 /// 通用输入对话框确定后要做的事。
 #[derive(Clone, Debug)]
 pub enum InputKind {
@@ -603,6 +616,19 @@ pub enum InputKind {
         sources: Vec<PathBuf>,
         copy: bool,
     },
+}
+
+impl InputKind {
+    /// 这个输入框要不要快捷目标区，以及写回时的语义。
+    ///
+    /// 复制 / 移动走的是专门的 [`crate::ui::open_transfer`]，不在这张表里。
+    pub fn dest_mode(&self) -> DestMode {
+        match self {
+            InputKind::GoTo | InputKind::Unpack(_) | InputKind::Drop { .. } => DestMode::Dir,
+            InputKind::Pack => DestMode::FileIn,
+            InputKind::MkDir | InputKind::NewFile | InputKind::Rename { .. } => DestMode::None,
+        }
+    }
 }
 
 /// 系统菜单关掉之后要做的事：菜单在 `defer_blocking` 里弹，那时没有 `EventCtx`，

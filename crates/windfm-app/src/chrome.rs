@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use windui::core::{EventCtx, Widget};
 use windui::event::{CursorShape, Event, MouseButton, PointerKind};
-use windui::geometry::{Color, Point, Rect, Size};
+use windui::geometry::{Color, Insets, Point, Rect, Size};
 use windui::prelude::*;
 use windui::render::image::Fit;
 use windui::render::{Canvas, Paint};
@@ -77,6 +77,15 @@ pub fn vbar(app: Rc<AppCtx>) -> Element {
         // 恰好一边一条。
         .border_role(Role::Divider, 1)
         .border_edges(Edges::RIGHT)
+        // 右边线到右栏卡片的气口，要和左栏卡片到拖柄那条线的气口一样宽。左边那段是
+        // 「卡片外边距 + 拖柄的左半边」（线画在拖柄正中），右边只有卡片外边距，
+        // 差的正好是拖柄的半宽——用右外边距补上，两条线才对称地悬在留白中间。
+        .margin_edges(Insets {
+            left: 0,
+            top: 0,
+            right: VBAR_GAP_FIX,
+            bottom: 0,
+        })
         .visible_when(move || !single.get() && app_v.config.borrow().show_vbar)
         // 左边留白比右边少 VBAR_HANDLE_GAP：左侧那条线是拖柄画的，它落在本栏之外
         // （拖柄 6px 宽、线在正中），少留这几像素，图标才在**两条看得见的线**之间居中。
@@ -114,6 +123,9 @@ pub fn vbar(app: Rc<AppCtx>) -> Element {
 const VBAR_ICON: i32 = 32;
 /// 分栏拖柄的线到竖栏左沿的距离：拖柄 6px 宽、线画在正中，故为 3。
 const VBAR_HANDLE_GAP: i32 = 3;
+/// 补在竖栏右边线之外的留白：等于拖柄线左侧那半条的宽度（拖柄 6px，线占中间 1px，
+/// 左半 2px），使「左卡片—左线」与「右线—右卡片」两段留白等宽。
+const VBAR_GAP_FIX: i32 = 2;
 /// 竖栏图标左边的留白。右边的留白是 `VBAR_W - VBAR_PAD_L - VBAR_ICON`，
 /// 两者相差 `VBAR_HANDLE_GAP`——差出来的那几像素由拖柄那条线补上，图标于是在
 /// 左右**两条看得见的线**之间居中。

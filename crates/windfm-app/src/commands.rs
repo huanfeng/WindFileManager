@@ -475,7 +475,16 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
             );
         }
         Command::MkDir => {
-            crate::ui::open_input(app, ctx, InputKind::MkDir, "新建目录", "目录名：", "");
+            // 预填光标处那一项的名字（全选着）：新目录多半是照着旁边那个起名，
+            // 前缀、日期、编号往往只差几个字符。不想要就直接打字覆盖，一个键不多按。
+            let seed = app
+                .pane(pane)
+                .borrow()
+                .cursor_entry()
+                .filter(|e| !e.is_parent())
+                .map(|e| e.name.clone())
+                .unwrap_or_default();
+            crate::ui::open_input(app, ctx, InputKind::MkDir, "新建目录", "目录名：", &seed);
         }
         Command::NewFile => {
             crate::ui::open_input(app, ctx, InputKind::NewFile, "新建文件", "文件名：", "");
@@ -1177,6 +1186,11 @@ pub fn input_ok(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
             let dir = app.pane(pane).borrow().path.clone();
             let target = dir.join(&text);
             let in_archive = windfm_vfs::split_archive_path(&dir).is_some();
+            // `create_dir_all` 对已存在的目录是**幂等成功**：不报错、不提示，只把
+            // 光标挪过去。自从新建框预填光标处那一项的名字之后，F7 + Enter 这个肌肉
+            // 记忆正好会落在一个已存在的目录上，用户会以为新建成功了。先探一下，
+            // 事后出声说明什么都没建。
+            let existed = matches!(kind, InputKind::MkDir) && !in_archive && target.is_dir();
             let r = if in_archive {
                 if matches!(kind, InputKind::MkDir) {
                     app.vfs.mkdir(&target)
@@ -1205,6 +1219,9 @@ pub fn input_ok(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
                         .find(|s| !s.is_empty())
                         .unwrap_or(&text)
                         .to_string();
+                    if existed {
+                        app.toast(format!("目录已存在，未新建：{first}"));
+                    }
                     app.navigate(pane, dir, Some(first), false);
                 }
                 Err(e) => app.toast_err(format!("创建失败: {e}")),

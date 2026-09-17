@@ -987,6 +987,9 @@ impl Body {
                         ps.entries = entries;
                     }
                     self.app.update_status(self.pane);
+                    // 库侧的 click_count 到 2 就重新起算（1,2,1,2,…），所以同一轮的
+                    // 第三下报的是 1，不会再被当成"又进一层"——这里写 `>= 2` 是安全的，
+                    // 且与 windui 里 `TripleClick` 承诺的"平台可能给 >= 3"保持一致。
                     if p.click_count >= 2 && !with_mods {
                         self.press = None;
                         self.pending_select = None;
@@ -1778,5 +1781,58 @@ mod key_tests {
         let mut fx = fixture("unbound");
         let res = fx.press_mod(Key::F(11), true, true);
         assert!(!res.consumed);
+    }
+
+    #[test]
+    fn f7新建目录_预填光标处的名字_在_上则留空() {
+        let mut fx = fixture("mkdir-seed");
+        // 光标停在 `..` 上：不该拿父目录的名字当种子。
+        assert_eq!(fx.cursor(), "..");
+        let res = fx.press(Key::F(7));
+        assert_eq!(res.open_windows.len(), 1, "F7 应开出新建目录对话框");
+        assert_eq!(
+            fx.app.dialogs.input_text.get(),
+            "",
+            "光标在 `..` 上时留空"
+        );
+
+        fx.press(Key::Down); // sub
+        assert_eq!(fx.cursor(), "sub");
+        fx.press(Key::F(7));
+        assert_eq!(
+            fx.app.dialogs.input_text.get(),
+            "sub",
+            "预填光标处那一项的名字，供直接覆盖或改几个字符"
+        );
+        assert_eq!(
+            fx.app.dialogs.input_select.get(),
+            None,
+            "不指定选区即全选：打字直接覆盖"
+        );
+    }
+
+    #[test]
+    fn 要目标目录的输入框才挂快捷区() {
+        use crate::app::{DestMode, InputKind};
+        assert_eq!(InputKind::MkDir.dest_mode(), DestMode::None);
+        assert_eq!(
+            InputKind::Rename { old: "a".into() }.dest_mode(),
+            DestMode::None
+        );
+        assert_eq!(InputKind::GoTo.dest_mode(), DestMode::Dir);
+        assert_eq!(InputKind::Unpack(vec![]).dest_mode(), DestMode::Dir);
+        assert_eq!(
+            InputKind::Drop {
+                sources: vec![],
+                copy: true
+            }
+            .dest_mode(),
+            DestMode::Dir
+        );
+        assert_eq!(
+            InputKind::Pack.dest_mode(),
+            DestMode::FileIn,
+            "打包的目标是包文件路径：换目录要留住包名"
+        );
     }
 }

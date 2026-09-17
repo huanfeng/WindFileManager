@@ -16,7 +16,7 @@ use windfm_ops::Decision;
 
 use windfm_ops::JobId;
 
-use crate::app::{AppCtx, ConfirmKind, InputKind};
+use crate::app::{AppCtx, ConfirmKind, DestMode, InputKind};
 use crate::chrome;
 use crate::commands;
 use crate::menubar;
@@ -706,6 +706,8 @@ fn transfer_content(app: Rc<AppCtx>) -> Element {
         )
     };
 
+    // 复制 / 移动的源就是活动栏，快捷区的"本栏"因此相对它。
+    let pane = app.active_pane();
     let app_ok = app.clone();
     let submit = move |ctx: &mut EventCtx| transfer_ok(&app_ok, ctx);
     let submit2 = submit.clone();
@@ -715,13 +717,34 @@ fn transfer_content(app: Rc<AppCtx>) -> Element {
         .autofocus_take_select_all()
         .on_submit(move |ctx| submit(ctx));
 
-    // 一排快捷落点：另一栏 / 本栏 / 浏览…
-    let pane = app.active_pane();
-    let other_dir = app.pane(AppCtx::other(pane)).borrow().path.clone();
+    let body = Element::col()
+        .width_match()
+        .spacing(8)
+        .child(Element::label(head).width_match().fg_role(Role::TextMuted))
+        .child(input)
+        .child(dest_picker(&app, text, DestMode::Dir, pane));
+    dialog_body(
+        body,
+        dialog_footer(if copy { "复制" } else { "移动" }, move |ctx| {
+            submit2(ctx)
+        }),
+    )
+}
+
+/// 目标目录的快捷入口：一排按钮（另一栏 / 本栏 / 浏览…）+ 一列最近去过与常用目录。
+///
+/// 搬东西、解包、跳转，最费事的从来不是敲确定，而是把目标路径找出来。TC 在这里给了
+/// 一排快捷入口，实测能省掉绝大多数手打，所以凡是"要一个目标目录"的对话框都挂上它。
+///
+/// `pane` 是"本栏 / 另一栏"两个按钮相对的那一栏。取参数而不是就地读
+/// `active_pane()`：拖放确认框的目标栏未必是活动栏，读活动栏会把两个按钮都指错。
+fn dest_picker(app: &Rc<AppCtx>, text: Signal<String>, mode: DestMode, pane: usize) -> Element {
     let cur_dir = app.pane(pane).borrow().path.clone();
-    let set_to = |text: Signal<String>, p: PathBuf| {
+    let other_dir = app.pane(AppCtx::other(pane)).borrow().path.clone();
+
+    let jump = |p: PathBuf| {
         move |ctx: &mut EventCtx| {
-            text.set(p.to_string_lossy().into_owned());
+            apply_dest(text, &p, mode);
             ctx.mark_dirty_all();
         }
     };
@@ -737,7 +760,7 @@ fn transfer_content(app: Rc<AppCtx>) -> Element {
                 .neutral()
                 .focusable(false)
                 .tooltip(other_dir.to_string_lossy().into_owned())
-                .on_click(set_to(text, other_dir)),
+                .on_click(jump(other_dir)),
         )
         .child(
             Element::button("本栏")
@@ -746,7 +769,7 @@ fn transfer_content(app: Rc<AppCtx>) -> Element {
                 .neutral()
                 .focusable(false)
                 .tooltip(cur_dir.to_string_lossy().into_owned())
-                .on_click(set_to(text, cur_dir)),
+                .on_click(jump(cur_dir.clone())),
         )
         .child(Element::flex_spacer())
         .child(
@@ -760,17 +783,27 @@ fn transfer_content(app: Rc<AppCtx>) -> Element {
                         &text.get(),
                         &app_browse.pane(app_browse.active_pane()).borrow().path,
                     );
+                    // FileIn 那种路径末尾是文件名，拿它当起始目录会落空——退到父目录。
+                    let start = if start.is_dir() {
+                        start
+                    } else {
+                        start
+                            .parent()
+                            .filter(|d| d.is_dir())
+                            .map(|d| d.to_path_buf())
+                            .unwrap_or_else(std::env::temp_dir)
+                    };
                     let dlg = windui::platform::PickDialog::new()
                         .title("选择目标目录")
-                        .directory(if start.is_dir() {
-                            start
-                        } else {
-                            std::env::temp_dir()
-                        });
+                        .directory(start);
                     // 结果在对话框关闭、事件分发完全返回之后才回来，故这里只能写信号
                     ctx.request_pick_folder(dlg, move |picked| {
                         if let Some(p) = picked {
-                            text.set(p.to_string_lossy().into_owned());
+                            apply_dest(text, &p, mode);
+                            // 这个回调在事件分发完全返回之后才跑，手里没有 ctx，
+                            // 补不上 mark_dirty_all——用无 ctx 的自由函数请求重绘。
+                            // 不补的话新路径能否上屏全靠"点按钮那下本来就脏了"的巧合。
+                            windui::anim::request_repaint();
                         }
                     });
                 }),
@@ -778,15 +811,23 @@ fn transfer_content(app: Rc<AppCtx>) -> Element {
 
     // 最近去过的目标 + 常用目录：点一下即填入
     let mut recent = Element::col().width_match().spacing(2);
+    // 去重：刚去过的常用目录否则两处各占一行（一条最近、一条常用）。
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut any = false;
     for p in app.dest_history.borrow().iter().take(6) {
+        if !seen.insert(p.clone()) {
+            continue;
+        }
         any = true;
-        recent = recent.child(dest_shortcut(text, p.clone(), "recent"));
+        recent = recent.child(dest_shortcut(text, p.clone(), "recent", mode));
     }
     for h in app.hotdirs.borrow().iter().take(8) {
-        let path = crate::commands::expand_path(&h.path, &app.pane(pane).borrow().path);
+        let path = crate::commands::expand_path(&h.path, &cur_dir);
+        if !seen.insert(path.clone()) {
+            continue;
+        }
         any = true;
-        recent = recent.child(dest_shortcut(text, path, "star"));
+        recent = recent.child(dest_shortcut(text, path, "star", mode));
     }
     if !any {
         recent = recent.child(
@@ -796,34 +837,47 @@ fn transfer_content(app: Rc<AppCtx>) -> Element {
         );
     }
 
-    let body = Element::col()
+    Element::col()
         .width_match()
         .spacing(8)
-        .child(Element::label(head).width_match().fg_role(Role::TextMuted))
-        .child(input)
         .child(quick)
         .child(
             Element::scroll()
                 .width_match()
-                .height(120)
+                .height(DEST_LIST_H)
                 .bg_role(Role::Surface)
                 .border_role(Role::Divider, 1)
                 .corner(6.0)
                 .child(recent.padding(4)),
-        );
-    dialog_body(
-        body,
-        dialog_footer(if copy { "复制" } else { "移动" }, move |ctx| {
-            submit2(ctx)
-        }),
-    )
+        )
+}
+
+/// 快捷目标区里那列候选的高度。
+const DEST_LIST_H: i32 = 120;
+
+/// 把选中的目录写回输入框。`FileIn` 只换目录段，末尾的文件名保留。
+fn apply_dest(text: Signal<String>, dir: &Path, mode: DestMode) {
+    text.set(dest_text(&text.get(), dir, mode));
+}
+
+/// [`apply_dest`] 的纯逻辑：给定输入框现有正文与选中的目录，算出新正文。
+///
+/// 单拆出来是为了可测——带信号的那层要先有运行期上下文才跑得起来，而真正容易写错的
+/// 是「`FileIn` 到底留不留得住文件名」这条分支。
+fn dest_text(old: &str, dir: &Path, mode: DestMode) -> String {
+    match mode {
+        DestMode::FileIn => match Path::new(old.trim()).file_name() {
+            Some(name) => dir.join(name).to_string_lossy().into_owned(),
+            None => dir.to_string_lossy().into_owned(),
+        },
+        _ => dir.to_string_lossy().into_owned(),
+    }
 }
 
 /// 目标候选的一行：图标 + 路径，点一下填进输入框。
-fn dest_shortcut(text: Signal<String>, path: PathBuf, icon: &str) -> Element {
+fn dest_shortcut(text: Signal<String>, path: PathBuf, icon: &str, mode: DestMode) -> Element {
     let th = windui::theme::current();
     let label = path.to_string_lossy().into_owned();
-    let set = label.clone();
     Element::row()
         .width_match()
         .height(24)
@@ -834,7 +888,7 @@ fn dest_shortcut(text: Signal<String>, path: PathBuf, icon: &str) -> Element {
         .clickable()
         .focusable(false)
         .on_click(move |ctx| {
-            text.set(set.clone());
+            apply_dest(text, &path, mode);
             ctx.mark_dirty_all();
         })
         .child(
@@ -842,12 +896,7 @@ fn dest_shortcut(text: Signal<String>, path: PathBuf, icon: &str) -> Element {
                 .tint(th.palette.text_muted)
                 .size(14, 14),
         )
-        .child(
-            Element::label(label)
-                .weight(1.0)
-                .max_lines(1)
-                .font_size(12.0),
-        )
+        .child(Element::label(label).weight(1.0).max_lines(1).font_size(12.0))
 }
 
 /// 传输对话框的确定：关窗 + 提交任务。
@@ -892,13 +941,20 @@ pub fn open_input_select(
     select: Option<(usize, usize)>,
 ) {
     let d = &app.dialogs;
+    let mode = kind.dest_mode();
     *d.input_kind.borrow_mut() = Some(kind);
     d.input_hint.set(hint.to_string());
     d.input_text.set(text.to_string());
     d.input_select.set(select);
     let app2 = app.clone();
+    // 挂了快捷目标区就得给它腾地方：一排按钮 + 一列候选 + 各自的间距。
+    let h = if mode == DestMode::None {
+        150
+    } else {
+        150 + DEST_LIST_H + 70
+    };
     ctx.open_window(
-        dialog_window(title, 480, 150, "windfm.input").content(move || input_content(app2)),
+        dialog_window(title, 480, h, "windfm.input").content(move || input_content(app2)),
     );
 }
 
@@ -927,6 +983,17 @@ fn input_content(app: Rc<AppCtx>) -> Element {
                 None => input.autofocus_select_all(),
             }
         });
+    // 要目标目录的（解包、打包、跳转、拖放）跟复制 / 移动用同一套快捷入口。
+    let mode = d
+        .input_kind
+        .borrow()
+        .as_ref()
+        .map_or(DestMode::None, |k| k.dest_mode());
+    let body = if mode == DestMode::None {
+        body
+    } else {
+        body.child(dest_picker(&app, text, mode, app.active_pane()))
+    };
     dialog_body(
         body,
         dialog_footer("确定", move |ctx| commands::input_ok(&app_ok2, ctx)),
@@ -1121,4 +1188,35 @@ fn help_content(app: Rc<AppCtx>) -> Element {
                         .on_click(|ctx| ctx.request_close()),
                 ),
         )
+}
+
+// 断言里全是 Windows 路径语义（反斜杠作分隔符、盘符根取不出文件名），
+// 在类 Unix 上 `Path` 的解析不同，这组用例只在 Windows 上成立。
+#[cfg(all(test, windows))]
+mod dest_tests {
+    use super::{dest_text, DestMode};
+    use std::path::Path;
+
+    #[test]
+    fn 换目录时_打包保留包名_其余整条替换() {
+        let d = Path::new(r"D:\out");
+        assert_eq!(
+            dest_text(r"D:\a\b\pkg.zip", d, DestMode::FileIn),
+            r"D:\out\pkg.zip",
+            "打包换目录不该冲掉刚起好的包名"
+        );
+        assert_eq!(
+            dest_text(r"D:\a\b", d, DestMode::Dir),
+            r"D:\out",
+            "目标是目录时整条替换"
+        );
+    }
+
+    #[test]
+    fn 打包时正文为空或只是盘符根_退回目录本身() {
+        let d = Path::new(r"D:\out");
+        assert_eq!(dest_text("   ", d, DestMode::FileIn), r"D:\out");
+        // 末段是盘符根，取不出文件名：不该凭空拼出个怪路径
+        assert_eq!(dest_text(r"C:\", d, DestMode::FileIn), r"D:\out");
+    }
 }
