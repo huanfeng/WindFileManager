@@ -30,7 +30,7 @@ use windui::prelude::*;
 use windfm_core::config::{config_dir, load_toml, save_toml, HotDirsConfig, KeymapConfig};
 use windfm_core::Session;
 
-use crate::app::{AppCtx, UiMsg};
+use crate::app::{AppCtx, PendingUi, UiMsg};
 
 fn main() {
     let cfg_dir = config_dir();
@@ -106,8 +106,38 @@ fn main() {
     let app_key = app.clone();
     win.on_shortcut(move |_sc, ev| {
         // Escape 兜底：焦点不在面板上（地址栏、按钮）时按 Esc 不该把整个窗口关掉。
-        let _ = &app_key;
-        matches!(ev.key, Key::Escape)
+        if matches!(ev.key, Key::Escape) {
+            return true;
+        }
+        // 全局加速键。此前键位表只在**面板控件**的 on_key 里查，于是焦点一落到
+        // 工具栏、盘符栏、菜单上，Alt+1 这类就完全失效了。
+        //
+        // 这条兜底只在焦点控件**没消费**这个键时才被调用，因此与面板不会抢：列表
+        // 有焦点时它自己先处理完，根本轮不到这里。
+        let Some(chord) = keys::chord_of(&ev) else {
+            return false;
+        };
+        if !keys::is_global_chord(&chord) {
+            return false;
+        }
+        let pane = app_key.active_pane();
+        // 这里拿不到 EventCtx（快捷键回调在事件分发的收尾之前），而命令要开窗、
+        // 弹提示都得有它。排进待办，由面板正文下一帧的 on_update 执行——系统菜单
+        // 那条路一直是这么做的，复用同一套。
+        let cmd = app_key.keymap.borrow().lookup(&chord);
+        if let Some(cmd) = cmd {
+            app_key
+                .pending_ui
+                .borrow_mut()
+                .push(PendingUi::Command(cmd, pane));
+            return true;
+        }
+        let tool = app_key.keymap.borrow().lookup_tool(&chord).map(String::from);
+        if let Some(id) = tool {
+            app_key.pending_ui.borrow_mut().push(PendingUi::Tool(id, pane));
+            return true;
+        }
+        false
     })
     .on_close_request(move |ctx| {
         // 还有任务在跑就先拦一下：直接关窗会 cancel_all，半途的复制 / 移动就这么没了，

@@ -1170,6 +1170,20 @@ impl Body {
         match ev.key {
             // 面板上的 Escape 永远被消费：不消费会触发宿主的"关窗兜底"。
             Key::Escape => {
+                // 拖动进行中：Esc 取消，这是最自然的取消手势。
+                //
+                // 栏内拖动是 windfm 自己实现的（`begin_drag` 只设 `app.drag` + 捕获指针，
+                // 不走 OLE），所以 windui 里 `IDropSource::QueryContinueDrag` 那套
+                // Esc 取消对它不成立——此前按 Esc 毫无反应，只能把东西拖回原处松手。
+                //
+                // 不必在这里 release_capture：随后的 Up 拿不到 drag，本就什么都不做，
+                // 而提前放开捕获会让中途的移动事件漏到别的控件上。
+                if self.app.drag.borrow().is_some() {
+                    *self.app.drag.borrow_mut() = None;
+                    self.press = None;
+                    ctx.mark_dirty_all();
+                    return true;
+                }
                 if qs_active {
                     self.app.pane(self.pane).borrow_mut().clear_quick_search();
                     self.app.update_status(self.pane);
@@ -1614,6 +1628,27 @@ mod key_tests {
         fn press(&mut self, key: Key) -> DispatchResult {
             self.press_mod(key, false, false)
         }
+        /// 控件**自己**是否要了这个键。
+        ///
+        /// 不能看 `DispatchResult::consumed`：那是 `Tree::dispatch_key` 按控件返回值
+        /// 填的，而这里是直接调 `on_key`，绕过了那一层——它恒为 false，据它断言的
+        /// 测试全都恒真。
+        fn handled(&mut self, key: Key, shift: bool, ctrl: bool) -> bool {
+            let ev = KeyEvent {
+                key,
+                pressed: true,
+                shift,
+                ctrl,
+                alt: false,
+                meta: false,
+            };
+            let body = &mut self.body;
+            let mut out = false;
+            windui::testing::run_with_ctx(|ctx| {
+                out = body.on_key(ctx, &ev);
+            });
+            out
+        }
         fn press_mod(&mut self, key: Key, shift: bool, ctrl: bool) -> DispatchResult {
             let ev = KeyEvent {
                 key,
@@ -1777,10 +1812,38 @@ mod key_tests {
     }
 
     #[test]
+    fn 拖动中按esc取消_不再落下() {
+        let mut fx = fixture("drag-esc");
+        // 造一个进行中的拖动（等价于 begin_drag 的结果）
+        *fx.app.drag.borrow_mut() = Some(crate::app::DragState {
+            from_pane: 0,
+            sources: vec![fx.dir.join("a.txt")],
+            pos: windui::geometry::Point::new(10, 10),
+            target: None,
+            viewport: Default::default(),
+        });
+        assert!(fx.app.drag.borrow().is_some());
+
+        fx.press(Key::Escape);
+        assert!(
+            fx.app.drag.borrow().is_none(),
+            "Esc 必须把拖动状态清掉，否则角标还挂在指针旁、松手还会真的落下"
+        );
+
+        // 没有拖动时，Esc 仍走原来的快速搜索清除那条路，且照旧被消费
+        assert!(
+            fx.handled(Key::Escape, false, false),
+            "面板上的 Esc 永远消费，不消费会触发宿主的关窗兜底"
+        );
+    }
+
+    #[test]
     fn 未绑定的键不消费() {
         let mut fx = fixture("unbound");
-        let res = fx.press_mod(Key::F(11), true, true);
-        assert!(!res.consumed);
+        assert!(
+            !fx.handled(Key::F(11), true, true),
+            "没绑定的键必须放行，否则宿主的兜底（Tab 导航、菜单栏热键）全被吞"
+        );
     }
 
     #[test]

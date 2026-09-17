@@ -113,3 +113,54 @@ mod tests {
         assert_eq!(chord_of(&ev(Key::Char('A'), false, false, true)), None);
     }
 }
+
+/// 这个和弦算不算**全局加速键**——焦点不在文件列表上时也该生效。
+///
+/// 判据是"带修饰键，或是功能键"。这条线不是随手划的：键位表里 `Enter`、`Space`、
+/// `Backspace` 都有绑定（进入 / 标记并算容量 / 上级目录），它们是**面板**的键。
+/// 若不分青红皂白地全局兜底，焦点落在盘符栏时敲一下空格就会去算容量——键按下去
+/// 的地方和生效的地方对不上，是最让人摸不着头脑的一类 bug。
+///
+/// 带修饰键的（Alt+1、Ctrl+L）与功能键（F5、F7）则相反：用户按它们时心里想的
+/// 从来就是"对这个窗口做件事"，跟焦点在哪无关。TC 的划分也是这样。
+pub fn is_global_chord(chord: &str) -> bool {
+    if chord.contains('+') {
+        return true;
+    }
+    // f1..f12：`chord_of` 对功能键产出的就是这个形状。
+    chord
+        .strip_prefix('f')
+        .and_then(|n| n.parse::<u8>().ok())
+        .is_some_and(|n| (1..=12).contains(&n))
+}
+
+#[cfg(test)]
+mod global_chord_tests {
+    use super::is_global_chord;
+
+    #[test]
+    fn 带修饰键与功能键是全局的() {
+        for c in ["alt+1", "ctrl+l", "ctrl+shift+n", "f5", "f12", "alt+f4"] {
+            assert!(is_global_chord(c), "{c} 应是全局加速键");
+        }
+    }
+
+    #[test]
+    fn 裸键归面板_否则按下与生效的地方对不上() {
+        for c in ["enter", "space", "backspace", "delete", "up", "down", "insert"] {
+            assert!(
+                !is_global_chord(c),
+                "{c} 是面板的键，全局兜底会让人在盘符栏敲空格就触发算容量"
+            );
+        }
+    }
+
+    #[test]
+    fn 以f开头但不是功能键的不算() {
+        // `chord_of` 对字母键只在带修饰时产出，这里防的是将来有人加了名字以 f 开头的键。
+        assert!(!is_global_chord("f"));
+        assert!(!is_global_chord("f0"));
+        assert!(!is_global_chord("f13"));
+        assert!(!is_global_chord("find"));
+    }
+}
