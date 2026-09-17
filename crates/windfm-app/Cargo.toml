@@ -24,3 +24,13 @@ chrono.workspace = true
 notify = "8"
 # 快速预览的图片解码（preview.rs 注册进 windui 的解码器注册表）。
 image.workspace = true
+
+# 只有 Windows 目标要嵌 PE 资源；别的平台上 build.rs 第一行就 return，
+# 没必要让这些依赖跟着解析、编译。
+[target.'cfg(windows)'.build-dependencies]
+# 把 assets/windfm.ico 嵌成 PE 资源（见 build.rs）。
+winresource = "0.1"
+
+[target.'cfg(windows)'.dev-dependencies]
+# examples/gen_icon.rs 写 .ico、以及校验 ico 与 svg 同步的测试。
+ico = "0.5"

@@ -224,17 +224,7 @@ pub fn default_icon_for(cmd_id: &str) -> Option<&'static str> {
 
 /// 应用图标：圆角方块上两栏并排、右栏带光标条——"双栏"这个心智模型本身。
 /// 彩色图，不走模板着色；任务栏 / 标题栏 / 关于框都用它。
-pub const BRAND_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\">\
-<rect x=\"4\" y=\"4\" width=\"56\" height=\"56\" rx=\"14\" fill=\"#3B7BE8\"/>\
-<rect x=\"13\" y=\"15\" width=\"17\" height=\"34\" rx=\"3\" fill=\"#FFFFFF\" fill-opacity=\"0.92\"/>\
-<rect x=\"34\" y=\"15\" width=\"17\" height=\"34\" rx=\"3\" fill=\"#FFFFFF\" fill-opacity=\"0.92\"/>\
-<rect x=\"16\" y=\"20\" width=\"11\" height=\"3\" rx=\"1.5\" fill=\"#3B7BE8\" fill-opacity=\"0.55\"/>\
-<rect x=\"16\" y=\"27\" width=\"11\" height=\"3\" rx=\"1.5\" fill=\"#3B7BE8\" fill-opacity=\"0.55\"/>\
-<rect x=\"16\" y=\"34\" width=\"11\" height=\"3\" rx=\"1.5\" fill=\"#3B7BE8\" fill-opacity=\"0.55\"/>\
-<rect x=\"37\" y=\"20\" width=\"11\" height=\"3\" rx=\"1.5\" fill=\"#3B7BE8\" fill-opacity=\"0.55\"/>\
-<rect x=\"36\" y=\"25.5\" width=\"13\" height=\"6\" rx=\"2\" fill=\"#3B7BE8\"/>\
-<rect x=\"37\" y=\"34\" width=\"11\" height=\"3\" rx=\"1.5\" fill=\"#3B7BE8\" fill-opacity=\"0.55\"/>\
-</svg>";
+pub const BRAND_SVG: &str = include_str!("../assets/brand.svg");
 
 /// 窗口 / 任务栏图标：按平台要的尺寸现光栅，每档 1:1。
 pub fn window_icon() -> windui::icon::IconSource {
@@ -278,6 +268,69 @@ pub fn image(name: &'static str, color: Color, px: u32) -> Option<Rc<Image>> {
 pub fn content(name: &str, color: Color) -> Option<ImageContent> {
     let src = svg(name)?;
     Some(ImageContent::from_svg_bytes(src.as_bytes(), None).tint(color))
+}
+
+#[cfg(test)]
+mod icon_resource_tests {
+    use super::BRAND_SVG;
+    use windui::render::image::Image;
+
+    /// 编译期嵌入，不在运行时读文件：`env!("CARGO_MANIFEST_DIR")` 是烘死的绝对
+    /// 路径，测试二进制一旦离开源码树（`--no-run` 后拷走、远程 runner）就找不着。
+    const ICO: &[u8] = include_bytes!("../assets/windfm.ico");
+
+    fn ico_dir() -> ico::IconDir {
+        ico::IconDir::read(std::io::Cursor::new(ICO)).expect("ico 解析失败")
+    }
+
+    /// 嵌进 PE 的 `.ico` 必须与 `brand.svg` 保持同步。
+    ///
+    /// 这两者是"同一个图标的两条出口"：窗口运行期现光栅 SVG，快捷方式 / 固定到
+    /// 任务栏 / 资源管理器读 PE 里的 `.ico`。改了 SVG 却忘了跑 `gen_icon`，界面里
+    /// 是新图标、任务栏上还是旧的，而且没有任何报错——只能靠这条钉住。
+    ///
+    /// 失败时的修法：`cargo run -p windfm-app --example gen_icon`。
+    #[test]
+    fn 嵌入的ico与brand_svg同步() {
+        let dir = ico_dir();
+        assert!(!dir.entries().is_empty(), "ico 里一档都没有");
+
+        for e in dir.entries() {
+            let px = e.width();
+            assert_eq!(px, e.height(), "{px} 档不是正方形");
+            let want = Image::from_svg_bytes(BRAND_SVG.as_bytes(), Some(px))
+                .unwrap_or_else(|err| panic!("光栅化 {px}px 失败: {err:?}"))
+                .to_rgba();
+            let got = e.decode().unwrap_or_else(|err| panic!("{px} 档解码失败: {err}"));
+            let got = got.rgba_data();
+            assert_eq!(got.len(), want.len(), "{px} 档像素数对不上");
+            // 逐通道比，留一点余量：ICO 往返经过一次 PNG/BMP 编解码，
+            // 不同版本的编码器在 alpha 边缘可能差一个量化单位。
+            let bad = got
+                .iter()
+                .zip(&want)
+                .filter(|(a, b)| a.abs_diff(**b) > 2)
+                .count();
+            assert!(
+                bad == 0,
+                "{px} 档与 brand.svg 不一致（{bad} 个通道超差）——改过 SVG 的话跑 `cargo run -p windfm-app --example gen_icon` 重新生成"
+            );
+        }
+    }
+
+    /// Windows 真正会去取的那几档，一个都不能少。
+    ///
+    /// 16 给列表视图与标题栏，32 给任务栏与中等图标，48 给大图标，
+    /// 256 给超大图标——缺了 256，大图标视图下系统会拿 48 拉伸，糊得很明显。
+    #[test]
+    fn 关键档位齐全() {
+        let dir = ico_dir();
+        let have: std::collections::BTreeSet<u32> =
+            dir.entries().iter().map(|e| e.width()).collect();
+        for px in [16, 32, 48, 256] {
+            assert!(have.contains(&px), "缺 {px}px 档，现有 {have:?}");
+        }
+    }
 }
 
 #[cfg(test)]
