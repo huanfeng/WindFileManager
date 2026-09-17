@@ -338,6 +338,11 @@ impl Breadcrumb {
 }
 
 impl windui::core::Widget for Breadcrumb {
+    /// 见  上的同名实现：不声明就收不到右键按下。
+    fn wants_right_click(&self) -> bool {
+        true
+    }
+
     fn measure(
         &self,
         avail: windui::geometry::Size,
@@ -481,6 +486,21 @@ impl windui::core::Widget for Breadcrumb {
             }
             PointerKind::Leave => {
                 self.hover = None;
+                ctx.mark_dirty();
+                true
+            }
+            PointerKind::Down if p.button == MouseButton::Right => {
+                // 命中某一段就对那一段给菜单；空白处按当前目录算。此前没接右键。
+                let hit = self
+                    .hit_at(p.pos)
+                    .and_then(|i| self.hits.borrow().get(i).cloned());
+                let idx = self.idx;
+                self.app.active.set(idx);
+                let path = match hit {
+                    Some(h) => h.path,
+                    None => self.app.pane(idx).borrow().path.clone(),
+                };
+                commands::location_menu(&self.app, ctx, idx, path, p.pos);
                 ctx.mark_dirty();
                 true
             }

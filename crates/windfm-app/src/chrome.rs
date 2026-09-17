@@ -386,6 +386,12 @@ impl Widget for DriveBar {
         Size::new(avail.w, DB_H)
     }
 
+    /// 非左键的按下默认根本不投递给控件（windui 的桌面习惯）。不声明这条，
+    /// 下面那个右键分支永远收不到事件——表现正是在盘符栏右键完全没反应。
+    fn wants_right_click(&self) -> bool {
+        true
+    }
+
     fn paint(
         &self,
         bounds: Rect,
@@ -553,6 +559,22 @@ impl Widget for DriveBar {
                 }
                 true
             }
+            PointerKind::Down if p.button == MouseButton::Right => {
+                // 按目标给菜单：盘符上是"去哪儿打开 + 属性"，空白处与下拉钮上是驱动器列表。
+                // 此前这里根本没接右键（走 `_ => false`），点了毫无反应。
+                self.app.active.set(self.pane);
+                match self.hit_at(p.pos) {
+                    Some(DriveHit::Drive(i)) => {
+                        let path = self.app.drives.borrow().get(i).map(|d| d.path.clone());
+                        if let Some(path) = path {
+                            commands::location_menu(&self.app, ctx, self.pane, path, p.pos);
+                        }
+                    }
+                    _ => commands::drive_menu_at(&self.app, ctx, self.pane, p.pos),
+                }
+                ctx.mark_dirty();
+                true
+            }
             PointerKind::Down if p.button == MouseButton::Left => {
                 self.pressed = self.hit_at(p.pos);
                 ctx.capture();
@@ -575,7 +597,16 @@ impl Widget for DriveBar {
                             }
                         }
                         Some(DriveHit::Menu) => {
-                            commands::dispatch(&self.app, ctx, Command::DriveMenu, idx);
+                            // 锚在按钮正下方。走 `Command::DriveMenu` 的话菜单会贴到
+                            // 整条盘符栏的左沿去——那条路拿不到按钮的位置。
+                            let at = self
+                                .hits
+                                .borrow()
+                                .iter()
+                                .find(|(_, h)| *h == DriveHit::Menu)
+                                .map(|(r, _)| Point::new(r.x, r.bottom()))
+                                .unwrap_or(p.pos);
+                            commands::drive_menu_at(&self.app, ctx, idx, at);
                         }
                         None => {}
                     }

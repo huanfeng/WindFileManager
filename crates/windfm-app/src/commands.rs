@@ -1459,7 +1459,79 @@ pub fn conflict_reply(app: &Rc<AppCtx>, ctx: &mut EventCtx, decision: Decision, 
     }
 }
 
+/// 某个**去处**的右键菜单：盘符栏上的盘符、面包屑上的某一段，共用这一套。
+///
+/// 和文件列表的右键菜单不是一回事：那里的对象是"选中的文件"，给的是复制 / 删除；
+/// 这里的对象是"一个目录"，用户想的是"到那儿去"——所以是三种打开方式加上路径与属性。
+/// 此前这两处根本没接右键，点了毫无反应。
+pub fn location_menu(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize, path: PathBuf, at: Point) {
+    let other = AppCtx::other(pane);
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let mut items = Vec::new();
+
+    let (a, p) = (app.clone(), path.clone());
+    items.push(MenuItem::run(
+        "在本栏打开",
+        move |_| a.navigate(pane, p.clone(), None, true),
+        false,
+    ));
+    let (a, p) = (app.clone(), path.clone());
+    items.push(MenuItem::run(
+        "在另一栏打开",
+        move |_| {
+            a.active.set(other);
+            a.navigate(other, p.clone(), None, true);
+        },
+        false,
+    ));
+    let (a, p) = (app.clone(), path.clone());
+    items.push(MenuItem::run(
+        "在新标签打开",
+        move |_| a.new_tab(pane, Some(p.clone())),
+        false,
+    ));
+
+    items.push(MenuItem::separator());
+    let text = path.to_string_lossy().into_owned();
+    items.push(MenuItem::run(
+        "复制路径",
+        move |ctx| ctx.clipboard_set(&text),
+        false,
+    ));
+    let p = path.clone();
+    items.push(MenuItem::run(
+        format!("{name} 的属性…"),
+        move |_| {
+            if let Err(e) = windfm_shell::show_properties(&p) {
+                eprintln!("[windfm] 属性: {e}");
+            }
+        },
+        false,
+    ));
+    ctx.show_menu(at, items, 200);
+}
+
 fn drive_menu(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize) {
+    // 键盘唤起：没有按钮可依，锚在盘符栏左上角。
+    let b = ctx.bounds();
+    drive_menu_items(app, pane, |items| {
+        ctx.show_menu(Point::new(b.x + 8, b.y + 8), items, 220)
+    });
+}
+
+/// 同 [`drive_menu`]，但锚在指定位置（盘符栏右侧那个下拉钮的正下方）。
+///
+/// `drive_menu` 用的是 `ctx.bounds()`——**整条盘符栏**的矩形，于是菜单一律贴在
+/// 它的左沿，离按钮十万八千里。键盘唤起时没有按钮可依，仍走那条。
+pub fn drive_menu_at(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize, at: Point) {
+    drive_menu_items(app, pane, |items| ctx.show_menu(at, items, 220));
+}
+
+/// 构造驱动器列表的菜单项，交给 `f` 去弹。两个入口共用。
+fn drive_menu_items(app: &Rc<AppCtx>, pane: usize, f: impl FnOnce(Vec<MenuItem>)) {
     *app.drives.borrow_mut() = windfm_shell::list_drives();
     let drives = app.drives.borrow().clone();
     let mut items = Vec::new();
@@ -1476,8 +1548,7 @@ fn drive_menu(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize) {
             false,
         ));
     }
-    let b = ctx.bounds();
-    ctx.show_menu(Point::new(b.x + 8, b.y + 8), items, 220);
+    f(items);
 }
 
 fn hotdirs_menu(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize) {
