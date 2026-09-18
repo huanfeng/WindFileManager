@@ -1,9 +1,13 @@
 //! 排序：自然序（数字按数值比较）、目录优先、`..` 恒在首行。
+//!
+//! 名字先经 [`collate`](crate::collate) 翻成拉丁键再比，中文名字才排得出拼音序。
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use serde::{Deserialize, Serialize};
 
+use crate::collate::collation;
 use crate::entry::Entry;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -131,51 +135,121 @@ fn fold(c: char) -> char {
 /// 就地排序。`..` 恒在首行；`dirs_first` 时目录整体在文件前；目录之间按名字排
 /// （按大小排序时目录多半没有大小，按名字更稳定；按日期时目录也按日期）。
 pub fn sort_entries(entries: &mut [Entry], spec: &SortSpec) {
-    entries.sort_by(|a, b| {
-        // `..` 永远最前
-        match (a.is_parent(), b.is_parent()) {
-            (true, true) => return Ordering::Equal,
+    // 排序键先一次性算好（decorate-sort-undecorate）。放进比较闭包里算是不行的：
+    // 闭包要被调 n log n 次，一个十万条目的中文目录就是上百万次查拼音表加分配。
+    // 纯 ASCII 的名字 `key` 直接借出原串，这条路上一个字节都不分配。
+    let col = collation();
+    let keys: Vec<Cow<str>> = entries.iter().map(|e| col.key(&e.name)).collect();
+
+    let ents = &*entries;
+    let mut order: Vec<u32> = (0..ents.len() as u32).collect();
+    order.sort_by(|&i, &j| {
+        let (i, j) = (i as usize, j as usize);
+        cmp_entries(&ents[i], &ents[j], &keys[i], &keys[j], spec)
+    });
+    apply_permutation(entries, &mut order);
+}
+
+/// 两条目的先后。`ka` / `kb` 是各自名字的排序键（见 [`Collation::key`]）。
+///
+/// [`Collation::key`]: crate::collate::Collation::key
+fn cmp_entries(a: &Entry, b: &Entry, ka: &str, kb: &str, spec: &SortSpec) -> Ordering {
+    // `..` 永远最前
+    match (a.is_parent(), b.is_parent()) {
+        (true, true) => return Ordering::Equal,
+        (true, false) => return Ordering::Less,
+        (false, true) => return Ordering::Greater,
+        _ => {}
+    }
+    if spec.dirs_first {
+        match (a.is_dir_like(), b.is_dir_like()) {
             (true, false) => return Ordering::Less,
             (false, true) => return Ordering::Greater,
             _ => {}
         }
-        if spec.dirs_first {
-            match (a.is_dir_like(), b.is_dir_like()) {
-                (true, false) => return Ordering::Less,
-                (false, true) => return Ordering::Greater,
-                _ => {}
+    }
+    let both_dirs = a.is_dir_like() && b.is_dir_like();
+    let by_name = || natural_cmp(ka, kb);
+    let primary = match spec.key {
+        SortKey::Name => by_name(),
+        SortKey::Ext => {
+            if both_dirs {
+                by_name()
+            } else {
+                // 扩展名不走拼音：它几乎总是 ASCII，就算不是，用户也是按字面认它的
+                natural_cmp(a.ext(), b.ext()).then_with(by_name)
             }
         }
-        let both_dirs = a.is_dir_like() && b.is_dir_like();
-        let primary = match spec.key {
-            SortKey::Name => natural_cmp(&a.name, &b.name),
-            SortKey::Ext => {
-                if both_dirs {
-                    natural_cmp(&a.name, &b.name)
-                } else {
-                    natural_cmp(a.ext(), b.ext()).then_with(|| natural_cmp(&a.name, &b.name))
-                }
+        SortKey::Size => {
+            if both_dirs && a.size.is_none() && b.size.is_none() {
+                by_name()
+            } else {
+                a.size
+                    .unwrap_or(0)
+                    .cmp(&b.size.unwrap_or(0))
+                    .then_with(by_name)
             }
-            SortKey::Size => {
-                if both_dirs && a.size.is_none() && b.size.is_none() {
-                    natural_cmp(&a.name, &b.name)
-                } else {
-                    a.size
-                        .unwrap_or(0)
-                        .cmp(&b.size.unwrap_or(0))
-                        .then_with(|| natural_cmp(&a.name, &b.name))
-                }
-            }
-            SortKey::Modified => a
-                .modified
-                .cmp(&b.modified)
-                .then_with(|| natural_cmp(&a.name, &b.name)),
-        };
-        match spec.order {
-            SortOrder::Asc => primary,
-            SortOrder::Desc => primary.reverse(),
         }
-    });
+        SortKey::Modified => a.modified.cmp(&b.modified).then_with(by_name),
+    };
+    match spec.order {
+        SortOrder::Asc => primary,
+        SortOrder::Desc => primary.reverse(),
+    }
+}
+
+/// 按 `perm` 就地重排：排完后 `v[i]` 是原来的 `v[perm[i]]`（`perm` 存的是**源**下标）。
+///
+/// 走环置换而不是 `map(clone).collect()`：后者要把每个 `Entry`（含两个 `String`）
+/// 整个复制一遍，这里只做交换，零分配。
+///
+/// 别把它换成那个更眼熟的两行写法
+/// （`while perm[i] != i { swap(v, i, perm[i]); swap(perm, i, perm[i]) }`）——
+/// 那一版实现的是"`perm[i]` 是**目标**位置"，语义正好相反，接上这里的 `order`
+/// 排出来的列表是乱的。
+fn apply_permutation<T>(v: &mut [T], perm: &mut [u32]) {
+    for i in 0..v.len() {
+        // 沿着 i 所在的环走一圈，把每个元素一次性送到位
+        let mut cur = i;
+        while perm[cur] as usize != i {
+            let next = perm[cur] as usize;
+            v.swap(cur, next);
+            perm[cur] = cur as u32;
+            cur = next;
+        }
+        perm[cur] = cur as u32;
+    }
+}
+
+#[cfg(test)]
+mod perm_tests {
+    use super::apply_permutation;
+
+    fn apply(v: &[&str], perm: &[u32]) -> Vec<String> {
+        let mut v: Vec<String> = v.iter().map(|s| s.to_string()).collect();
+        let mut p = perm.to_vec();
+        apply_permutation(&mut v, &mut p);
+        v
+    }
+
+    #[test]
+    fn 置换按源下标重排() {
+        // perm[i] 是源下标：新的第 0 位要放原来的第 2 位
+        assert_eq!(apply(&["A", "B", "C"], &[2, 0, 1]), ["C", "A", "B"]);
+        assert_eq!(apply(&["A", "B"], &[1, 0]), ["B", "A"]);
+        assert_eq!(apply(&["A", "B", "C"], &[0, 1, 2]), ["A", "B", "C"]);
+        // 多个环
+        assert_eq!(
+            apply(&["A", "B", "C", "D"], &[1, 0, 3, 2]),
+            ["B", "A", "D", "C"]
+        );
+        // 整条倒过来
+        assert_eq!(
+            apply(&["A", "B", "C", "D", "E"], &[4, 3, 2, 1, 0]),
+            ["E", "D", "C", "B", "A"]
+        );
+        assert!(apply(&[], &[]).is_empty());
+    }
 }
 
 #[cfg(test)]

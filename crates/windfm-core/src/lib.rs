@@ -2,6 +2,7 @@
 //!
 //! 分层见 `docs/DESIGN.md` §3：`app → viewer/shell/size/ops/vfs → core`。
 
+pub mod collate;
 pub mod colors;
 pub mod command;
 pub mod config;
@@ -24,6 +25,7 @@ pub fn stem_range(name: &str) -> Option<(usize, usize)> {
     Some((0, name[..dot].chars().count()))
 }
 
+pub use collate::{name_matches, Collation, Collator};
 pub use command::Command;
 pub use config::{Config, SelectionMode, Tool};
 pub use hotdirs::{HotDir, HotNode};
