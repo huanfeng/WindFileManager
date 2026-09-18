@@ -474,6 +474,17 @@ struct RightDrag {
     /// 已按住的比例 0..1。由 on_update 算好放这儿——paint 拿不到 EventCtx，
     /// 也就读不到时钟。
     frac: f32,
+    /// 过了静默期没有：没过就不画进度环。同样由 on_update 置位。
+    hint: bool,
+}
+
+/// 到第几毫秒才给长按提示。
+///
+/// 单拎成函数是为了能测：截断这一步藏在 on_update 里的话，唯一的观察点是"环画没画"，
+/// 而那一帧同时也在弹菜单，两件事混在一个断言里量不清楚。
+fn hold_hint_ms(delay_ms: u64, hint_ms: u64) -> u64 {
+    // 静默期比总时长还长时环永远出不来——配歪了的后果不该是"长按看着像坏了"。
+    hint_ms.min(delay_ms)
 }
 
 /// 右键长按进度环的半径与线宽（逻辑像素）。
@@ -770,7 +781,10 @@ impl Body {
     fn paint_right_hold(&self, canvas: &mut dyn Canvas, pal: &windui::theme::Palette) {
         // 弹出后 `self.right` 已被清空，环自然就没了，不需要再判"弹过没有"。
         let Some(rd) = self.right.as_ref() else { return };
-        if rd.moved {
+        if rd.moved || !rd.hint {
+            // 静默期内什么都不画。注意**不能**顺手在这儿 return 掉重绘请求——
+            // 保活已经移到 on_update 里了（见那边的说明），否则静默期内一帧不出，
+            // 长按永远等不到时间到。
             return;
         }
         let frac = rd.frac;
@@ -786,9 +800,6 @@ impl Body {
         if frac > 0.0 {
             arc(canvas, cx, cy, frac, pal.accent);
         }
-        // 按住期间没有任何事件进来，靠这句把下一帧要出来——它同时也是 on_update
-        // 能发现"时间到了"的唯一动力。
-        windui::anim::request_repaint();
     }
 
     fn update_drag(&mut self, ctx: &mut EventCtx, pos: Point) {
@@ -1119,6 +1130,7 @@ impl Body {
                             last_row: r,
                             pos: p.pos,
                             frac: 0.0,
+                            hint: false,
                         });
                         ctx.capture();
                     }
@@ -1328,9 +1340,22 @@ impl Widget for Body {
         // 这一趟能发现"时间到了"。paint 里那圈进度环会持续请求下一帧（见
         // `paint_right_hold`），这条路才有人走。
         let fire_at = if let Some(rd) = self.right.as_mut() {
-            let delay = self.app.config.borrow().right_menu_delay_ms;
+            let (delay, hint_ms) = {
+                let c = self.app.config.borrow();
+                (
+                    c.right_menu_delay_ms,
+                    hold_hint_ms(c.right_menu_delay_ms, c.right_menu_hint_ms),
+                )
+            };
             let held = ctx.now_ms().saturating_sub(rd.down_ms);
             rd.frac = (held as f32 / delay.max(1) as f32).clamp(0.0, 1.0);
+            rd.hint = held >= hint_ms;
+            // 按住不动时没有任何事件进来，这一帧是靠上一帧请求出来的；不续上就停在
+            // 这儿，时间到了也没人发现。此前这句在 paint 的画环处，静默期一旦不画
+            // 就会把这条链掐断——保活与"看得见的提示"是两回事，分开。
+            if !rd.moved {
+                windui::anim::request_repaint();
+            }
             (!rd.moved && held >= delay).then_some(rd.pos)
         } else {
             None
@@ -1938,6 +1963,7 @@ mod key_tests {
             last_row: 1,
             pos: Point::new(20, 30),
             frac: 0.0,
+            hint: false,
         });
 
         let body = &mut fx.body;
@@ -1964,6 +1990,7 @@ mod key_tests {
             last_row: 1,
             pos: Point::new(20, 30),
             frac: 0.0,
+            hint: false,
         });
 
         let body = &mut fx.body;
@@ -1972,6 +1999,72 @@ mod key_tests {
         });
         assert!(res.menu.is_none(), "没按够就不该弹");
         assert!(fx.body.right.is_some(), "还按着，状态得留着");
+    }
+
+    #[test]
+    fn 静默期内不给长按提示() {
+        // TC 模式下右键点一下是"标记这一项"，连点十项不该闪十次进度环。
+        let mut fx = fixture("right-hint-quiet");
+        {
+            let mut c = fx.app.config.borrow_mut();
+            c.right_menu_delay_ms = 60_000;
+            c.right_menu_hint_ms = 60_000; // 永远到不了
+        }
+        fx.body.right = Some(RightDrag {
+            mark_on: true,
+            moved: false,
+            down_ms: 0,
+            last_row: 1,
+            pos: Point::new(20, 30),
+            frac: 0.0,
+            hint: true, // 先置真，证明是 on_update 把它按下去的
+        });
+
+        let body = &mut fx.body;
+        windui::testing::run_with_ctx(|ctx| {
+            body.on_update(ctx);
+        });
+        assert!(
+            !fx.body.right.as_ref().unwrap().hint,
+            "没过静默期就不该给提示"
+        );
+    }
+
+    #[test]
+    fn 过了静默期才给长按提示() {
+        let mut fx = fixture("right-hint-on");
+        {
+            let mut c = fx.app.config.borrow_mut();
+            c.right_menu_delay_ms = 60_000;
+            c.right_menu_hint_ms = 0; // 立刻就过
+        }
+        fx.body.right = Some(RightDrag {
+            mark_on: true,
+            moved: false,
+            down_ms: 0,
+            last_row: 1,
+            pos: Point::new(20, 30),
+            frac: 0.0,
+            hint: false,
+        });
+
+        let body = &mut fx.body;
+        windui::testing::run_with_ctx(|ctx| {
+            body.on_update(ctx);
+        });
+        // 测试时钟固定在 0，按住时长量不出中间态，这里只验"该不该给提示"这一位。
+        assert!(fx.body.right.as_ref().unwrap().hint, "过了静默期就该给提示");
+    }
+
+    #[test]
+    fn 静默期长于总时长时按总时长截断() {
+        // 配歪了也不能让提示永远不出现——否则用户只会以为长按坏了。
+        assert_eq!(hold_hint_ms(500, 60_000), 500);
+        // 正常配比原样透传
+        assert_eq!(hold_hint_ms(500, 120), 120);
+        // 两头的极端值都不该恐慌
+        assert_eq!(hold_hint_ms(0, 0), 0);
+        assert_eq!(hold_hint_ms(0, 120), 0);
     }
 
     #[test]
@@ -1987,6 +2080,7 @@ mod key_tests {
             last_row: 1,
             pos: Point::new(20, 30),
             frac: 0.0,
+            hint: false,
         });
 
         let body = &mut fx.body;

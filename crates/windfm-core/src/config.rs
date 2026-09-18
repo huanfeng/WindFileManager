@@ -77,6 +77,12 @@ pub struct Config {
     pub confirm_copy: bool,
     /// TC 模式下右键按住多久算"要菜单"而不是"要标记"（毫秒）。
     pub right_menu_delay_ms: u64,
+    /// 右键按下多久之后才画那圈长按进度环（毫秒）。
+    ///
+    /// TC 模式下右键**点一下**是"标记这一项"，是个高频动作——连点十项就闪十次环，
+    /// 晃眼且毫无信息量。静默期内不画，只有真按住不放的人才看得到提示。
+    /// 大于 [`Self::right_menu_delay_ms`] 时按后者截断，否则环永远等不到出场。
+    pub right_menu_hint_ms: u64,
     /// 同一个卷上同时进行的**传输**任务数（复制 / 移动）。
     ///
     /// 默认 1：同一块盘上两个大传输并行，总耗时往往比串行还长（机械盘来回寻道、
@@ -180,6 +186,7 @@ impl Default for Config {
             confirm_delete: true,
             confirm_copy: true,
             right_menu_delay_ms: 500,
+            right_menu_hint_ms: 120,
             jobs_transfer_per_volume: 1,
             jobs_light_per_volume: 2,
             context_menu: "shell".to_string(),
@@ -622,5 +629,6 @@ id = \"extra\"
         let dir = std::env::temp_dir().join("windfm-core-test-nonexistent");
         let c: Config = load_toml(&dir.join("config.toml")).unwrap();
         assert_eq!(c.right_menu_delay_ms, 500);
+        assert_eq!(c.right_menu_hint_ms, 120);
     }
 }
