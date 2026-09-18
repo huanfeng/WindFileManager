@@ -22,6 +22,11 @@ pub struct PaneSession {
     pub column_widths: Vec<(String, i32)>,
     /// 显示哪些列（列 id，按顺序）。空 = 全部。
     pub columns: Vec<String>,
+    /// 这一栏的视图模式（`details` / `list` / `icons`）。空 = 用配置里的默认值。
+    ///
+    /// 按栏存而不是全局一个：两栏常常在做不同的事——一边翻图片要大图标，另一边挑
+    /// 版本号要看修改时间。TC 也是按栏（甚至按标签）记的。
+    pub view: String,
 }
 
 impl Default for PaneSession {
@@ -34,6 +39,7 @@ impl Default for PaneSession {
             sort: SortSpec::default(),
             column_widths: Vec::new(),
             columns: Vec::new(),
+            view: String::new(),
         }
     }
 }

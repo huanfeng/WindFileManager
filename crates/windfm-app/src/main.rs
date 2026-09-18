@@ -19,6 +19,7 @@ mod svg_icons;
 mod theme;
 mod tree;
 mod ui;
+mod view;
 mod watch;
 
 use std::cell::RefCell;

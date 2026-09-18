@@ -266,10 +266,8 @@ fn inline_rename_layer(app: Rc<AppCtx>, idx: usize) -> Element {
         Element::col()
             .width_match()
             .child(
-                // 前面 row 行的高度，把输入框顶到该在的那一行
-                Element::leaf()
-                    .width_match()
-                    .height(st.row as i32 * crate::panel::ROW_H),
+                // 顶到那一项所在的高度（面板绘制时记下的内容坐标）
+                Element::leaf().width_match().height(st.y.max(0)),
             )
             .child(
                 Element::row()

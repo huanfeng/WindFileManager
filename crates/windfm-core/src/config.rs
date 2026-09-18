@@ -71,6 +71,9 @@ pub struct Config {
     pub confirm_delete: bool,
     pub confirm_copy: bool,
     /// TC 模式下右键按住多久算"要菜单"而不是"要标记"（毫秒）。
+    /// 新标签 / 首次运行用哪种视图（`details` / `list` / `icons`）。
+    /// 每一栏当前用的是哪种记在会话里，不在这儿。
+    pub default_view: String,
     pub right_menu_delay_ms: u64,
     /// 右键按下多久之后才画那圈长按进度环（毫秒）。
     ///
@@ -180,6 +183,7 @@ impl Default for Config {
             dirs_first: true,
             confirm_delete: true,
             confirm_copy: true,
+            default_view: "details".into(),
             right_menu_delay_ms: 500,
             right_menu_hint_ms: 120,
             jobs_transfer_per_volume: 1,
@@ -624,6 +628,7 @@ id = \"extra\"
     fn 不存在的文件用默认值() {
         let dir = std::env::temp_dir().join("windfm-core-test-nonexistent");
         let c: Config = load_toml(&dir.join("config.toml")).unwrap();
+        assert_eq!(c.default_view, "details");
         assert_eq!(c.right_menu_delay_ms, 500);
         assert_eq!(c.right_menu_hint_ms, 120);
     }

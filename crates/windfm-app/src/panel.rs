@@ -25,7 +25,9 @@ use windfm_shell::IconKey;
 use crate::app::AppCtx;
 use crate::commands;
 
-pub const ROW_H: i32 = 24;
+// 行高与视图几何都归 `view` 模块管；这里 re-export 是为了不动 tree.rs 等处的引用。
+pub use crate::view::ROW_H;
+use crate::view::{Grid, ViewMode};
 pub const HEADER_H: i32 = 26;
 const ICON: i32 = 16;
 const PAD: i32 = 6;
@@ -190,19 +192,99 @@ fn draw_cell_text_styled(
         shown = ellipsize(text, inner.w, |s| canvas.measure_text(s, ts).w);
         shown.as_str()
     };
-    const WIDE: i32 = 1 << 16;
-    let line = match align {
-        Align::End => Rect::new(inner.x + inner.w - WIDE, inner.y, WIDE, inner.h),
-        _ => Rect::new(inner.x, inner.y, WIDE, inner.h),
+    // 居中要先知道文字多宽；另外两种对齐不必测量，省一次引擎调用
+    let tw = if align == Align::Center {
+        canvas.measure_text(text, ts).w
+    } else {
+        0
     };
+    let line = line_rect(inner, tw, align);
     canvas.save();
     canvas.clip_rect(inner);
-    canvas.draw_text(text, line, color, align, ts);
+    // 交给引擎的对齐永远是 Start——理由见 `line_rect`
+    canvas.draw_text(text, line, color, Align::Start, ts);
     canvas.restore();
 }
 
+/// 排版矩形：对齐一律靠**平移矩形**实现，而不是把 align 交给文字引擎。
+///
+/// 引擎是在排版矩形内部按 align 摆文字的，而这个矩形宽 [`WIDE`]（故意给的，见
+/// [`draw_cell_text`]：为了让它永不折行）。真把 `Center` 交给引擎，文字就会被居中到
+/// 三万像素之外——症状是名字一个字也看不见，而图标好端端地画着。`End` 一直是靠
+/// 平移绕开的，`Center` 同理。
+///
+/// `text_w` 只有 `Center` 用得上，另外两种传 0 即可。
+fn line_rect(inner: Rect, text_w: i32, align: Align) -> Rect {
+    match align {
+        Align::End => Rect::new(inner.x + inner.w - WIDE, inner.y, WIDE, inner.h),
+        Align::Center => Rect::new(
+            inner.x + ((inner.w - text_w) / 2).max(0),
+            inner.y,
+            WIDE,
+            inner.h,
+        ),
+        _ => Rect::new(inner.x, inner.y, WIDE, inner.h),
+    }
+}
+
+/// 排版矩形的宽度：远宽于单元格，逼着文字引擎排成一行。
+const WIDE: i32 = 1 << 16;
+
 /// 把 `text` 截到 `max_w` 内并补省略号：按字符边界二分找最长能放下的前缀。
 /// `measure` 返回一段文字的宽度；每次候选串都进引擎的测量缓存，同一行下一帧只剩查表。
+/// 能放进 `max_w` 的最长前缀（按字符数）。二分，与 [`ellipsize`] 同一套路但不加省略号。
+fn fit_prefix(text: &str, max_w: i32, mut measure: impl FnMut(&str) -> i32) -> usize {
+    let ends: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    let (mut lo, mut hi) = (0usize, ends.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let end = ends.get(mid).copied().unwrap_or(text.len());
+        if measure(&text[..end]) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
+/// 图标模式的名字：最多两行，居中，放不下的第二行加省略号。
+///
+/// 两行而不是一行：图标格子只有百来像素宽，一行放得下的文件名少之又少，全都截成
+/// "abc…" 的话这个模式就只能靠图认文件了。也不做三行——再多就会顶到下一行图标。
+fn draw_name_lines(canvas: &mut dyn Canvas, rect: Rect, text: &str, color: Color) {
+    let ts = text_style();
+    let line_h = rect.h / 2;
+    let avail = (rect.w - PAD * 2).max(1);
+    if canvas.measure_text(text, &ts).w <= avail {
+        // 一行放得下：竖直居中，不要吊在格子顶上
+        let one = Rect::new(rect.x, rect.y + line_h / 2, rect.w, line_h);
+        draw_cell_text(canvas, one, text, color, Align::Center);
+        return;
+    }
+    let cut = fit_prefix(text, avail, |s| canvas.measure_text(s, &ts).w).max(1);
+    let byte = text
+        .char_indices()
+        .nth(cut)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
+    let (head, tail) = text.split_at(byte);
+    draw_cell_text(
+        canvas,
+        Rect::new(rect.x, rect.y, rect.w, line_h),
+        head,
+        color,
+        Align::Center,
+    );
+    draw_cell_text(
+        canvas,
+        Rect::new(rect.x, rect.y + line_h, rect.w, line_h),
+        tail,
+        color,
+        Align::Center,
+    );
+}
+
 fn ellipsize(text: &str, max_w: i32, mut measure: impl FnMut(&str) -> i32) -> String {
     const ELLIPSIS: char = '…';
     let ends: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
@@ -280,6 +362,11 @@ impl Header {
 
 impl Widget for Header {
     fn measure(&self, avail: Size, _style: &Style, _text: &mut dyn TextEngine) -> Size {
+        // 列表 / 图标模式没有列，表头自然也不该占位。高度归零比在 ui.rs 那边按模式
+        // 换元素省事得多——那边是静态搭的树，要换就得整棵重建。
+        if !self.app.pane(self.pane).borrow().view.has_header() {
+            return Size::new(avail.w, 0);
+        }
         Size::new(avail.w, HEADER_H)
     }
 
@@ -552,13 +639,15 @@ impl Body {
         }
     }
 
+    /// 这一栏当前的网格几何。宽度得由调用方给——paint 有 bounds，事件里得问 ctx。
+    fn grid(&self, width: i32) -> Grid {
+        let p = self.app.pane(self.pane).borrow();
+        Grid::new(p.view, p.entries.len(), width)
+    }
+
     fn row_at(&self, bounds: Rect, pos: Point) -> Option<usize> {
-        if pos.x < bounds.x || pos.x >= bounds.right() || pos.y < bounds.y {
-            return None;
-        }
-        let i = ((pos.y - bounds.y) / ROW_H) as usize;
-        let n = self.app.pane(self.pane).borrow().entries.len();
-        (i < n).then_some(i)
+        self.grid(bounds.w)
+            .index_at(pos.x - bounds.x, pos.y - bounds.y)
     }
 
     /// 找到上层滚动容器：(节点 id, 视口高)。
@@ -576,20 +665,28 @@ impl Body {
         None
     }
 
+    /// 一次 PageUp/PageDown 跨过多少**项**（网格模式下一屏是好几行乘列数）。
     fn page_rows(&self, ctx: &mut EventCtx) -> usize {
+        let g = self.grid(ctx.bounds().w);
         self.scroll_parent(ctx)
-            .map(|(_, h)| (h / ROW_H).max(1) as usize)
-            .unwrap_or(20)
+            .map(|(_, h)| g.page(h))
+            .unwrap_or(20 * g.cols)
     }
 
-    /// 把光标行滚进视口。
+    /// 把光标所在的格子滚进视口。
     fn scroll_to_cursor(&self, ctx: &mut EventCtx) {
-        let cursor = self.app.pane(self.pane).borrow().sel.cursor as i32;
+        let g = self.grid(ctx.bounds().w);
+        let cursor = self.app.pane(self.pane).borrow().sel.cursor;
         let Some((sid, view_h)) = self.scroll_parent(ctx) else {
             return;
         };
-        let top = cursor * ROW_H;
-        let bottom = top + ROW_H;
+        // 越界（列表刚变短）时按最后一格算，不要把滚动位置甩到负数去
+        let cell = g
+            .cell(cursor)
+            .or_else(|| g.cell(g.n.saturating_sub(1)))
+            .unwrap_or(Rect::new(0, 0, 0, g.cell_h));
+        let top = cell.y;
+        let bottom = cell.bottom();
         let tree = ctx.tree_mut();
         let Some(n) = tree.get_mut(sid) else { return };
         let mut sy = n.scroll_y;
@@ -711,12 +808,13 @@ impl Body {
         let onto_dir = row.is_some_and(|r| ps.entries.get(r).is_some_and(|e| e.is_dir_like()));
         let accent = Paint::fill(pal.accent);
         if let (true, Some(r)) = (onto_dir, row) {
-            let y = bounds.y + r as i32 * ROW_H;
+            let g = Grid::new(ps.view, ps.entries.len(), bounds.w);
+            let cell = g.cell(r).unwrap_or(Rect::new(0, 0, 0, 0));
             canvas.stroke_round_rect(
-                bounds.x as f32 + 1.5,
-                y as f32 + 0.5,
-                bounds.w as f32 - 3.0,
-                ROW_H as f32 - 1.0,
+                (bounds.x + cell.x) as f32 + 1.5,
+                (bounds.y + cell.y) as f32 + 0.5,
+                cell.w as f32 - 3.0,
+                cell.h as f32 - 1.0,
                 3.0,
                 2.0,
                 &accent,
@@ -871,14 +969,12 @@ impl Body {
         };
         let local = Point::new(pos.x - bounds.x, pos.y - bounds.y);
         rb.current = local;
-        let (y0, y1) = (rb.origin.y.min(local.y), rb.origin.y.max(local.y));
-        // 整个框在内容上方（y1 < 0）就一行也不选；跨过顶端的从第 0 行起
-        let range = if y1 < 0 {
-            None
-        } else {
-            Some(((y0.max(0) / ROW_H) as usize, (y1 / ROW_H) as usize))
-        };
+        // 网格模式下框住的不是一段连续下标——第二行中间两个格子的下标并不相邻，
+        // 所以按"与框相交的每个格子"算，详细模式下这与行区间等价。
+        let r = crate::view::normalized(rb.origin.x, rb.origin.y, local.x, local.y);
         let base = std::mem::take(&mut rb.base);
+        // rb 的可变借用到此为止，下面要按 &self 问几何
+        let hits = self.grid(bounds.w).hits_in_rect(r);
         {
             let mut ps = self.app.pane(self.pane).borrow_mut();
             let entries = std::mem::take(&mut ps.entries);
@@ -887,13 +983,13 @@ impl Body {
             for e in entries.iter().filter(|e| base.contains(&e.name)) {
                 ps.sel.set(e, true);
             }
-            let n = entries.len();
-            if let Some((first, last)) = range {
-                if n > 0 && first < n {
-                    let last = last.min(n - 1);
-                    ps.sel.set_range(&entries, first, last, true);
-                    ps.sel.cursor = last;
+            for &i in &hits {
+                if let Some(e) = entries.get(i) {
+                    ps.sel.set(e, true);
                 }
+            }
+            if let Some(&last) = hits.last() {
+                ps.sel.cursor = last;
             }
             ps.entries = entries;
         }
@@ -1270,13 +1366,28 @@ impl Body {
                 return true;
             }
             Key::Up if plain => {
+                let g = self.grid(ctx.bounds().w);
                 let c = self.app.pane(self.pane).borrow().sel.cursor;
-                self.move_cursor(ctx, c.saturating_sub(1), ev.shift);
+                self.move_cursor(ctx, g.up(c), ev.shift);
                 return true;
             }
             Key::Down if plain => {
+                let g = self.grid(ctx.bounds().w);
                 let c = self.app.pane(self.pane).borrow().sel.cursor;
-                self.move_cursor(ctx, c + 1, ev.shift);
+                self.move_cursor(ctx, g.down(c), ev.shift);
+                return true;
+            }
+            // 左右键只在多列模式下移动光标：详细模式一行一项，"往右"没有含义
+            Key::Left if plain && self.app.pane(self.pane).borrow().view.is_grid() => {
+                let g = self.grid(ctx.bounds().w);
+                let c = self.app.pane(self.pane).borrow().sel.cursor;
+                self.move_cursor(ctx, g.left(c), ev.shift);
+                return true;
+            }
+            Key::Right if plain && self.app.pane(self.pane).borrow().view.is_grid() => {
+                let g = self.grid(ctx.bounds().w);
+                let c = self.app.pane(self.pane).borrow().sel.cursor;
+                self.move_cursor(ctx, g.right(c), ev.shift);
                 return true;
             }
             Key::Home if plain => {
@@ -1329,8 +1440,8 @@ impl Body {
 
 impl Widget for Body {
     fn measure(&self, avail: Size, _style: &Style, _text: &mut dyn TextEngine) -> Size {
-        let n = self.app.pane(self.pane).borrow().entries.len().max(1) as i32;
-        Size::new(avail.w, (n * ROW_H).max(self.view_h.get()))
+        let h = self.grid(avail.w).content_h();
+        Size::new(avail.w, h.max(self.view_h.get()))
     }
 
     fn on_update(&mut self, ctx: &mut EventCtx) {
@@ -1431,14 +1542,27 @@ impl Widget for Body {
             );
             return;
         }
-        let first = ((cull.y - bounds.y).max(0) / ROW_H) as usize;
-        let last = (((cull.bottom() - bounds.y) / ROW_H) as usize + 1).min(n);
+        let g = Grid::new(p.view, n, bounds.w);
+        let (first, last) = g.visible_range(cull.y - bounds.y, cull.bottom() - bounds.y);
         let cols = column_rects(&p.columns, bounds.x, bounds.w);
-        // 记下名字文字的横向位置（内容坐标，即相对本节点左上角）：就地重命名的
-        // 输入框据此盖在名字上，不必再去猜列宽。
-        if let Some(&(_, cx, cw)) = cols.iter().find(|(id, _, _)| *id == ColumnId::Name) {
-            let x = cx + ICON + PAD - bounds.x;
-            self.app.name_cell[self.pane].set((x, (cw - ICON - PAD).max(80)));
+        // 记下光标那一项名字的位置（内容坐标，即相对本节点左上角）：就地重命名的
+        // 输入框据此盖上去，不必再去猜列宽或行高。按光标项而不是"所有行都一样"记，
+        // 是因为网格模式下每一格的 x 都不同。
+        {
+            let cur = g.cell(p.sel.cursor).unwrap_or(Rect::new(0, 0, bounds.w, g.cell_h));
+            let nc = match p.view {
+                ViewMode::Details => cols
+                    .iter()
+                    .find(|(id, _, _)| *id == ColumnId::Name)
+                    .map(|&(_, cx, cw)| {
+                        (cx + ICON + PAD - bounds.x, cur.y, (cw - ICON - PAD).max(80))
+                    })
+                    .unwrap_or((0, cur.y, 200)),
+                ViewMode::List => (cur.x + ICON + PAD, cur.y, (cur.w - ICON - PAD).max(80)),
+                // 图标模式：输入框压在名字那两行上，与格子同宽
+                ViewMode::Icons => (cur.x, cur.y + 6 + crate::view::ICON_IMAGE, cur.w),
+            };
+            self.app.name_cell[self.pane].set(nc);
         }
         let has_ext_col = p.columns.iter().any(|c| c.id == ColumnId::Ext);
         let (date_fmt, size_fmt, zebra) = {
@@ -1457,11 +1581,13 @@ impl Widget for Body {
 
         for i in first..last {
             let e: &Entry = &p.entries[i];
-            let y = bounds.y + i as i32 * ROW_H;
-            let row = Rect::new(bounds.x, y, bounds.w, ROW_H);
+            let Some(c) = g.cell(i) else { continue };
+            let row = Rect::new(bounds.x + c.x, bounds.y + c.y, c.w, c.h);
+            let y = row.y;
             let marked = p.sel.is_marked(&e.name);
             let is_cursor = i == cursor_row;
-            if zebra && i % 2 == 1 {
+            // 斑马纹只在详细模式有意义：多列排布下按项号隔一个上色会变成棋盘格
+            if zebra && p.view == ViewMode::Details && i % 2 == 1 {
                 canvas.fill_rect(
                     row.x as f32,
                     row.y as f32,
@@ -1520,6 +1646,48 @@ impl Widget for Body {
             } else {
                 pal.text
             };
+            if p.view != ViewMode::Details {
+                let icon_px = if p.view == ViewMode::Icons {
+                    crate::view::ICON_IMAGE
+                } else {
+                    ICON
+                };
+                let (ix, iy) = if p.view == ViewMode::Icons {
+                    (row.x + (row.w - icon_px) / 2, row.y + 6)
+                } else {
+                    (row.x + PAD, row.y + (row.h - icon_px) / 2)
+                };
+                let icon = if e.is_parent() {
+                    None
+                } else {
+                    icons.get(IconKey::for_entry(&p.path, &e.name, e.is_dir_like()))
+                };
+                match icon {
+                    Some(img) => canvas.draw_image(
+                        &img,
+                        Rect::new(ix, iy, icon_px, icon_px),
+                        Fit::Contain,
+                        0.0,
+                        1.0,
+                    ),
+                    None => draw_fallback_icon(canvas, ix, iy, e, pal),
+                }
+                let text = if e.is_parent() { ".." } else { &e.name };
+                if p.view == ViewMode::Icons {
+                    let top = row.y + 6 + icon_px + 2;
+                    let h = (row.bottom() - top - 4).max(0);
+                    draw_name_lines(canvas, Rect::new(row.x, top, row.w, h), text, fg);
+                } else {
+                    let tc = Rect::new(
+                        row.x + icon_px + PAD,
+                        row.y,
+                        (row.w - icon_px - PAD).max(0),
+                        row.h,
+                    );
+                    draw_cell_text(canvas, tc, text, fg, Align::Start);
+                }
+                continue;
+            }
             for &(id, cx, cw) in &cols {
                 let cell = Rect::new(cx, y, cw, ROW_H);
                 match id {
@@ -1672,6 +1840,51 @@ mod pure_tests {
         let cols2 = vec![cols[1].clone(), cols[0].clone()];
         let r = column_rects(&cols2, 0, 300);
         assert_eq!(r, vec![(ColumnId::Ext, 0, 60), (ColumnId::Name, 60, 240)]);
+    }
+
+    #[test]
+    fn 对齐靠平移矩形_居中不会把文字甩出屏幕() {
+        // 回归：排版矩形宽 WIDE（逼文字排成一行），若把 Center 交给文字引擎，
+        // 它会在这个三万像素宽的矩形里居中——图标画得好好的，名字一个字看不见。
+        let inner = Rect::new(100, 10, 200, 20);
+
+        let start = line_rect(inner, 0, Align::Start);
+        assert_eq!(start.x, inner.x, "左对齐从单元格左沿起");
+
+        let end = line_rect(inner, 0, Align::End);
+        assert_eq!(
+            end.x + end.w,
+            inner.x + inner.w,
+            "右对齐让排版矩形的右端贴住单元格右沿"
+        );
+
+        // 文字宽 60，居中后左沿应在 100 + (200-60)/2 = 170
+        let mid = line_rect(inner, 60, Align::Center);
+        assert_eq!(mid.x, 170);
+        // 关键断言：起点必须落在单元格内，而不是 inner.x + WIDE/2 那种屏幕外的位置
+        assert!(
+            mid.x >= inner.x && mid.x < inner.x + inner.w,
+            "居中起点跑出了单元格：{}",
+            mid.x
+        );
+        // 文字放不下时不让起点跑到单元格左边去（裁剪矩形会把左半截切掉）
+        let wide_text = line_rect(inner, 999, Align::Center);
+        assert_eq!(wide_text.x, inner.x);
+    }
+
+    #[test]
+    fn 最长前缀二分_在字符边界上切() {
+        // 每个字符按 10 宽算
+        let w = |s: &str| s.chars().count() as i32 * 10;
+        assert_eq!(fit_prefix("abcdef", 35, w), 3);
+        assert_eq!(fit_prefix("abcdef", 60, w), 6);
+        assert_eq!(fit_prefix("abcdef", 5, w), 0);
+        // 多字节字符不能切在字节中间——切了就 panic，这里能跑完即证明按字符切
+        let s = "中文名字很长";
+        let n = fit_prefix(s, 35, w);
+        let byte = s.char_indices().nth(n).map(|(i, _)| i).unwrap_or(s.len());
+        let _ = s.split_at(byte);
+        assert_eq!(n, 3);
     }
 
     #[test]
@@ -1852,6 +2065,8 @@ mod key_tests {
     fn f2_就地重命名_不弹窗_落在光标行() {
         let mut fx = fixture("rename");
         fx.press(Key::End); // b.txt，第 3 行（`..`, sub, a.txt, b.txt）
+        // 输入框的位置取自绘制时记下的光标格子；测试里不跑 paint，直接摆一个进去
+        fx.app.name_cell[0].set((12, 3 * ROW_H, 180));
         let res = fx.press(Key::F(2));
         assert!(res.open_windows.is_empty(), "就地改名不该弹窗");
         assert_eq!(fx.app.rename_text.get(), "b.txt");
@@ -1862,7 +2077,8 @@ mod key_tests {
             .expect("应在就地编辑");
         assert_eq!(st.old, "b.txt");
         assert_eq!(st.pane, 0);
-        assert_eq!(st.row, 3, "行号即内容坐标里的第几行");
+        // 位置直接来自绘制记下的内容坐标——网格模式下"第几项"乘行高已不是纵坐标
+        assert_eq!((st.x, st.y, st.w), (12, 3 * ROW_H, 180));
 
         // 收掉编辑框时要安排把焦点还给面板，否则按键分发无处可去
         fx.app.end_inline_edit();

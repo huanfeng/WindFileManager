@@ -170,6 +170,11 @@ impl Keymap {
             ("Ctrl+H", Command::ToggleHidden),
             ("Menu", Command::ContextMenu),
             ("Shift+F10", Command::ContextMenu),
+            // 与 TC 对齐：Ctrl+F1 简洁（列表）、Ctrl+F2 详细。TC 的缩略图没有默认键，
+            // 这里给 Ctrl+Shift+F1——排序占掉了 F3..F6，图标模式只能另找。
+            ("Ctrl+F1", Command::ViewList),
+            ("Ctrl+F2", Command::ViewDetails),
+            ("Ctrl+Shift+F1", Command::ViewIcons),
             ("Ctrl+F3", Command::SortByName),
             ("Ctrl+F4", Command::SortByExt),
             ("Ctrl+F6", Command::SortBySize),

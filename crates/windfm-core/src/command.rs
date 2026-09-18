@@ -117,6 +117,10 @@ commands! {
     OpenWithDefault = "open_default", "用默认程序打开";
     ToggleHidden = "toggle_hidden", "显示 / 隐藏隐藏文件", tc = "cm_SwitchHidSys";
     ContextMenu = "context_menu", "上下文菜单", tc = "cm_ContextMenu";
+    ViewDetails = "view.details", "详细信息视图", tc = "cm_SrcLong";
+    ViewList = "view.list", "列表视图", tc = "cm_SrcShort";
+    ViewIcons = "view.icons", "大图标视图", tc = "cm_SrcThumbs";
+    ViewCycle = "view.cycle", "轮换视图模式";
     SortByName = "sort.name", "按名称排序", tc = "cm_SrcByName";
     SortByExt = "sort.ext", "按扩展名排序", tc = "cm_SrcByExt";
     SortBySize = "sort.size", "按大小排序", tc = "cm_SrcBySize";

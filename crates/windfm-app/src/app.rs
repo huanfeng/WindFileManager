@@ -86,6 +86,8 @@ pub struct PaneState {
     pub volume: Option<(u64, u64)>,
     /// 锁定的标签：用户导航到别的目录时不改它，而是开一个新标签（TC 的锁定标签）。
     pub locked: bool,
+    /// 这一栏的视图模式。
+    pub view: crate::view::ViewMode,
 }
 
 impl PaneState {
@@ -108,6 +110,7 @@ impl PaneState {
             ensure_visible: false,
             volume: None,
             locked: false,
+            view: crate::view::ViewMode::default(),
         }
     }
 
@@ -820,11 +823,12 @@ pub enum CloseTab {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InlineRename {
     pub pane: usize,
-    /// 行号（含首行 `..`），即内容坐标 `row * ROW_H`。
-    pub row: usize,
     pub old: String,
-    /// 名称列在面板内的 x 与宽（由面板绘制时记下，见 `AppCtx::name_cell`）。
+    /// 名字在面板内容坐标里的位置与宽（由面板绘制时记下，见 `AppCtx::name_cell`）。
+    ///
+    /// 记 y 而不是行号：网格模式下"第几项"乘行高已经不是纵坐标了。
     pub x: i32,
+    pub y: i32,
     pub w: i32,
 }
 
@@ -913,8 +917,9 @@ pub struct AppCtx {
     pub edit_path: [Signal<Vec<String>>; 2],
     /// 地址栏输入框的正文。
     pub path_text: [Signal<String>; 2],
-    /// 各栏名称列的 (x, 宽)：面板每帧绘制时记下，就地重命名据此对齐到名字上。
-    pub name_cell: [Cell<(i32, i32)>; 2],
+    /// 各栏**光标那一项**名字的 (x, y, 宽)，内容坐标；面板每帧绘制时记下，
+    /// 就地重命名据此对齐上去。记 y 是因为网格模式下"第几项"乘行高不再是纵坐标。
+    pub name_cell: [Cell<(i32, i32, i32)>; 2],
     /// 就地编辑结束后要把焦点还给面板：输入框消失那一帧焦点会变成 `None`，
     /// 而没有焦点时 windui 的按键分发无处可去，快捷键会整个失灵。
     pub refocus_panel: Cell<bool>,
@@ -958,9 +963,12 @@ impl AppCtx {
         }
         let mut slots: [Vec<Option<PaneState>>; 2] = [Vec::new(), Vec::new()];
         let mut curs = [0usize; 2];
+        // 会话里没记视图模式（新装、或刚升上来）就用配置里的默认值
+        let default_view = crate::view::ViewMode::from_id(&config.default_view).unwrap_or_default();
         let mut mk_pane = |i: usize, slots: &mut Vec<Option<PaneState>>| {
             let ps = &session.panes[i];
             let columns = Column::from_session(&ps.column_widths, &ps.columns);
+            let view = crate::view::ViewMode::from_id(&ps.view).unwrap_or(default_view);
             let (tabs, locked, cur) = session.resolved_tabs(i);
             for (k, path) in tabs.iter().enumerate() {
                 if k == cur {
@@ -968,12 +976,14 @@ impl AppCtx {
                 } else {
                     let mut st = PaneState::new(path.clone(), ps.sort, columns.clone());
                     st.locked = locked[k];
+                    st.view = view;
                     slots.push(Some(st));
                 }
             }
             curs[i] = cur;
             let mut st = PaneState::new(tabs[cur].clone(), ps.sort, columns);
             st.locked = locked[cur];
+            st.view = view;
             Rc::new(RefCell::new(st))
         };
         let pane0 = mk_pane(0, &mut slots[0]);
@@ -1049,7 +1059,7 @@ impl AppCtx {
             rename_text: signal(String::new()),
             edit_path: [signal(Vec::new()), signal(Vec::new())],
             path_text: [signal(String::new()), signal(String::new())],
-            name_cell: [Cell::new((0, 200)), Cell::new((0, 200))],
+            name_cell: [Cell::new((0, 0, 200)), Cell::new((0, 0, 200))],
             refocus_panel: Cell::new(false),
             quit_confirmed: Cell::new(false),
         });
@@ -2178,8 +2188,25 @@ impl AppCtx {
                 .map(|c| (c.id.id().to_string(), c.width))
                 .collect();
             s.panes[i].columns = p.columns.iter().map(|c| c.id.id().to_string()).collect();
+            s.panes[i].view = p.view.id().to_string();
         }
         s
+    }
+
+    /// 换这一栏的视图模式。
+    ///
+    /// 换模式会改变"一屏能看见多少项"，光标很可能因此跑到视口外，所以顺带请求一次
+    /// 滚动归位；布局也必须重算（内容高度变了，滚动条量程跟着变）。
+    pub fn set_view(&self, pane: usize, mode: crate::view::ViewMode) {
+        {
+            let mut p = self.pane(pane).borrow_mut();
+            if p.view == mode {
+                return;
+            }
+            p.view = mode;
+            p.ensure_visible = true;
+        }
+        // 会话在退出时统一落盘（排序、列宽也一样），这里不单独存
     }
 
     /// 常用目录菜单的完整结构：用户自己的项 + 内置系统目录。
@@ -2305,9 +2332,13 @@ impl AppCtx {
             if vp.w <= 0 || !vp.contains(pos) {
                 continue;
             }
-            let n = self.pane(i).borrow().entries.len();
-            let row = ((pos.y - body_top) / crate::panel::ROW_H) as usize;
-            return Some((i, (pos.y >= body_top && row < n).then_some(row), vp));
+            // 命中要按这一栏当前的视图几何算：图标模式下一行有好几个格子
+            let row = {
+                let p = self.pane(i).borrow();
+                crate::view::Grid::new(p.view, p.entries.len(), vp.w)
+                    .index_at(pos.x - vp.x, pos.y - body_top)
+            };
+            return Some((i, row.filter(|_| pos.y >= body_top), vp));
         }
         None
     }

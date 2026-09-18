@@ -105,6 +105,10 @@ const MENUS: &[MenuDef] = &[
         "显示(S)",
         'S',
         &[
+            Some(Command::ViewDetails),
+            Some(Command::ViewList),
+            Some(Command::ViewIcons),
+            None,
             Some(Command::SortByName),
             Some(Command::SortByExt),
             Some(Command::SortBySize),

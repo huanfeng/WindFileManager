@@ -109,6 +109,13 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
         Command::DriveMenu => drive_menu(app, ctx, pane),
         Command::DriveMenuLeft => drive_menu(app, ctx, 0),
         Command::DriveMenuRight => drive_menu(app, ctx, 1),
+        Command::ViewDetails => set_view(app, ctx, pane, crate::view::ViewMode::Details),
+        Command::ViewList => set_view(app, ctx, pane, crate::view::ViewMode::List),
+        Command::ViewIcons => set_view(app, ctx, pane, crate::view::ViewMode::Icons),
+        Command::ViewCycle => {
+            let next = app.pane(pane).borrow().view.next();
+            set_view(app, ctx, pane, next)
+        }
         Command::HotDirs => hotdirs_menu(app, ctx, pane),
         Command::GoTo => {
             // 地址栏就地变输入框，不弹框——路径是"改这一处"，不是"填一张表"
@@ -446,14 +453,13 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
             };
             // 就地改：输入框直接盖在那一行的名字上，不弹框。压缩包内的条目改名也一样
             // 走这条路（提交时由 vfs 分流）。
-            let (x, w) = app.name_cell[pane].get();
-            let row = app.pane(pane).borrow().sel.cursor;
+            let (x, y, w) = app.name_cell[pane].get();
             app.rename_text.set(name.clone());
             app.inline_rename.set(vec![crate::app::InlineRename {
                 pane,
-                row,
                 old: name,
                 x,
+                y,
                 w,
             }]);
             ctx.mark_layout_dirty();
@@ -1641,6 +1647,13 @@ fn hot_items(app: &Rc<AppCtx>, pane: usize, nodes: Vec<windfm_core::HotNode>) ->
         .collect()
 }
 
+fn set_view(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize, mode: crate::view::ViewMode) {
+    app.set_view(pane, mode);
+    // 内容高度变了，滚动条量程跟着变——只 mark_dirty 的话列表会用旧量程画一帧
+    ctx.mark_layout_dirty();
+    ctx.mark_dirty_all();
+}
+
 fn hotdirs_menu(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize) {
     let mut items = Vec::new();
     let cur = app.pane(pane).borrow().path.clone();
@@ -1742,11 +1755,45 @@ pub fn background_menu_items(app: &Rc<AppCtx>, pane: usize) -> Vec<MenuItem> {
             !app.clipboard.borrow().paths.is_empty(),
         ),
         MenuItem::separator(),
+        view_submenu(app, pane),
         item(Command::MarkAll, true),
         item(Command::Refresh, true),
         item(Command::OpenTerminal, true),
         item(Command::Properties, true),
     ]
+}
+
+/// 「视图」子菜单，当前模式打勾。
+///
+/// 快捷键（Ctrl+F1/F2）之外还给一条鼠标路径：视图是个一眼能看出对错的设置，
+/// 试一下比查快捷键表快，而"现在是哪种"只有勾选标记说得清。
+fn view_submenu(app: &Rc<AppCtx>, pane: usize) -> MenuItem {
+    use crate::view::ViewMode;
+    let cur = app.pane(pane).borrow().view;
+    let km = app.keymap.borrow();
+    let items: Vec<MenuItem> = [
+        (ViewMode::Details, Command::ViewDetails),
+        (ViewMode::List, Command::ViewList),
+        (ViewMode::Icons, Command::ViewIcons),
+    ]
+    .into_iter()
+    .map(|(mode, cmd)| {
+        let app2 = app.clone();
+        // run 的第三个参数就是勾选态（当前模式打勾）
+        let mut mi = MenuItem::run(
+            mode.label(),
+            move |ctx| {
+                dispatch(&app2, ctx, cmd, pane);
+            },
+            mode == cur,
+        );
+        if let Some(k) = km.chords_of(cmd).first() {
+            mi = mi.shortcut(k.clone());
+        }
+        mi
+    })
+    .collect();
+    MenuItem::submenu("视图", items)
 }
 
 /// 面板右键菜单。
