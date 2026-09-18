@@ -150,6 +150,25 @@ pub fn sort_entries(entries: &mut [Entry], spec: &SortSpec) {
     apply_permutation(entries, &mut order);
 }
 
+/// 名字落在哪一档：符号 < 数字 < 拉丁字母 < 其它（汉字、假名、西里尔…）。
+///
+/// 中英文要先分组再各自排序，不然拼音键会把两者搅在一起：「文件」的键是 wenjian，
+/// 正好插在 web 和 word 中间，一眼看去像是乱的。分档之后中文整体排在英文之后，
+/// 与资源管理器一致。
+///
+/// 只看首字符：真正让人觉得"混了"的就是开头那一下，逐字符分档反而会让
+/// `a文件` 和 `ab` 的先后变得难以捉摸。
+fn script_class(name: &str) -> u8 {
+    match name.chars().next() {
+        None => 0,
+        Some(c) if c.is_ascii_digit() => 1,
+        Some(c) if c.is_ascii_alphabetic() => 2,
+        // 其余 ASCII 是符号：`_tmp`、`.gitignore` 这类排在最前
+        Some(c) if c.is_ascii() => 0,
+        Some(_) => 3,
+    }
+}
+
 /// 两条目的先后。`ka` / `kb` 是各自名字的排序键（见 [`Collation::key`]）。
 ///
 /// [`Collation::key`]: crate::collate::Collation::key
@@ -169,7 +188,12 @@ fn cmp_entries(a: &Entry, b: &Entry, ka: &str, kb: &str, spec: &SortSpec) -> Ord
         }
     }
     let both_dirs = a.is_dir_like() && b.is_dir_like();
-    let by_name = || natural_cmp(ka, kb);
+    // 先分档再比键：档位用**原名**判，键里的汉字早就变成拉丁字母了
+    let by_name = || {
+        script_class(&a.name)
+            .cmp(&script_class(&b.name))
+            .then_with(|| natural_cmp(ka, kb))
+    };
     let primary = match spec.key {
         SortKey::Name => by_name(),
         SortKey::Ext => {
@@ -279,6 +303,43 @@ mod tests {
     }
     fn names(v: &[Entry]) -> Vec<&str> {
         v.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    #[test]
+    fn 中英文分组排_而不是按拼音混在一起() {
+        let mut v = vec![
+            file("word.doc", 1),
+            file("文件.txt", 1),
+            file("web.html", 1),
+            file("2026.log", 1),
+            file("_tmp", 1),
+            file("北京.md", 1),
+        ];
+        sort_entries(&mut v, &SortSpec::default());
+        assert_eq!(
+            names(&v),
+            ["_tmp", "2026.log", "web.html", "word.doc", "北京.md", "文件.txt"],
+            "符号 → 数字 → 英文 → 中文，各档内部再各自排"
+        );
+        // 钉住真正的坑：「文件」的拼音键是 wenjian，不分档的话会落到 web 和 word 中间
+        let 文件 = v.iter().position(|e| e.name == "文件.txt").unwrap();
+        let word = v.iter().position(|e| e.name == "word.doc").unwrap();
+        assert!(文件 > word, "中文整体排在英文之后，不按拼音插进去");
+    }
+
+    #[test]
+    fn 同档内中文仍按拼音序() {
+        let mut v = vec![file("张三.txt", 1), file("李四.txt", 1), file("北京.txt", 1)];
+        sort_entries(&mut v, &SortSpec::default());
+        assert_eq!(names(&v), ["北京.txt", "李四.txt", "张三.txt"], "b < l < z");
+    }
+
+    #[test]
+    fn 首字符是英文的中文名跟英文一起排() {
+        // 分档只看首字符：`a文件` 的开头是 a，就该待在英文那一档里
+        let mut v = vec![file("b.txt", 1), file("a文件.txt", 1), file("中文.txt", 1)];
+        sort_entries(&mut v, &SortSpec::default());
+        assert_eq!(names(&v), ["a文件.txt", "b.txt", "中文.txt"]);
     }
 
     #[test]
