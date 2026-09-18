@@ -12,15 +12,25 @@ pub enum IconKey {
     Dir,
     Ext(String),
     Path(std::path::PathBuf),
+    /// 按**文件内容**取图（照片的画面、视频首帧、文档封面），见 [`crate::thumb`]。
+    /// 只在大图标模式下用得上——它要真去读文件。
+    Thumb(std::path::PathBuf),
 }
 
 impl IconKey {
     /// 由文件名与类型决定查询方式。
-    pub fn for_entry(dir: &Path, name: &str, is_dir: bool) -> IconKey {
+    ///
+    /// `want_thumb` 为真（大图标模式）时，对可能有内容缩略图的类型改走
+    /// [`IconKey::Thumb`]。小图标模式下一律不走——16 像素的缩略图既看不清，
+    /// 又要为一屏几十个文件各读一次盘。
+    pub fn for_entry(dir: &Path, name: &str, is_dir: bool, want_thumb: bool) -> IconKey {
         if is_dir {
             return IconKey::Dir;
         }
         let ext = windfm_core::entry::split_ext(name).1.to_ascii_lowercase();
+        if want_thumb && crate::thumb::has_thumbnail(&ext) {
+            return IconKey::Thumb(dir.join(name));
+        }
         match ext.as_str() {
             "exe" | "lnk" | "ico" | "url" | "cur" => IconKey::Path(dir.join(name)),
             _ => IconKey::Ext(ext),
@@ -59,7 +69,7 @@ pub fn file_icon_rgba(key: &IconKey, size_hint: u32) -> Option<RgbaIcon> {
             };
             (wide_str(&name), FILE_ATTRIBUTE_NORMAL, true)
         }
-        IconKey::Path(p) => {
+        IconKey::Path(p) | IconKey::Thumb(p) => {
             use std::os::windows::ffi::OsStrExt;
             let w: Vec<u16> = p
                 .as_os_str()
@@ -111,7 +121,9 @@ fn wide_str(s: &str) -> Vec<u16> {
 /// HICON → RGBA。彩色位图按 32 位取；没有 alpha 通道的旧式图标（alpha 全 0）用掩码位图
 /// 补出透明度。
 #[cfg(windows)]
-unsafe fn hicon_to_rgba(hicon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Option<RgbaIcon> {
+pub(crate) unsafe fn hicon_to_rgba(
+    hicon: windows::Win32::UI::WindowsAndMessaging::HICON,
+) -> Option<RgbaIcon> {
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
         BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
@@ -229,23 +241,45 @@ mod tests {
     fn 缓存键按类型分流() {
         let d = Path::new("C:\\x");
         assert_eq!(
-            IconKey::for_entry(d, "a.TXT", false),
+            IconKey::for_entry(d, "a.TXT", false, false),
             IconKey::Ext("txt".into())
         );
-        assert_eq!(IconKey::for_entry(d, "sub", true), IconKey::Dir);
+        assert_eq!(IconKey::for_entry(d, "sub", true, false), IconKey::Dir);
         assert!(matches!(
-            IconKey::for_entry(d, "app.exe", false),
+            IconKey::for_entry(d, "app.exe", false, false),
             IconKey::Path(_)
         ));
         assert_eq!(
-            IconKey::for_entry(d, "README", false),
+            IconKey::for_entry(d, "README", false, false),
             IconKey::Ext(String::new())
         );
+    }
+
+    #[test]
+    fn 大图标模式下有内容缩略图的类型走thumb键() {
+        let d = Path::new("C:/x");
+        assert!(matches!(
+            IconKey::for_entry(d, "photo.jpg", false, true),
+            IconKey::Thumb(_)
+        ));
+        // 小图标模式下一律不走：16 像素的缩略图看不清，还要为一屏文件各读一次盘
+        assert_eq!(
+            IconKey::for_entry(d, "photo.jpg", false, false),
+            IconKey::Ext("jpg".into())
+        );
+        // 没有内容可言的类型即使在大图标模式下也按扩展名查
+        assert_eq!(
+            IconKey::for_entry(d, "notes.txt", false, true),
+            IconKey::Ext("txt".into())
+        );
+        // 目录永远是目录
+        assert_eq!(IconKey::for_entry(d, "sub", true, true), IconKey::Dir);
     }
 
     #[cfg(windows)]
     #[test]
     fn 系统图标可取到并带透明() {
+        let _guard = crate::shell_test_guard();
         let icon = file_icon_rgba(&IconKey::Dir, 16).expect("目录图标");
         assert!(icon.width >= 16 && icon.height >= 16);
         assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);

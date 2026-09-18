@@ -1660,7 +1660,13 @@ impl Widget for Body {
                 let icon = if e.is_parent() {
                     None
                 } else {
-                    icons.get(IconKey::for_entry(&p.path, &e.name, e.is_dir_like()))
+                    // 大图标模式才要内容缩略图：16 像素的缩略图既看不清，
+                    // 又要为一屏几十个文件各读一次盘
+                    let want_thumb = p.view == ViewMode::Icons;
+                    icons.get(
+                        IconKey::for_entry(&p.path, &e.name, e.is_dir_like(), want_thumb),
+                        icon_px as u32,
+                    )
                 };
                 match icon {
                     Some(img) => canvas.draw_image(
@@ -1698,7 +1704,10 @@ impl Widget for Body {
                         let icon = if e.is_parent() {
                             None
                         } else {
-                            icons.get(IconKey::for_entry(&p.path, &e.name, e.is_dir_like()))
+                            icons.get(
+                                IconKey::for_entry(&p.path, &e.name, e.is_dir_like(), false),
+                                ICON as u32,
+                            )
                         };
                         match icon {
                             Some(img) => canvas.draw_image(

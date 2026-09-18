@@ -8,16 +8,32 @@ pub mod drives;
 pub mod icons;
 pub mod open;
 pub mod recycle;
+pub mod thumb;
 
 pub use ctxmenu::{show_shell_menu, MenuChoice};
 pub use drives::{list_drives, Drive, DriveKind};
 pub use icons::{file_icon_rgba, IconKey, RgbaIcon};
 pub use open::{open_default, open_terminal, run_tool, show_properties};
 pub use recycle::recycle_available;
+pub use thumb::{big_icon_rgba, has_thumbnail, thumbnail_rgba};
 
 /// 在**当前线程**初始化 COM（单线程套间）。给要调 Shell API 的工作线程用：
 /// `SHGetFileInfo` 解析 lnk 走 `IShellLink`，没初始化 COM 会失败或直接崩。
 /// 重复调用无害（返回 S_FALSE）；线程退出不反初始化，进程结束一并回收。
+/// 把"向 shell 要图"的测试串起来。
+///
+/// `SHGetImageList`（取 48/256 档图标）与 `SHGetFileInfo`（取 16/32 档）并发调用时，
+/// 后者会直接返回 0——shell32 在初始化系统图像列表期间不接别的取图请求。产品里
+/// 不会撞上：所有取图都排在同一条图标工作线程上顺序执行。但 Rust 的测试各跑一个
+/// 线程，不锁就会偶发失败，而且失败的是**另一个**测试，查起来毫无头绪。
+#[cfg(test)]
+pub(crate) fn shell_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    init_thread_com();
+    // 前一个测试 panic 会让锁中毒，但这里锁的只是"别同时调 shell"，没有被破坏的状态
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn init_thread_com() {
     #[cfg(windows)]
     {

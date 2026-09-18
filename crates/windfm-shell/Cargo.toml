@@ -23,4 +23,6 @@ windows = { workspace = true, features = [
     # 系统上下文菜单：ITEMIDLIST 在 Shell_Common，窗口 DPI 在 HiDpi。
     "Win32_UI_Shell_Common",
     "Win32_UI_HiDpi",
+    # 48 / 256 档的系统图标存在系统图像列表里，IImageList 挂在 Controls 下。
+    "Win32_UI_Controls",
 ] }
