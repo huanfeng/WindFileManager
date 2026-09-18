@@ -59,6 +59,13 @@ scoop install wind-filemanager
 本地打一份一模一样的包用 `.\scripts\release.ps1`（CI 跑的就是这个脚本，不是另一份）。
 发版前先把 `windui.ref` 从跟随分支改成 40 位提交号，否则脚本会拒绝打包。
 
+首次发布还需要：在本仓库配一个 secret `SCOOP_TOKEN`，值是对 `huanfeng/scoop-bucket`
+有 `contents:write` 权限的 PAT。secret 是仓库级的，别的项目配过的那份不会带过来。
+
+一条经验：`cargo fmt --all` 的 `--all` 是「所有包**及其本地 path 依赖**」，会连 windui
+一起格式化、顺手改乱隔壁的工作区。要么按 CI 里那样逐个 `-p`（成员列表从 cargo metadata
+现取），要么只在 windui 仓库里格它自己的代码。
+
 ## 构建与运行
 
 ```bash
