@@ -2198,6 +2198,7 @@ dependencies = [
  "serde",
  "windfm-core",
  "windfm-ops",
+ "windfm-preview",
  "windfm-shell",
  "windfm-size",
  "windfm-vfs",
@@ -2223,6 +2224,14 @@ dependencies = [
  "windfm-core",
  "windfm-vfs",
  "zip",
+]
+
+[[package]]
+name = "windfm-preview"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "windfm-core",
 ]
 
 [[package]]

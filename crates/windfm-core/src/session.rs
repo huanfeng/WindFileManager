@@ -51,6 +51,9 @@ pub struct Session {
     pub active: usize,
     pub ratio: f32,
     pub show_hidden: bool,
+    /// 快速预览（Ctrl+Q）开着没有。开着退出、下次启动还开着——它是个工作模式，
+    /// 不是一次性动作。
+    pub quick_view: bool,
     /// 目录树侧栏是否显示、占宽比例。
     pub tree_show: bool,
     pub tree_ratio: f32,
@@ -65,6 +68,7 @@ impl Default for Session {
             active: 0,
             ratio: 0.5,
             show_hidden: false,
+            quick_view: false,
             tree_show: false,
             tree_ratio: 0.2,
             window_w: 1100,

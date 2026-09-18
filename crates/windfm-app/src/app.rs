@@ -890,6 +890,15 @@ pub struct AppCtx {
     pub preview: Signal<Vec<crate::preview::Preview>>,
     /// 预览请求的代号：滚动很快时多个请求在路上，回来对不上号的丢掉。
     pub preview_gen: Cell<u64>,
+    /// 预览当前显示的是哪个路径。列表里的每一行拼完整路径要用它。
+    pub preview_at: RefCell<Option<PathBuf>>,
+    /// 用户在预览里点进去的路径。
+    ///
+    /// `Some` 时预览显示它而不是面板光标指向的东西——这就是"在预览里往下翻"。
+    /// 面板光标一动就清空，回到跟着光标走：那时用户的注意力已经回到面板上了。
+    pub preview_browse: RefCell<Option<PathBuf>>,
+    /// 预览列表里的光标行。换一层就归零。
+    pub preview_cursor: Cell<usize>,
     pub preview_worker: crate::preview::PreviewWorker,
     /// 面板内拖放进行中的状态。
     pub drag: RefCell<Option<DragState>>,
@@ -1044,9 +1053,12 @@ impl AppCtx {
             show_tree: signal(session.tree_show),
             tree_ratio: signal(session.tree_ratio.clamp(0.1, 0.5)),
             drives: RefCell::new(windfm_shell::list_drives()),
-            quick_view: signal(false),
+            quick_view: signal(session.quick_view),
             preview: signal(Vec::new()),
             preview_gen: Cell::new(0),
+            preview_at: RefCell::new(None),
+            preview_browse: RefCell::new(None),
+            preview_cursor: Cell::new(0),
             preview_worker,
             drag: RefCell::new(None),
             pane_nodes: [Cell::new(None), Cell::new(None)],
@@ -2169,6 +2181,7 @@ impl AppCtx {
             active: self.active.get(),
             ratio: self.ratio.get(),
             show_hidden: self.show_hidden.get(),
+            quick_view: self.quick_view.get(),
             tree_show: self.show_tree.get(),
             tree_ratio: self.tree_ratio.get(),
             window_w: window.0,
