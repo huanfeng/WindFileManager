@@ -1,0 +1,65 @@
+# 日常检查：编译、测试、clippy、格式。
+#
+# windui 是 **path 依赖**，所以要并排检出两个仓库；检出哪一版由 `windui.ref` 说了算
+# （理由见那个文件）。
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: wind-filemanager
+
+      - name: 定位 windui
+        id: windui
+        shell: pwsh
+        run: |
+          $ref = "${{ vars.WINDUI_REF }}".Trim()
+          if (-not $ref) {
+            $lines = @(Get-Content wind-filemanager/windui.ref | Where-Object { $_ -notmatch '^\s*(#|$)' })
+            if ($lines.Count -eq 0) { throw "windui.ref 里没有提交号" }
+            $ref = $lines[0].Trim()
+          }
+          Write-Host "windui -> $ref"
+          "ref=$ref" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - uses: actions/checkout@v5
+        with:
+          repository: huanfeng/wind-ui-rust
+          ref: ${{ steps.windui.outputs.ref }}
+          path: wind-ui-rust
+          # windui 现在是公开库，退到 github.token 也检得出来。但那是**当前**的事实，
+          # 哪天它转私有，缺了这一行的表现是 checkout 报 404。
+          token: ${{ secrets.WINDUI_TOKEN || github.token }}
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            wind-filemanager/target
+          key: ci-${{ runner.os }}-${{ steps.windui.outputs.ref }}-${{ hashFiles('wind-filemanager/Cargo.lock') }}
+          restore-keys: ci-${{ runner.os }}-
+
+      - name: 格式
+        working-directory: wind-filemanager
+        run: cargo fmt --all --check
+
+      - name: clippy
+        working-directory: wind-filemanager
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: 测试
+        working-directory: wind-filemanager
+        run: cargo test --workspace

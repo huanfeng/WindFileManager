@@ -36,6 +36,29 @@
 
 F1 弹出当前全部快捷键；Ctrl+Shift+P 命令面板。从 TC 借来的顺手键：Ctrl+0 另一栏同步到本栏、Alt+8 双栏五五分、Shift+← / → 循环驱动器、F12 设置、Ctrl+Shift+T 重开关闭的标签、Ctrl+Shift+D 复制所在目录路径。
 
+## 安装
+
+```pwsh
+scoop bucket add huanfeng https://github.com/huanfeng/scoop-bucket
+scoop install wind-filemanager
+```
+
+或从 [Releases](https://github.com/huanfeng/scoop-bucket/releases?q=wind-filemanager) 下 zip
+解压即用——绿色应用，配置存在 `%APPDATA%\windfm\`。想让配置跟着程序走（便携），
+在 `windfm.exe` 旁边建一个名为 `portable` 的空文件。
+
+> 源码仓库暂未公开，所以安装包挂在 bucket 仓库的 Releases 下而不是本仓库：私有仓库的
+> Release 资产下载要带认证，scoop 只发普通 HTTP 请求，拿到的会是 404。
+
+### 发布
+
+改 `Cargo.toml` 的版本 → 提交 → `git tag v0.2.0 && git push origin v0.2.0`。
+其余交给 `.github/workflows/release.yml`：跑检查 → 打包 → 冒烟 → 传到 bucket 的 Releases
+→ 通知 bucket 更新 manifest（它自己拉下来算 sha256）。
+
+本地打一份一模一样的包用 `.\scripts\release.ps1`（CI 跑的就是这个脚本，不是另一份）。
+发版前先把 `windui.ref` 从跟随分支改成 40 位提交号，否则脚本会拒绝打包。
+
 ## 构建与运行
 
 ```bash

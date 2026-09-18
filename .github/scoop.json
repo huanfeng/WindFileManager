@@ -1,0 +1,7 @@
+{
+  "name": "wind-filemanager",
+  "bin": "windfm.exe",
+  "description": "双栏文件管理器：TC 风格键位、压缩包内浏览、拼音排序与搜索",
+  "homepage": "https://github.com/huanfeng/wind-filemanager",
+  "license": "MPL-2.0"
+}

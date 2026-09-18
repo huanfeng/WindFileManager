@@ -1,0 +1,235 @@
+# 推 v* 标签即发布。
+#
+# 干活的是 `scripts/release.ps1`，本文件只负责把它需要的东西摆好、再把产物送上去。
+# **发布逻辑一份，不是两份**——本地 `.\scripts\release.ps1` 与这里跑的是同一个脚本，
+# 否则"本地打的包"和"CI 打的包"迟早不是一回事，而那种差异只有用户会发现。
+#
+# ## 包为什么传到 scoop-bucket 而不是本仓库
+#
+# 本仓库是**私有**的，私有仓库的 Release 资产下载要带认证，而 scoop 只会发一个普通
+# HTTP 请求——它拿到的是 404。所以包挂到公开的 `huanfeng/scoop-bucket` 上，tag 带
+# app 前缀（`wind-filemanager-v0.1.0`）好让多个 app 的发布互不打架。
+#
+# 源码仍然私有，发出去的只有二进制。开源之后把这一步改回本仓库、manifest 的 url 换个
+# 前缀即可，其余一行不用动。
+#
+# ## 两种跑法
+#
+# **正式发布**：改 Cargo.toml 的版本并提交 -> `git tag v0.2.0` -> `git push origin v0.2.0`。
+# 脚本会核对 tag 与 Cargo.toml，对不上就当场失败，不会发出一个版本号说不清的包。
+#
+# **试发布**（手动 workflow_dispatch）：走完一模一样的构建 -> 组装 -> 验证 -> 压包，
+# 但**不建 Release、不动 bucket**，产物只作为构建物留 5 天。这条路存在的理由是：
+# 这条流水线上真正没把握的是打包与冒烟那几步（runner 上能不能建窗口、能不能渲染），
+# 而它们不该等到第一次真发布时才第一次跑。
+#
+# 发不发布由 `github.ref` 是不是 tag 决定，不由某个输入开关决定——开关会被忘在打开的
+# 位置上，而"这是不是一个 tag"没有中间状态。
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      smoke:
+        description: "跑启动冒烟（runner 起不来窗口时选 false）"
+        type: boolean
+        default: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # 发布前先过一遍与日常推送**同一套**检查。
+  #
+  # tag 指向的提交未必被 CI 跑过：可以打在几天前的某个提交上，也可以打在一个只改了
+  # Cargo.toml 版本号、还没推过的提交上。到那时才发现编不过，是这条流水线里最贵的一种
+  # 失败——包已经打了一半。
+  check:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+    secrets: inherit
+
+  release:
+    needs: check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: wind-filemanager
+
+      # windui 检出哪一版由 windui.ref 说了算。发布这边尤其要紧：包内 README 写着的
+      # 那个 windui 提交号必须**确有其事**，而不是"发布那天默认分支恰好是什么"。
+      - name: 定位 windui
+        id: windui
+        shell: pwsh
+        run: |
+          $ref = "${{ vars.WINDUI_REF }}".Trim()
+          if (-not $ref) {
+            $lines = @(Get-Content wind-filemanager/windui.ref | Where-Object { $_ -notmatch '^\s*(#|$)' })
+            if ($lines.Count -eq 0) { throw "windui.ref 里没有提交号" }
+            $ref = $lines[0].Trim()
+          }
+          Write-Host "windui -> $ref"
+          "ref=$ref" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - uses: actions/checkout@v5
+        with:
+          repository: huanfeng/wind-ui-rust
+          ref: ${{ steps.windui.outputs.ref }}
+          path: wind-ui-rust
+          token: ${{ secrets.WINDUI_TOKEN || github.token }}
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: release-${{ runner.os }}-${{ steps.windui.outputs.ref }}-${{ hashFiles('wind-filemanager/Cargo.lock') }}
+          restore-keys: release-${{ runner.os }}-
+
+      - name: 打包
+        shell: pwsh
+        working-directory: wind-filemanager
+        run: |
+          # 参数用**哈希表** splat，不能用数组：PowerShell 的数组 splat 按**位置**绑定，
+          # @("-ExpectVersion", "v0.1.0") 会把字符串 "-ExpectVersion" 当成值塞给第一个
+          # 位置参数（$Out），版本号顺位落到下一个。两个参数都是 [string]，什么都收，
+          # 于是一步都不报错，一直漂到一句牛头不对马嘴的错误才现形。
+          $relArgs = @{}
+          # 只有 tag 触发才核对版本号。手动试跑时 github.ref_name 是分支名，拿它去比
+          # Cargo.toml 只会得到一句"版本对不上: main"。
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $relArgs.ExpectVersion = "${{ github.ref_name }}"
+          } else {
+            # 试跑允许 windui.ref 还在跟随模式：那时本来就没打算发版
+            $relArgs.AllowFloatingWindui = $true
+          }
+          if ("${{ github.event.inputs.smoke }}" -eq "false") { $relArgs.NoSmoke = $true }
+          $relArgs.GetEnumerator() | ForEach-Object { Write-Host "  -$($_.Key) $($_.Value)" }
+          .\scripts\release.ps1 @relArgs
+
+      # 冒烟截图留作构建物：出问题时"那个包长什么样"是第一手证据，而它不进发布包。
+      - name: 留存冒烟截图
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke
+          path: wind-filemanager/artifacts/release/*.png
+          if-no-files-found: ignore
+
+      - name: 留存待发布的包（试跑）
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dry-run-package
+          path: |
+            wind-filemanager/artifacts/release/*.zip
+            wind-filemanager/artifacts/release/*.zip.sha256
+          retention-days: 5
+
+      # 传到公开的 bucket 仓库（理由见文件头）。
+      #
+      # 需要一个对 huanfeng/scoop-bucket 有 contents:write 的 PAT，存为 secret
+      # SCOOP_TOKEN。github.token 在这里不够用：它只对**本仓库**有权限。
+      - name: 发布到 scoop-bucket
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        working-directory: wind-filemanager
+        env:
+          GH_TOKEN: ${{ secrets.SCOOP_TOKEN || secrets.SCOOP_BUCKET_GITHUB_TOKEN }}
+        run: |
+          if (-not $env:GH_TOKEN) {
+            throw "未配置 secret SCOOP_TOKEN，需要一个对 huanfeng/scoop-bucket 有 contents:write 的 PAT"
+          }
+          $dir = "artifacts\release"
+          # 逐个列出而不是靠通配：gh 不展开通配符，交给它一个没展开的 * 会得到一句
+          # "文件不存在"，而不是一次少传附件——后者更难发现。
+          $files = @(
+            Get-ChildItem $dir -Filter "*.zip"
+            Get-ChildItem $dir -Filter "*.zip.sha256"
+          ) | ForEach-Object { $_.FullName }
+          if (-not $files) { throw "artifacts\release 下没有可上传的产物" }
+          $files | ForEach-Object { Write-Host "上传 $_" }
+          # tag 带 app 前缀：bucket 里装着好几个 app 的包，光一个 v0.1.0 说不清是谁的
+          $tag = "wind-filemanager-${{ github.ref_name }}"
+          # 私有仓库的提交记录不能自动生成 release notes（对端看不见），故自己写一行
+          gh release create $tag `
+            --repo huanfeng/scoop-bucket `
+            --title "wind-filemanager ${{ github.ref_name }}" `
+            --notes "WindFM ${{ github.ref_name }}`n`n``scoop install wind-filemanager``" `
+            @files
+
+  # 通知 bucket 更新清单。
+  #
+  # **不传哈希**：对端会自己按 URL 把资产拉下来算 sha256。传过去反而多一处可能不一致
+  # ——两边算法、时序、甚至"算的是不是同一个文件"都得对上，而那些都是白担的风险。
+  notify-scoop-bucket:
+    needs: release
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/scoop.json
+          sparse-checkout-cone-mode: false
+
+      - name: 读 scoop.json
+        id: scoop
+        run: |
+          set -euo pipefail
+          for key in name bin description homepage license; do
+            echo "$key=$(jq -er ".$key" .github/scoop.json)" >> "$GITHUB_OUTPUT"
+          done
+
+      - name: 向 scoop-bucket 发 repository_dispatch
+        env:
+          VERSION: ${{ github.ref_name }}
+          APP: ${{ steps.scoop.outputs.name }}
+          TOKEN: ${{ secrets.SCOOP_TOKEN || secrets.SCOOP_BUCKET_GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOKEN" ]; then
+            echo "::error::未配置 secret SCOOP_TOKEN，需要一个对 huanfeng/scoop-bucket" \
+                 "有 contents:write 权限的 PAT"
+            exit 1
+          fi
+          VER="${VERSION#v}"
+          ASSET="${APP}-${VER}-x64.zip"
+          # 包挂在 bucket 自己的 Release 上，URL 的形状与 wind-dict 那种（源仓库的
+          # releases）不同，所以这里把**完整地址**直接给过去，让对端不必去猜。
+          URL="https://github.com/huanfeng/scoop-bucket/releases/download/${APP}-${VERSION}/${ASSET}"
+          echo "通知 bucket: $APP $VER"
+          echo "  $URL"
+          curl -fsSL \
+            -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $TOKEN" \
+            "https://api.github.com/repos/huanfeng/scoop-bucket/dispatches" \
+            -d "$(jq -n \
+              --arg app "$APP" \
+              --arg repo "${{ github.repository }}" \
+              --arg version "$VER" \
+              --arg asset_name "$ASSET" \
+              --arg url "$URL" \
+              --arg bin "${{ steps.scoop.outputs.bin }}" \
+              --arg description "${{ steps.scoop.outputs.description }}" \
+              --arg homepage "${{ steps.scoop.outputs.homepage }}" \
+              --arg license "${{ steps.scoop.outputs.license }}" \
+              '{
+                event_type: "update-scoop-manifest",
+                client_payload: {
+                  app: $app,
+                  repo: $repo,
+                  version: $version,
+                  asset_name: $asset_name,
+                  url: $url,
+                  bin: $bin,
+                  description: $description,
+                  homepage: $homepage,
+                  license: $license
+                }
+              }'
+            )"
