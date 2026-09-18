@@ -52,9 +52,23 @@ jobs:
           key: ci-${{ runner.os }}-${{ steps.windui.outputs.ref }}-${{ hashFiles('wind-filemanager/Cargo.lock') }}
           restore-keys: ci-${{ runner.os }}-
 
+      # 只查本仓库的 crate。
+      #
+      # `cargo fmt --all` 的 --all 是"所有包**及其本地 path 依赖**"——它会连 windui
+      # 一起格式化。那是隔壁仓库的代码，有它自己的 CI 管；在这里检查它，表现是本仓库
+      # 一次与本次改动毫无关系的红灯，而且本地跑一次 `cargo fmt --all` 就会顺手改乱
+      # 隔壁的工作区。
+      #
+      # 成员列表从 cargo metadata 现取，不写死：日后加一个 crate 时写死的那种会静默
+      # 漏掉它。
       - name: 格式
+        shell: pwsh
         working-directory: wind-filemanager
-        run: cargo fmt --all --check
+        run: |
+          $pkgs = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages.name
+          $fmtArgs = @($pkgs | ForEach-Object { "-p"; $_ })
+          Write-Host "检查: $($pkgs -join ', ')"
+          cargo fmt @fmtArgs --check
 
       - name: clippy
         working-directory: wind-filemanager
