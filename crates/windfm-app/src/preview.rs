@@ -217,7 +217,11 @@ impl windui::render::ImageDecoder for BitmapDecoder {
 }
 
 const MONO: &str = "Consolas";
-/// 逐行 label 的行数上限，见 [`build`] 里关于多行 label 的说明。
+/// 排进富文本的行数上限。
+///
+/// 24 KB 的文本头最多也就几百行，超出的部分本来就在"只显示前 24 KB"之外。封顶是
+/// 因为富文本要给每一行排版并留下可选区的碎片，行数无上限时一个超长单行文件（压
+/// 成一行的 minified js、日志）会把这一帧拖住。
 const MAX_LINES: usize = 600;
 
 /// 预览面板通用外壳：标题 + 信息行 + 一个带边框的滚动区。
@@ -245,33 +249,24 @@ fn shell(title: String, info: String, body: Element) -> Element {
 }
 
 /// 等宽逐行内容的滚动区：文本与十六进制转储共用。
+///
+/// 用富文本而不是一行一个 label，是为了能**划选复制**——预览里看到一段路径、一个
+/// 错误码、一串哈希，最想做的事就是把它取走。label 拼出来的一列文字看着一样，却
+/// 一个字也选不中。富文本控件自带跨行选区、双击选词、三击选段、Ctrl+A / Ctrl+C，
+/// 右键菜单里也有复制。
 fn mono_scroll(lines: impl Iterator<Item = String>) -> Element {
-    let mut col = Element::col().width_match().padding(8).spacing(0);
+    let style = SpanStyle::new().family(MONO).size(12.5);
+    let mut doc = RichDoc::new();
     for (n, line) in lines.enumerate() {
         if n >= MAX_LINES {
-            col = col.child(
-                Element::label("…")
-                    .fg_role(Role::TextMuted)
-                    .font_family(MONO)
-                    .font_size(12.5),
-            );
+            doc = doc.para(Para::new().span("…", style.clone()));
             break;
         }
         // 空行也要占一行高，给个空格撑住
-        let text = if line.is_empty() {
-            " ".to_string()
-        } else {
-            line
-        };
-        col = col.child(
-            Element::label(text)
-                .width_match()
-                .max_lines(1)
-                .font_family(MONO)
-                .font_size(12.5),
-        );
+        let text = if line.is_empty() { " ".into() } else { line };
+        doc = doc.para(Para::new().span(text, style.clone()));
     }
-    scroll_box(col)
+    scroll_box(Element::rich(doc).width_match().padding(8))
 }
 
 fn scroll_box(inner: Element) -> Element {
@@ -307,9 +302,6 @@ pub fn build(p: Preview) -> Element {
 fn build_data(d: PreviewData) -> Element {
     let th = windui::theme::current();
     match d {
-        // 一行一个 label：多行 label 在滚动容器里量出的高度与实际绘制对不上（内容被
-        // 推到中间、末尾裁掉），逐行的高度是确定的，滚动条也才准。行数封顶，
-        // 24 KB 的文本头最多也就几百行，超出的部分本来就在"只显示前 24 KB"之外。
         PreviewData::Text {
             title,
             info,
