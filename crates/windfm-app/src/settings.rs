@@ -22,16 +22,29 @@ const PROFILES: [Profile; 3] = [Profile::Hybrid, Profile::Tc, Profile::Explorer]
 
 /// 对话框绑定的信号，全是 `Copy` 句柄。
 pub struct SettingsUi {
-    tab: Signal<usize>,
+    /// 左栏选中的页（`PAGES` 下标）。
+    page: Signal<usize>,
+    /// 左右栏占比，拖分隔条改它。
+    ratio: Signal<f32>,
     sel_mode: Signal<usize>,
     ctx_menu: Signal<usize>,
     show_hidden: Signal<bool>,
     dirs_first: Signal<bool>,
     confirm_delete: Signal<bool>,
     confirm_copy: Signal<bool>,
-    quick_filter: Signal<bool>,
+    /// 0 = 跳到匹配项，1 = 过滤列表。
+    quick_filter: Signal<usize>,
+    qs_anywhere: Signal<bool>,
+    qs_initials: Signal<bool>,
+    qs_pinyin: Signal<bool>,
+    qs_stop_empty: Signal<bool>,
     unpack_separate: Signal<bool>,
+    default_view: Signal<usize>,
     right_delay: Signal<String>,
+    right_hint: Signal<String>,
+    jobs_transfer: Signal<String>,
+    jobs_light: Signal<String>,
+    size_threads: Signal<String>,
     date_format: Signal<String>,
     size_format: Signal<usize>,
     viewer: Signal<String>,
@@ -58,16 +71,26 @@ pub struct SettingsUi {
 impl SettingsUi {
     pub fn new() -> Self {
         Self {
-            tab: signal(0),
+            page: signal(0),
+            ratio: signal(0.3),
             sel_mode: signal(0),
             ctx_menu: signal(0),
             show_hidden: signal(false),
             dirs_first: signal(true),
             confirm_delete: signal(true),
             confirm_copy: signal(true),
-            quick_filter: signal(false),
+            quick_filter: signal(0),
+            qs_anywhere: signal(false),
+            qs_initials: signal(true),
+            qs_pinyin: signal(true),
+            qs_stop_empty: signal(true),
             unpack_separate: signal(true),
+            default_view: signal(0),
             right_delay: signal(String::new()),
+            right_hint: signal(String::new()),
+            jobs_transfer: signal(String::new()),
+            jobs_light: signal(String::new()),
+            size_threads: signal(String::new()),
             date_format: signal(String::new()),
             size_format: signal(0),
             viewer: signal(String::new()),
@@ -99,7 +122,20 @@ impl SettingsUi {
         self.ctx_menu
             .set(c.context_menu.eq_ignore_ascii_case("windfm") as usize);
         self.show_hidden.set(c.show_hidden);
-        self.quick_filter.set(c.quick_search_filter);
+        self.quick_filter.set(c.quick_search_filter as usize);
+        self.qs_anywhere.set(c.quick_search_anywhere);
+        self.qs_initials.set(c.quick_search_initials);
+        self.qs_pinyin.set(c.quick_search_pinyin);
+        self.qs_stop_empty.set(c.quick_search_stop_empty);
+        self.default_view.set(
+            crate::view::ViewMode::from_id(&c.default_view)
+                .unwrap_or_default()
+                .index(),
+        );
+        self.right_hint.set(c.right_menu_hint_ms.to_string());
+        self.jobs_transfer.set(c.jobs_transfer_per_volume.to_string());
+        self.jobs_light.set(c.jobs_light_per_volume.to_string());
+        self.size_threads.set(c.size_threads.to_string());
         self.dirs_first.set(c.dirs_first);
         self.confirm_delete.set(c.confirm_delete);
         self.confirm_copy.set(c.confirm_copy);
@@ -158,19 +194,29 @@ impl SettingsUi {
             .set(PROFILES.iter().position(|p| *p == kc.profile).unwrap_or(0));
         let app2 = app.clone();
         ctx.open_window(
-            Window::new("设置", 560, 520)
+            // 可缩放：选项只会越加越多，写死尺寸迟早装不下。两栏各自能滚，
+            // 窗口缩到多小都还能用
+            Window::new("设置", 840, 600)
                 .icon(crate::svg_icons::window_icon())
                 .modal(true)
                 .centered(true)
-                .resizable(false)
+                .resizable(true)
                 .single("windfm.settings")
                 .content(move || settings_content(app2)),
         );
     }
 
-    /// 确定：写回两个文件、重新加载、把运行期状态同步过去。写文件失败时对话框留着
-    /// （提示在它上面），成功才关窗，结果提示发到主窗。
+    /// 「保存」：写盘生效并关窗。写文件失败时窗口留着（提示在它上面）。
     pub fn apply(&self, app: &Rc<AppCtx>, ctx: &mut EventCtx) {
+        if self.save(app, ctx) {
+            ctx.request_close();
+        }
+    }
+
+    /// 写回两个文件、重新加载、把运行期状态同步过去；成功返回 `true`。
+    ///
+    /// 「应用」与「保存」共用它，差别只在关不关窗——所以这里一定不能自己 close。
+    pub fn save(&self, app: &Rc<AppCtx>, ctx: &mut EventCtx) -> bool {
         let before = app.config.borrow().clone();
         let mut cfg = before.clone();
         let old_renderer = cfg.renderer.clone();
@@ -188,10 +234,31 @@ impl SettingsUi {
         cfg.dirs_first = self.dirs_first.get();
         cfg.confirm_delete = self.confirm_delete.get();
         cfg.confirm_copy = self.confirm_copy.get();
-        cfg.quick_search_filter = self.quick_filter.get();
+        cfg.quick_search_filter = self.quick_filter.get() == 1;
+        cfg.quick_search_anywhere = self.qs_anywhere.get();
+        cfg.quick_search_initials = self.qs_initials.get();
+        cfg.quick_search_pinyin = self.qs_pinyin.get();
+        cfg.quick_search_stop_empty = self.qs_stop_empty.get();
         cfg.unpack_separate_subdirs = self.unpack_separate.get();
+        cfg.default_view = crate::view::ViewMode::ALL
+            [self.default_view.get().min(crate::view::ViewMode::ALL.len() - 1)]
+        .id()
+        .to_string();
+        // 数值框：填了能解析的数就用，否则原值不动（空串、手滑打了字母都算"没改"）
         if let Ok(ms) = self.right_delay.get().trim().parse::<u64>() {
             cfg.right_menu_delay_ms = ms;
+        }
+        if let Ok(ms) = self.right_hint.get().trim().parse::<u64>() {
+            cfg.right_menu_hint_ms = ms;
+        }
+        if let Ok(n) = self.jobs_transfer.get().trim().parse::<usize>() {
+            cfg.jobs_transfer_per_volume = n.max(1);
+        }
+        if let Ok(n) = self.jobs_light.get().trim().parse::<usize>() {
+            cfg.jobs_light_per_volume = n.max(1);
+        }
+        if let Ok(n) = self.size_threads.get().trim().parse::<usize>() {
+            cfg.size_threads = n.max(1);
         }
         let fmt = self.date_format.get().trim().to_string();
         if !fmt.is_empty() {
@@ -211,7 +278,7 @@ impl SettingsUi {
         cfg.accent = if accent_idx >= ACCENT_PRESETS.len() {
             if !custom.is_empty() && crate::theme::parse_accent(&custom).is_none() {
                 ctx.toast_err("强调色要写成 #RRGGBB");
-                return;
+                return false;
             }
             custom
         } else {
@@ -234,7 +301,7 @@ impl SettingsUi {
         let _ = std::fs::create_dir_all(&app.config_dir);
         if let Err(e) = windfm_core::config::save_main_config(&app.config_dir, &before, &cfg) {
             ctx.toast_err(format!("保存 config.toml 失败: {e}"));
-            return;
+            return false;
         }
         let km_path = app.config_dir.join("keymap.toml");
         let mut kc: KeymapConfig = load_toml(&km_path).unwrap_or_default();
@@ -243,7 +310,7 @@ impl SettingsUi {
             kc.profile = profile;
             if let Err(e) = save_toml(&km_path, &kc) {
                 ctx.toast_err(format!("保存 keymap.toml 失败: {e}"));
-                return;
+                return false;
             }
         }
         // 运行期状态先跟上配置：reload_config 会重建工具栏，开关类按钮的开关态读的是
@@ -259,7 +326,7 @@ impl SettingsUi {
         } else {
             app.toast_ok(note);
         }
-        ctx.request_close();
+        true
     }
 }
 
@@ -334,10 +401,11 @@ fn keymap_page(app: &Rc<AppCtx>) -> Element {
                     }),
             ),
         )
+        // 不自带滚动：外面右栏已经是个滚动容器，套两层的话内层必须写死高度，
+        // 窗口拉大也多显示不了一行。这里只做卡片外观，滚动交给外层
         .child(
-            Element::scroll()
+            Element::col()
                 .width_match()
-                .height(290)
                 .bg_role(Role::Surface)
                 .border_role(Role::Divider, 1)
                 .corner(6.0)
@@ -354,133 +422,345 @@ fn row(label: &str, control: Element) -> Element {
         .child(control.weight(1.0))
 }
 
-/// 设置窗口的内容。标题在窗口标题栏上，这里只有两页选项与底部按钮。
-fn settings_content(app: Rc<AppCtx>) -> Element {
-    let s = &app.settings;
-    let general = Element::col()
+/// 一页的外壳：标题 + 可选说明 + 若干行。
+fn page(title: &str, desc: &str, rows: Vec<Element>) -> Element {
+    let mut col = Element::col()
         .width_match()
         .spacing(10)
-        .child(row(
-            "鼠标模式",
-            Element::segmented(vec!["TC（右键标记）", "资源管理器（左键选中）"], s.sel_mode),
-        ))
-        .child(row(
-            "右键菜单",
-            Element::segmented(vec!["系统菜单", "WindFM 菜单"], s.ctx_menu),
-        ))
-        .child(row(
-            "右键按住阈值",
-            Element::text_input(s.right_delay, "毫秒，TC 模式下超过它弹菜单而不是标记"),
-        ))
-        .child(row("键位档", {
-            Element::segmented(vec!["混合", "TC", "资源管理器"], s.profile)
-        }))
-        .child(Element::checkbox("显示隐藏 / 系统文件", s.show_hidden))
-        .child(Element::checkbox("目录始终排在文件前", s.dirs_first))
-        .child(Element::checkbox("删除前确认", s.confirm_delete))
-        .child(Element::checkbox("复制 / 移动前确认目标", s.confirm_copy))
-        .child(Element::checkbox(
-            "面板上打字即过滤列表（不勾选则跳到匹配项；Ctrl+S 随时切换）",
-            s.quick_filter,
-        ))
-        .child(Element::checkbox(
-            "一次解多个压缩包时各建子目录",
-            s.unpack_separate,
-        ))
-        .child(row(
-            "日期格式",
-            Element::text_input(s.date_format, "%Y-%m-%d %H:%M"),
-        ))
-        .child(row(
-            "大小显示",
-            Element::segmented(vec!["自动单位", "字节", "KB", "MB"], s.size_format),
-        ));
-    let programs = Element::col()
-        .width_match()
-        .spacing(10)
-        .child(
-            Element::label("留空用系统默认程序。命令行里可带参数，路径含空格请加引号。")
-                .width_match()
-                .fg_role(Role::TextMuted),
-        )
-        .child(row("F3 查看器", Element::text_input(s.viewer, "")))
-        .child(row("F4 编辑器", Element::text_input(s.editor, "")))
-        .child(row("F9 终端", Element::text_input(s.terminal, "")))
-        .child(row(
-            "F10 比较工具",
-            Element::text_input(
-                s.compare_tool,
-                "空 = 内置逐字节比较；填 WinMerge 等程序路径",
-            ),
-        ))
-        .child(row(
-            "渲染后端",
-            Element::segmented(vec!["自动（GPU 优先）", "软件光栅"], s.renderer),
-        ))
-        .child(Element::checkbox(
-            "计算目录容量时借用 Everything 的索引（它正在运行时）",
-            s.size_everything,
-        ))
-        .child(
-            Element::label("外部工具、工具栏、常用目录仍在 TOML 里编辑（菜单栏「配置」）。")
+        .child(Element::label(title.to_string()).font_weight(600))
+        .child(Element::divider());
+    if !desc.is_empty() {
+        col = col.child(
+            Element::label(desc.to_string())
                 .width_match()
                 .fg_role(Role::TextMuted),
         );
+    }
+    for r in rows {
+        col = col.child(r);
+    }
+    col
+}
+
+/// 一句话的补充说明，跟在若干行之后。
+fn note(text: &str) -> Element {
+    Element::label(text.to_string())
+        .width_match()
+        .fg_role(Role::TextMuted)
+}
+
+/// 左栏目录。`(层级, 标签, 页号)`——页号为 `None` 的是纯分组标题，点不动。
+///
+/// 顶层按"用户要改什么"分，而不是按配置文件的字段分：同一页里的东西应该是同一次
+/// 调整会一起碰的。二级只在项多的类下展开，左栏才不会一上来就铺满。
+const NAV: &[(&str, Option<usize>)] = &[
+    ("常规", None),
+    ("操作方式", Some(PAGE_MOUSE)),
+    ("快速搜索", Some(PAGE_SEARCH)),
+    ("确认", Some(PAGE_CONFIRM)),
+    ("显示", None),
+    ("列表", Some(PAGE_LIST)),
+    ("格式", Some(PAGE_FORMAT)),
+    ("界面元素", Some(PAGE_CHROME)),
+    ("外观", Some(PAGE_THEME)),
+    ("操作", None),
+    ("复制 · 解压", Some(PAGE_OPS)),
+    ("目录容量", Some(PAGE_SIZE)),
+    ("程序", Some(PAGE_PROGRAMS)),
+    ("键位", Some(PAGE_KEYS)),
+    ("高级", Some(PAGE_ADVANCED)),
+];
+
+const PAGE_MOUSE: usize = 0;
+const PAGE_SEARCH: usize = 1;
+const PAGE_CONFIRM: usize = 2;
+const PAGE_LIST: usize = 3;
+const PAGE_FORMAT: usize = 4;
+const PAGE_CHROME: usize = 5;
+const PAGE_THEME: usize = 6;
+const PAGE_OPS: usize = 7;
+const PAGE_SIZE: usize = 8;
+const PAGE_PROGRAMS: usize = 9;
+const PAGE_KEYS: usize = 10;
+const PAGE_ADVANCED: usize = 11;
+const PAGE_COUNT: usize = 12;
+
+/// 目录行高。高亮层与文字行都用它——见 [`nav_item`] 里为什么不能用 `fill()`。
+const NAV_ROW_H: i32 = 30;
+
+/// 分组标题：只是块路标，不可点也不选中。比可点项更淡、且不缩进，一眼能分开。
+fn nav_title(label: &str) -> Element {
+    Element::row()
+        .width_match()
+        .padding_xy(10, 7)
+        .child(Element::label(label.to_string()).fg_role(Role::TextSubtle))
+}
+
+/// 可点的目录项。
+///
+/// 选中高亮是叠在底下的一层色板，用 `visible_when` 显隐——没有 `bg_role_signal`
+/// 这种东西，而显隐只影响 paint 的一个分支，比每帧重解析画刷省。
+///
+/// 高亮层的高度写死成 [`NAV_ROW_H`] 而不是 `fill()`：叠层容器的高度是由最高的那个
+/// 子节点定的，而 `fill()` 的子节点要等父节点定了高才知道自己多高——互相等，测出来
+/// 就是 0，高亮整条看不见。
+fn nav_item(label: &str, id: usize, page: Signal<usize>) -> Element {
+    Element::stack()
+        .width_match()
+        .child(
+            Element::col()
+                .width_match()
+                .height(NAV_ROW_H)
+                .bg_role_alpha(Role::Accent, 0.16)
+                .corner(6.0)
+                .visible_when(move || page.get() == id),
+        )
+        .child(
+            Element::row()
+                .width_match()
+                .height(NAV_ROW_H)
+                .padding_xy(22, 0)
+                .cross(Align::Center)
+                .child(Element::label(label.to_string())),
+        )
+        .clickable()
+        .on_click(move |ctx| {
+            page.set(id);
+            ctx.mark_dirty();
+        })
+}
+
+/// 某一页的正文。
+fn page_body(app: &Rc<AppCtx>, id: usize) -> Element {
+    let s = &app.settings;
     let mut accent_names: Vec<&str> = ACCENT_PRESETS.iter().map(|(n, _)| *n).collect();
     accent_names.push("自定义");
-    let appearance = Element::col()
-        .width_match()
-        .spacing(10)
-        .child(row(
-            "明暗",
-            Element::segmented(vec!["跟随系统", "浅色", "深色"], s.theme_mode),
-        ))
-        .child(row("强调色", Element::segmented(accent_names, s.accent)))
-        .child(row(
-            "自定义强调色",
-            Element::text_input(s.accent_custom, "#RRGGBB，上面选「自定义」时生效"),
-        ))
-        .child(Element::checkbox("列表隔行淡底（斑马纹）", s.zebra))
-        .child(Element::checkbox("显示顶部工具栏", s.show_toolbar))
-        .child(Element::checkbox("显示驱动器栏", s.show_drive_bar))
-        .child(Element::checkbox(
-            "显示底部功能键栏（F2…F8）",
-            s.show_fkey_bar,
-        ))
-        .child(Element::checkbox("双栏之间显示竖向快捷栏", s.show_vbar))
-        .child(Element::checkbox(
-            "始终显示标签条（关掉则只有一个标签时隐藏）",
-            s.tabs_always_show,
-        ))
-        .child(Element::checkbox(
-            "标签上显示关闭按钮（关掉后仍可中键 / 右键菜单 / Ctrl+W 关闭）",
-            s.tabs_show_close,
-        ))
-        .child(row(
-            "标题栏",
-            Element::segmented(vec!["合并菜单栏（自绘）", "系统标题栏"], s.titlebar),
-        ))
-        .child(
-            Element::label("明暗与强调色保存后立即生效；标题栏形态下次启动生效。")
-                .width_match()
-                .fg_role(Role::TextMuted),
-        );
-    let keys = keymap_page(&app);
-    let body = Element::tabs(
-        s.tab,
-        vec![
-            ("常规", general),
-            ("外观", appearance),
-            ("程序", programs),
-            ("键位", keys),
-        ],
-    )
-    .width_match()
-    .height(400);
+    match id {
+        PAGE_MOUSE => page(
+            "操作方式",
+            "",
+            vec![
+                row(
+                    "鼠标模式",
+                    Element::segmented(
+                        vec!["TC（右键标记）", "资源管理器（左键选中）"],
+                        s.sel_mode,
+                    ),
+                ),
+                row(
+                    "右键菜单",
+                    Element::segmented(vec!["系统菜单", "WindFM 菜单"], s.ctx_menu),
+                ),
+                row(
+                    "右键按住阈值",
+                    Element::text_input(s.right_delay, "毫秒，TC 模式下超过它弹菜单而不是标记"),
+                ),
+                row(
+                    "长按提示静默期",
+                    Element::text_input(s.right_hint, "毫秒，这段时间内不画进度环"),
+                ),
+                note("静默期是为了点选标记：连点十项本来会闪十次环，等过了这个时间才画。"),
+            ],
+        ),
+        PAGE_SEARCH => page(
+            "快速搜索",
+            "在面板上直接打字触发。Ctrl+S 随时在两种行为间切换。",
+            vec![
+                row(
+                    "打字时",
+                    Element::segmented(vec!["跳到匹配项", "过滤列表"], s.quick_filter),
+                ),
+                Element::checkbox("匹配名字的任意位置（不勾选则只看开头）", s.qs_anywhere),
+                Element::checkbox("简拼匹配：wjgl 找到「文件管理」，多音字都认", s.qs_initials),
+                Element::checkbox("全拼匹配：wenjian 找到「文件」", s.qs_pinyin),
+                Element::checkbox(
+                    "过滤时，会把列表筛空的那个字不收",
+                    s.qs_stop_empty,
+                ),
+                note(
+                    "任意位置会「多」命中：目录里有 sub 和 b.txt 时打 b 会先停在 sub 上。\
+                     全拼只认主音，cq 能找到「重庆」但 chongqing 不能。",
+                ),
+            ],
+        ),
+        PAGE_CONFIRM => page(
+            "确认",
+            "",
+            vec![
+                Element::checkbox("删除前确认", s.confirm_delete),
+                Element::checkbox("复制 / 移动前确认目标", s.confirm_copy),
+            ],
+        ),
+        PAGE_LIST => page(
+            "列表",
+            "",
+            vec![
+                row(
+                    "新标签默认视图",
+                    Element::segmented(
+                        crate::view::ViewMode::ALL.iter().map(|v| v.label()).collect(),
+                        s.default_view,
+                    ),
+                ),
+                Element::checkbox("目录始终排在文件前", s.dirs_first),
+                Element::checkbox("显示隐藏 / 系统文件", s.show_hidden),
+                Element::checkbox("列表隔行淡底（斑马纹）", s.zebra),
+                note("每一栏当前用的是哪种视图记在会话里，关掉再开还是原样。"),
+            ],
+        ),
+        PAGE_FORMAT => page(
+            "格式",
+            "",
+            vec![
+                row(
+                    "日期格式",
+                    Element::text_input(s.date_format, "%Y-%m-%d %H:%M"),
+                ),
+                row(
+                    "大小显示",
+                    Element::segmented(vec!["自动单位", "字节", "KB", "MB"], s.size_format),
+                ),
+            ],
+        ),
+        PAGE_CHROME => page(
+            "界面元素",
+            "",
+            vec![
+                Element::checkbox("显示顶部工具栏", s.show_toolbar),
+                Element::checkbox("显示驱动器栏", s.show_drive_bar),
+                Element::checkbox("显示底部功能键栏（F2…F8）", s.show_fkey_bar),
+                Element::checkbox("双栏之间显示竖向快捷栏", s.show_vbar),
+                Element::checkbox(
+                    "始终显示标签条（关掉则只有一个标签时隐藏）",
+                    s.tabs_always_show,
+                ),
+                Element::checkbox(
+                    "标签上显示关闭按钮（关掉后仍可中键 / 右键菜单 / Ctrl+W 关闭）",
+                    s.tabs_show_close,
+                ),
+                row(
+                    "标题栏",
+                    Element::segmented(vec!["自绘", "系统"], s.titlebar),
+                ),
+                note("「自绘」把菜单栏并进标题栏，省一行高度。改这项下次启动生效。"),
+            ],
+        ),
+        PAGE_THEME => page(
+            "外观",
+            "",
+            vec![
+                row(
+                    "明暗",
+                    Element::segmented(vec!["跟随系统", "浅色", "深色"], s.theme_mode),
+                ),
+                row("强调色", Element::segmented(accent_names, s.accent)),
+                row(
+                    "自定义强调色",
+                    Element::text_input(s.accent_custom, "#RRGGBB，上面选「自定义」时生效"),
+                ),
+                note("明暗与强调色保存后立即生效。"),
+            ],
+        ),
+        PAGE_OPS => page(
+            "复制 · 解压",
+            "",
+            vec![
+                Element::checkbox("一次解多个压缩包时各建子目录", s.unpack_separate),
+                row(
+                    "同卷传输并发",
+                    Element::text_input(s.jobs_transfer, "同一个卷上同时跑几个复制 / 移动"),
+                ),
+                row(
+                    "同卷轻任务并发",
+                    Element::text_input(s.jobs_light, "删除、算容量这类"),
+                ),
+                note("并发开太大会让机械盘来回寻道，反而更慢；SSD 上可以调高。"),
+            ],
+        ),
+        PAGE_SIZE => page(
+            "目录容量",
+            "",
+            vec![
+                Element::checkbox(
+                    "借用 Everything 的索引（它正在运行时）",
+                    s.size_everything,
+                ),
+                row(
+                    "扫描线程数",
+                    Element::text_input(s.size_threads, "同时几个线程遍历目录"),
+                ),
+            ],
+        ),
+        PAGE_PROGRAMS => page(
+            "程序",
+            "留空用系统默认程序。命令行里可带参数，路径含空格请加引号。",
+            vec![
+                row("F3 查看器", Element::text_input(s.viewer, "")),
+                row("F4 编辑器", Element::text_input(s.editor, "")),
+                row("F9 终端", Element::text_input(s.terminal, "")),
+                row(
+                    "F10 比较工具",
+                    Element::text_input(
+                        s.compare_tool,
+                        "空 = 内置逐字节比较；填 WinMerge 等程序路径",
+                    ),
+                ),
+                note("外部工具、工具栏、常用目录仍在 TOML 里编辑（菜单栏「配置」）。"),
+            ],
+        ),
+        PAGE_KEYS => keymap_page(app),
+        PAGE_ADVANCED => page(
+            "高级",
+            "",
+            vec![
+                row(
+                    "渲染后端",
+                    Element::segmented(vec!["自动（GPU 优先）", "软件光栅"], s.renderer),
+                ),
+                note("渲染后端下次启动生效。"),
+            ],
+        ),
+        _ => Element::col(),
+    }
+}
+
+/// 设置窗口的内容：左栏目录 + 右栏正文，底下一排按钮。
+///
+/// 两栏各自套滚动容器，正文用 `weight(1.0)` 吃掉竖向剩余空间——早先是把内容写死
+/// `height(400)` 再跟一个 `flex_spacer`，窗口一放大内容不跟着长，多出来的全成了空白，
+/// 而选项一多又直接被底部按钮压住。
+fn settings_content(app: Rc<AppCtx>) -> Element {
+    let s = &app.settings;
+    let page_sig = s.page;
+
+    let mut nav = Element::col().width_match().spacing(1).padding(6);
+    for &(label, id) in NAV {
+        nav = nav.child(match id {
+            Some(i) => nav_item(label, i, page_sig),
+            None => nav_title(label),
+        });
+    }
+    let left = Element::scroll()
+        .fill()
+        .bg_role(Role::SurfaceAlt)
+        .child(nav);
+
+    let mut pages = Element::col().width_match().spacing(10).padding(16);
+    for i in 0..PAGE_COUNT {
+        // 全部页一次建好，靠 visible_when 只显示一页：收起的页不占布局、不参与命中，
+        // 换页就不必重建子树，输入框里没保存的内容也不会因为切走一趟而丢
+        pages = pages.child(page_body(&app, i).visible_when(move || page_sig.get() == i));
+    }
+    let right = Element::scroll().fill().child(pages);
+
+    let body = Element::split(Axis::Horizontal, left, right, s.ratio).weight(1.0);
+
+    let app_apply = app.clone();
     let app_ok = app.clone();
     let footer = Element::row()
         .width_match()
         .spacing(8)
+        .cross(Align::Center)
         .child(Element::flex_spacer())
         .child(
             Element::button("取消")
@@ -490,15 +770,56 @@ fn settings_content(app: Rc<AppCtx>) -> Element {
                 .on_click(|ctx| ctx.request_close()),
         )
         .child(
+            Element::button("应用")
+                .small()
+                .outline()
+                .on_click(move |ctx| {
+                    app_apply.settings.save(&app_apply, ctx);
+                }),
+        )
+        .child(
             Element::button("保存")
                 .small()
                 .on_click(move |ctx| app_ok.settings.apply(&app_ok, ctx)),
         );
+
     Element::col()
         .fill()
-        .padding(20)
-        .spacing(12)
+        .padding(12)
+        .spacing(10)
         .child(body)
-        .child(Element::flex_spacer())
+        .child(Element::divider())
         .child(footer)
+}
+
+#[cfg(test)]
+mod nav_tests {
+    use super::*;
+
+    #[test]
+    fn 每一页在左栏恰好有一个入口() {
+        let mut seen = [0usize; PAGE_COUNT];
+        for &(label, id) in NAV {
+            let Some(i) = id else { continue };
+            assert!(i < PAGE_COUNT, "「{label}」的页号 {i} 超出 PAGE_COUNT");
+            seen[i] += 1;
+        }
+        for (i, n) in seen.iter().enumerate() {
+            // 0 = 加了页却忘了挂进左栏（用户永远点不到），>1 = 两个入口指同一页
+            assert_eq!(*n, 1, "第 {i} 页在左栏出现了 {n} 次");
+        }
+    }
+
+    /// 每页都建得出来，不 panic。
+    ///
+    /// 挡的是构建期就能炸的那些（信号类型对不上、`clickable` 用在叶子控件上之类）。
+    /// 判不出"这一页是不是掉进了兜底分支返回空 col"——那要能测量整棵树，得有窗口。
+    /// 页面漏挂由上面那条用例守着。
+    #[test]
+    fn 每一页都建得出内容() {
+        let (_root, _dir, app) = crate::app::test_fixture::app_in_temp("settings-pages");
+        for i in 0..PAGE_COUNT {
+            let _ = page_body(&app, i);
+        }
+    }
 }

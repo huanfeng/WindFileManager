@@ -37,6 +37,14 @@ pub enum ViewMode {
 }
 
 impl ViewMode {
+    /// 全部视图，顺序即界面上分段控件的顺序（下标 ↔ 枚举一一对应）。
+    pub const ALL: [ViewMode; 3] = [ViewMode::Details, ViewMode::List, ViewMode::Icons];
+
+    /// 在 [`ALL`](Self::ALL) 里的位置。
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|v| *v == self).unwrap_or(0)
+    }
+
     pub fn id(self) -> &'static str {
         match self {
             ViewMode::Details => "details",
