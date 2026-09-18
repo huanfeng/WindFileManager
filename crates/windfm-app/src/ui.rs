@@ -126,33 +126,11 @@ pub fn build(app: Rc<AppCtx>) -> Element {
     main
 }
 
-/// 最小化按钮。装了托盘就换成"收进托盘"——用户开这个功能要的就是最小化不占任务栏，
-/// 那颗按钮正是他会去按的地方。
-///
-/// 没装托盘时用框架的窗口按钮（它自己会调平台的最小化）；装了则自绘一颗同样外观的，
-/// 因为 `window_button` 的动作是框架内建的，改不了。
-fn min_button(app: &Rc<AppCtx>) -> Element {
-    if !app.has_tray.get() {
-        return Element::window_button(WindowButtonKind::Minimize)
-            .fg_role(Role::Text)
-            .focusable(false);
-    }
-    let app = app.clone();
-    Element::window_button(WindowButtonKind::Minimize)
-        .fg_role(Role::Text)
-        .focusable(false)
-        .on_click(move |ctx| {
-            app.window_shown.set(false);
-            ctx.hide_window();
-        })
-}
-
 /// 自绘标题栏：应用图标 + 菜单栏 + 拖动区 + 最小化 / 最大化 / 关闭。
 ///
 /// `window_drag()` 只挂在中间的空白拖动区和图标上，**不挂整行**：拖动裁决沿父链找最近的
 /// 声明，菜单栏控件不可聚焦，整行挂上会把点菜单标题也判成拖窗。
 fn title_bar(app: Rc<AppCtx>) -> Element {
-    let app_min = &app.clone();
     let h = menubar::TITLEBAR_H;
     let brand = Element::row()
         .height(h)
@@ -172,7 +150,11 @@ fn title_bar(app: Rc<AppCtx>) -> Element {
         .child(Element::row().weight(1.0).height(h).window_drag())
         // 退出 Tab 焦点环：原生标题栏按钮同样不参与 Tab，而按到它们上面的后果格外
         // 难受——焦点停在"关闭"上，接着敲空格就把窗口关了
-        .child(min_button(app_min))
+        .child(
+            Element::window_button(WindowButtonKind::Minimize)
+                .fg_role(Role::Text)
+                .focusable(false),
+        )
         .child(
             Element::window_button(WindowButtonKind::Maximize)
                 .fg_role(Role::Text)

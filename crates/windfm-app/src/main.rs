@@ -154,32 +154,25 @@ fn main() {
         });
     }
     if want_tray {
-        app.has_tray.set(true);
         let mut tray = windui::platform::Tray::new().tooltip("WindFM");
         if let Some((w, h, rgba)) = svg_icons::tray_icon_rgba(32) {
             tray = tray.icon_rgba(w, h, &rgba);
         }
-        // 左键在"显示"与"收起"之间切：收进托盘之后，这个图标就是唯一的开关，
-        // 只会显示不会收起的话，它就成了单程票
-        let toggle = |app: &Rc<AppCtx>| {
-            let app = app.clone();
-            move |ctx: &mut windui::platform::TrayCtx| {
-                if app.window_shown.get() {
-                    ctx.hide_window();
-                } else {
-                    ctx.show_window();
-                }
-                app.window_shown.set(!app.window_shown.get());
-            }
-        };
+        // 左键在显示与收起之间切：收进托盘之后这个图标就是唯一的开关，只会显示不会
+        // 收起的话就成了单程票。切换交给框架按真实可见性判——窗口会从我们不经手的地方
+        // 隐去（最小化到托盘、点任务栏、Win+D），自己记一个 bool 迟早跟实际岔开
         tray = tray
-            .on_left_click(toggle(&app))
+            .on_left_click(|ctx| ctx.toggle_window())
             .menu(vec![
-                windui::platform::TrayMenuItem::item("显示 / 隐藏", toggle(&app)),
+                windui::platform::TrayMenuItem::item("显示 / 隐藏", |ctx| ctx.toggle_window()),
                 windui::platform::TrayMenuItem::separator(),
                 windui::platform::TrayMenuItem::item("退出", |ctx| ctx.quit()),
             ]);
         win = win.tray(tray);
+        // 最小化收进托盘交给框架：它在最小化**发生之后**隐藏窗口，所以系统标题栏、
+        // 任务栏点击、Win+Down 这些路径也一并算数。给按钮挂 on_click 是没用的——
+        // 窗口按钮自己在 Up 里就 activate 并消费了事件，回调根本轮不到。
+        win = win.hide_on_minimize();
     }
     for i in 0..2 {
         app.load_initial(i);
