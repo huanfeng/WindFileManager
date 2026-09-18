@@ -224,6 +224,7 @@ fn toolbar_item(app: &Rc<AppCtx>, it: &windfm_core::config::ToolbarItem) -> Elem
             };
             let run = move |ctx: &mut EventCtx| {
                 commands::run_tool_by_id(&app2, ctx, &id, app2.active_pane());
+                app2.refocus_panel();
             };
             match icon_name(&it.icon, None) {
                 Some(icon) => match icon_button(icon, &tip, None) {
@@ -249,6 +250,9 @@ fn toolbar_item(app: &Rc<AppCtx>, it: &windfm_core::config::ToolbarItem) -> Elem
                     let pane = app2.active_pane();
                     // 带修饰键：按住 Shift 点删除 = 永久删除（Windows 通行约定）。
                     commands::dispatch_with_mods(&app2, ctx, cmd, pane);
+                    // 按下的那一刻焦点已经被按钮收走了，跑完还给面板，否则接着打字
+                    // 会打进空气里
+                    app2.refocus_panel();
                 };
                 let on = toggle_state(app, cmd);
                 // 每帧求值：此刻做不了的命令（无历史可退、根目录没有上级、没选中文件）
@@ -1191,6 +1195,7 @@ pub fn fkey_bar(app: Rc<AppCtx>) -> Element {
                 .on_click(move |ctx| {
                     let pane = app2.active_pane();
                     commands::dispatch(&app2, ctx, cmd, pane);
+                    app2.refocus_panel();
                 })
                 .child(Element::flex_spacer())
                 .child(

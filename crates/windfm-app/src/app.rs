@@ -1006,6 +1006,12 @@ pub struct AppCtx {
     pub dest_history: RefCell<Vec<PathBuf>>,
     /// 就地重命名（F2）：见 [`InlineRename`]。同一时刻只可能有一处。
     pub inline_rename: Signal<Vec<InlineRename>>,
+    /// 下一帧把键盘焦点交给这一栏。面板的 `on_update` 认领它。
+    ///
+    /// 为什么要这么绕：windui 里按钮按下时无条件 `request_focus`（`focusable(false)`
+    /// 只退出 Tab 遍历，挡不住鼠标），焦点一落到工具栏按钮上，面板的打字快速搜索
+    /// 就整个失效了。拦不住就还回去。
+    pub focus_pane: Cell<Option<usize>>,
     /// 就地重命名输入框的正文。
     pub rename_text: Signal<String>,
     /// 地址栏就地编辑中（Ctrl+L / 点地址栏空白处）：非空即在编辑，元素是进入时的路径。
@@ -1158,6 +1164,8 @@ impl AppCtx {
             closed_tabs: [RefCell::new(Vec::new()), RefCell::new(Vec::new())],
             dest_history: RefCell::new(Vec::new()),
             inline_rename: signal(Vec::new()),
+            // 一启动就把焦点放到活动栏上，不用先点一下才能打字
+            focus_pane: Cell::new(Some(session.active.min(1))),
             rename_text: signal(String::new()),
             edit_path: [signal(Vec::new()), signal(Vec::new())],
             path_text: [signal(String::new()), signal(String::new())],
@@ -1188,6 +1196,21 @@ impl AppCtx {
 
     pub fn active_pane(&self) -> usize {
         self.active.get()
+    }
+
+    /// 把键盘焦点还给活动栏（下一帧生效）。
+    ///
+    /// 工具栏、竖栏、功能键栏的按钮点完都该调它。**就地编辑正开着时不还**——地址栏
+    /// 和重命名框也是键盘焦点的正主，把它们的焦点抢走，用户就只能对着一个亮着光标
+    /// 却收不到字的输入框发呆。命令是先跑完再调这里的，所以那时状态已经有痕迹了。
+    pub fn refocus_panel(&self) {
+        if self.inline_rename.with(|v| !v.is_empty()) {
+            return;
+        }
+        if self.edit_path.iter().any(|s| s.with(|v| !v.is_empty())) {
+            return;
+        }
+        self.focus_pane.set(Some(self.active_pane()));
     }
 
     /// 导航到目录：发起后台读取。`cursor_on` 指定读完后光标落在哪个名字上。

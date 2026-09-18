@@ -1472,6 +1472,13 @@ impl Widget for Body {
     }
 
     fn on_update(&mut self, ctx: &mut EventCtx) {
+        // 认领 `refocus_panel` / `SwitchPane` 留下的焦点请求。只有被点名的那一栏
+        // 动手，认领完就清掉，免得每帧都抢
+        if self.app.focus_pane.get() == Some(self.pane) {
+            self.app.focus_pane.set(None);
+            ctx.request_focus();
+        }
+
         // 右键按住够时长就**当场**弹菜单，不等松手。
         //
         // 放在 on_update 而不是某个事件里：按住不动时根本没有事件进来，只有每帧的

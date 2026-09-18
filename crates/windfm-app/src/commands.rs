@@ -102,9 +102,11 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
             }
         }
         Command::SwitchPane => {
+            // 自己把焦点挪过去，不再交给宿主的 Tab 遍历：遍历会顺着焦点环往下走，
+            // 中途的工具栏按钮、目录树都会被轮到，而 Tab 该做的就只是换一栏
             app.active.set(other);
+            app.focus_pane.set(Some(other));
             ctx.mark_dirty_all();
-            return false;
         }
         Command::DriveMenu => drive_menu(app, ctx, pane),
         Command::DriveMenuLeft => drive_menu(app, ctx, 0),
