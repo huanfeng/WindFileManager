@@ -1,0 +1,11 @@
+[package]
+name = "windfm-preview"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WindFM 快速预览：按类型分流的预览内容生产。不依赖 GUI。"
+
+[dependencies]
+windfm-core.workspace = true
+# 图片预览只用它探测尺寸与格式；真正的解码在 UI 侧（windui 的解码器注册表）。
+image.workspace = true

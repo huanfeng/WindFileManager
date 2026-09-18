@@ -13,6 +13,7 @@ windui = { path = "../wind-ui-rust" }
 windfm-core = { path = "crates/windfm-core" }
 windfm-vfs = { path = "crates/windfm-vfs" }
 windfm-ops = { path = "crates/windfm-ops" }
+windfm-preview = { path = "crates/windfm-preview" }
 windfm-shell = { path = "crates/windfm-shell" }
 windfm-size = { path = "crates/windfm-size" }
 serde = { version = "1", features = ["derive"] }

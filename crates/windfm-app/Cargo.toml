@@ -15,6 +15,7 @@ windfm-core.workspace = true
 windfm-vfs.workspace = true
 windfm-ops.workspace = true
 windfm-shell.workspace = true
+windfm-preview.workspace = true
 windfm-size.workspace = true
 serde.workspace = true
 # 统一日志：log 门面 + 自己的文件后端（logging.rs），时间戳用 chrono。
