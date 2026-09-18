@@ -161,13 +161,11 @@ fn main() {
         // 左键在显示与收起之间切：收进托盘之后这个图标就是唯一的开关，只会显示不会
         // 收起的话就成了单程票。切换交给框架按真实可见性判——窗口会从我们不经手的地方
         // 隐去（最小化到托盘、点任务栏、Win+D），自己记一个 bool 迟早跟实际岔开
-        tray = tray
-            .on_left_click(|ctx| ctx.toggle_window())
-            .menu(vec![
-                windui::platform::TrayMenuItem::item("显示 / 隐藏", |ctx| ctx.toggle_window()),
-                windui::platform::TrayMenuItem::separator(),
-                windui::platform::TrayMenuItem::item("退出", |ctx| ctx.quit()),
-            ]);
+        tray = tray.on_left_click(|ctx| ctx.toggle_window()).menu(vec![
+            windui::platform::TrayMenuItem::item("显示 / 隐藏", |ctx| ctx.toggle_window()),
+            windui::platform::TrayMenuItem::separator(),
+            windui::platform::TrayMenuItem::item("退出", |ctx| ctx.quit()),
+        ]);
         win = win.tray(tray);
         // 最小化收进托盘交给框架：它在最小化**发生之后**隐藏窗口，所以系统标题栏、
         // 任务栏点击、Win+Down 这些路径也一并算数。给按钮挂 on_click 是没用的——
@@ -220,9 +218,16 @@ fn main() {
                 .push(PendingUi::Command(cmd, pane));
             return true;
         }
-        let tool = app_key.keymap.borrow().lookup_tool(&chord).map(String::from);
+        let tool = app_key
+            .keymap
+            .borrow()
+            .lookup_tool(&chord)
+            .map(String::from);
         if let Some(id) = tool {
-            app_key.pending_ui.borrow_mut().push(PendingUi::Tool(id, pane));
+            app_key
+                .pending_ui
+                .borrow_mut()
+                .push(PendingUi::Tool(id, pane));
             return true;
         }
         false

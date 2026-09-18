@@ -132,7 +132,9 @@ pub struct Source<'a> {
 impl Source<'_> {
     /// 小写扩展名（不含点）。
     pub fn ext(&self) -> String {
-        windfm_core::entry::split_ext(self.name).1.to_ascii_lowercase()
+        windfm_core::entry::split_ext(self.name)
+            .1
+            .to_ascii_lowercase()
     }
 }
 
@@ -214,10 +216,7 @@ impl Default for Registry {
 }
 
 /// 读头部的常用实现：把 `Read` 读满 `limit` 字节，多读一个字节用来判断"后面还有"。
-pub fn read_head(
-    mut r: impl std::io::Read,
-    limit: usize,
-) -> std::io::Result<(Vec<u8>, bool)> {
+pub fn read_head(mut r: impl std::io::Read, limit: usize) -> std::io::Result<(Vec<u8>, bool)> {
     let mut buf = vec![0u8; limit.saturating_add(1)];
     let mut n = 0;
     while n < buf.len() {

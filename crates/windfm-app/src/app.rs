@@ -497,13 +497,16 @@ mod quick_filter_tests {
     }
     fn pane() -> PaneState {
         let mut p = PaneState::new(PathBuf::from("C:/x"), SortSpec::default(), Vec::new());
-        p.set_listing(vec![
-            Entry::parent(),
-            dir("Docs"),
-            file("Report.txt"),
-            file("photo.jpg"),
-            file("notes.md"),
-        ], &ANY);
+        p.set_listing(
+            vec![
+                Entry::parent(),
+                dir("Docs"),
+                file("Report.txt"),
+                file("photo.jpg"),
+                file("notes.md"),
+            ],
+            &ANY,
+        );
         p
     }
 
@@ -1139,7 +1142,7 @@ impl AppCtx {
                 progress: signal(0.0),
                 scanning: signal(false),
                 current: Cell::new(None),
-            running: RefCell::new(Vec::new()),
+                running: RefCell::new(Vec::new()),
                 rows: signal(Vec::new()),
                 size_jobs: RefCell::new(Vec::new()),
             },

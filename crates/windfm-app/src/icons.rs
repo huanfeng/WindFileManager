@@ -58,7 +58,10 @@ fn decode_scaled(path: &std::path::Path, size: u32) -> Option<RgbaIcon> {
     if len > DECODE_BYTES_MAX {
         return None;
     }
-    let reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
     // 尺寸从文件头读出来，**解码之前**就能拦住——这正是不只按字节数设限的意义
     let (w, h) = reader.into_dimensions().ok()?;
     if u64::from(w) * u64::from(h) > DECODE_PIXELS_MAX {
@@ -196,8 +199,14 @@ mod tests {
     fn 首次查询排队_取回后命中() {
         let (tx, rx) = mpsc::channel::<IconBatch>();
         let mut cache = IconCache::new(move |b| tx.send(b).is_ok());
-        assert!(cache.get(IconKey::Dir, 16).is_none(), "首次查询没有现成图标");
-        assert!(cache.get(IconKey::Dir, 16).is_none(), "排队中再查不重复排队");
+        assert!(
+            cache.get(IconKey::Dir, 16).is_none(),
+            "首次查询没有现成图标"
+        );
+        assert!(
+            cache.get(IconKey::Dir, 16).is_none(),
+            "排队中再查不重复排队"
+        );
         assert_eq!(cache.pending(), 1);
         let batch = rx
             .recv_timeout(Duration::from_secs(5))

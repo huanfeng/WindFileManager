@@ -318,7 +318,14 @@ mod tests {
         sort_entries(&mut v, &SortSpec::default());
         assert_eq!(
             names(&v),
-            ["_tmp", "2026.log", "web.html", "word.doc", "北京.md", "文件.txt"],
+            [
+                "_tmp",
+                "2026.log",
+                "web.html",
+                "word.doc",
+                "北京.md",
+                "文件.txt"
+            ],
             "符号 → 数字 → 英文 → 中文，各档内部再各自排"
         );
         // 钉住真正的坑：「文件」的拼音键是 wenjian，不分档的话会落到 web 和 word 中间
@@ -329,7 +336,11 @@ mod tests {
 
     #[test]
     fn 同档内中文仍按拼音序() {
-        let mut v = vec![file("张三.txt", 1), file("李四.txt", 1), file("北京.txt", 1)];
+        let mut v = vec![
+            file("张三.txt", 1),
+            file("李四.txt", 1),
+            file("北京.txt", 1),
+        ];
         sort_entries(&mut v, &SortSpec::default());
         assert_eq!(names(&v), ["北京.txt", "李四.txt", "张三.txt"], "b < l < z");
     }

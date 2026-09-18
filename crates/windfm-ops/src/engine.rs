@@ -83,7 +83,11 @@ fn volume_of(p: &Path) -> String {
                 (d as char).to_ascii_uppercase().to_string()
             }
             Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
-                format!("\\\\{}\\{}", server.to_string_lossy(), share.to_string_lossy())
+                format!(
+                    "\\\\{}\\{}",
+                    server.to_string_lossy(),
+                    share.to_string_lossy()
+                )
             }
             _ => pre.as_os_str().to_string_lossy().to_uppercase(),
         },
@@ -1069,10 +1073,14 @@ mod tests {
     fn 同卷传输排队_别卷的传输与同卷的轻量都照跑() {
         // 这条钉的正是这次改动的由来：大复制进行中，别处的删除不该被堵住。
         let mut s = sched(Limits::default()); // 同卷传输 1、轻量 2
-        s.pending.push_back(queued(1, JobKind::Copy, r"D:\big", Some(r"E:\")));
-        s.pending.push_back(queued(2, JobKind::Copy, r"D:\other", Some(r"E:\")));
-        s.pending.push_back(queued(3, JobKind::DeleteTrash, r"D:\tmp", None));
-        s.pending.push_back(queued(4, JobKind::Copy, r"F:\x", Some(r"G:\")));
+        s.pending
+            .push_back(queued(1, JobKind::Copy, r"D:\big", Some(r"E:\")));
+        s.pending
+            .push_back(queued(2, JobKind::Copy, r"D:\other", Some(r"E:\")));
+        s.pending
+            .push_back(queued(3, JobKind::DeleteTrash, r"D:\tmp", None));
+        s.pending
+            .push_back(queued(4, JobKind::Copy, r"F:\x", Some(r"G:\")));
 
         let a = s.pop_runnable().expect("首个传输应放行");
         assert_eq!(a.id, JobId(1));
@@ -1108,8 +1116,10 @@ mod tests {
             transfer_per_volume: 2,
             light_per_volume: 2,
         });
-        s.pending.push_back(queued(1, JobKind::Copy, r"D:\a", Some(r"E:\")));
-        s.pending.push_back(queued(2, JobKind::Copy, r"D:\b", Some(r"E:\")));
+        s.pending
+            .push_back(queued(1, JobKind::Copy, r"D:\a", Some(r"E:\")));
+        s.pending
+            .push_back(queued(2, JobKind::Copy, r"D:\b", Some(r"E:\")));
         assert!(s.pop_runnable().is_some());
         assert!(s.pop_runnable().is_some(), "上限放到 2 就该都放行");
     }
@@ -1120,7 +1130,8 @@ mod tests {
             transfer_per_volume: 0,
             light_per_volume: 0,
         });
-        s.pending.push_back(queued(1, JobKind::Copy, r"D:\a", Some(r"E:\")));
+        s.pending
+            .push_back(queued(1, JobKind::Copy, r"D:\a", Some(r"E:\")));
         assert!(
             s.pop_runnable().is_some(),
             "配成 0 也必须能跑，否则任务永远出不去且毫无提示"
@@ -1170,5 +1181,4 @@ mod tests {
         assert!(d.join("dst2/s2/b.bin").exists());
         assert_eq!(e.pending(), 0, "收尾后账目应销干净");
     }
-
 }

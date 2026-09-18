@@ -118,7 +118,13 @@ mod tests {
     fn 行数与编码进信息行() {
         let f = Fake::file("a.txt", b"one\ntwo\nthree");
         let data = f.with(|s| TextProvider.preview(s)).unwrap();
-        let PreviewData::Text { info, body, truncated, .. } = data else {
+        let PreviewData::Text {
+            info,
+            body,
+            truncated,
+            ..
+        } = data
+        else {
             panic!("应当是文本");
         };
         assert!(info.contains("UTF-8") && info.contains("3 行"), "{info}");
@@ -131,7 +137,13 @@ mod tests {
         let big = vec![b'x'; TEXT_LIMIT + 100];
         let f = Fake::file("big.txt", &big);
         let data = f.with(|s| TextProvider.preview(s)).unwrap();
-        let PreviewData::Text { info, body, truncated, .. } = data else {
+        let PreviewData::Text {
+            info,
+            body,
+            truncated,
+            ..
+        } = data
+        else {
             panic!("应当是文本");
         };
         assert!(truncated, "超过上限要标记截断");

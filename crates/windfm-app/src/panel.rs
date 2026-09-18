@@ -894,7 +894,9 @@ impl Body {
     /// 与"右键点一下标记"在手感上完全分不开，只能靠试。
     fn paint_right_hold(&self, canvas: &mut dyn Canvas, pal: &windui::theme::Palette) {
         // 弹出后 `self.right` 已被清空，环自然就没了，不需要再判"弹过没有"。
-        let Some(rd) = self.right.as_ref() else { return };
+        let Some(rd) = self.right.as_ref() else {
+            return;
+        };
         if rd.moved || !rd.hint {
             // 静默期内什么都不画。注意**不能**顺手在这儿 return 掉重绘请求——
             // 保活已经移到 on_update 里了（见那边的说明），否则静默期内一帧不出，
@@ -904,12 +906,7 @@ impl Body {
         let frac = rd.frac;
         let (cx, cy) = (rd.pos.x as f32 + 16.0, rd.pos.y as f32 + 16.0);
         // 底盘：环压在文件名上也要看得清
-        canvas.fill_circle(
-            cx,
-            cy,
-            HOLD_RING_R + HOLD_RING_W,
-            &Paint::fill(pal.surface),
-        );
+        canvas.fill_circle(cx, cy, HOLD_RING_R + HOLD_RING_W, &Paint::fill(pal.surface));
         arc(canvas, cx, cy, 1.0, pal.divider);
         if frac > 0.0 {
             arc(canvas, cx, cy, frac, pal.accent);
@@ -1583,7 +1580,9 @@ impl Widget for Body {
         // 输入框据此盖上去，不必再去猜列宽或行高。按光标项而不是"所有行都一样"记，
         // 是因为网格模式下每一格的 x 都不同。
         {
-            let cur = g.cell(p.sel.cursor).unwrap_or(Rect::new(0, 0, bounds.w, g.cell_h));
+            let cur = g
+                .cell(p.sel.cursor)
+                .unwrap_or(Rect::new(0, 0, bounds.w, g.cell_h));
             let nc = match p.view {
                 ViewMode::Details => cols
                     .iter()
@@ -1844,7 +1843,14 @@ fn draw_fallback_icon(
         draw_parent_icon(canvas, &px, &py, s, pal);
     } else if e.is_dir_like() {
         let c = pal.accent.scale_alpha(0.85);
-        canvas.fill_round_rect(px(1.0), py(3.0), 14.0 * s, 11.0 * s, 2.0 * s, &Paint::fill(c));
+        canvas.fill_round_rect(
+            px(1.0),
+            py(3.0),
+            14.0 * s,
+            11.0 * s,
+            2.0 * s,
+            &Paint::fill(c),
+        );
         canvas.fill_round_rect(px(1.0), py(2.0), 7.0 * s, 4.0 * s, 1.5 * s, &Paint::fill(c));
     } else {
         canvas.stroke_round_rect(
@@ -1871,19 +1877,29 @@ fn draw_parent_icon(
     pal: &windui::theme::Palette,
 ) {
     let base = pal.accent.scale_alpha(0.30);
-    canvas.fill_round_rect(px(1.0), py(3.0), 14.0 * s, 11.0 * s, 2.0 * s, &Paint::fill(base));
-    canvas.fill_round_rect(px(1.0), py(2.0), 7.0 * s, 4.0 * s, 1.5 * s, &Paint::fill(base));
+    canvas.fill_round_rect(
+        px(1.0),
+        py(3.0),
+        14.0 * s,
+        11.0 * s,
+        2.0 * s,
+        &Paint::fill(base),
+    );
+    canvas.fill_round_rect(
+        px(1.0),
+        py(2.0),
+        7.0 * s,
+        4.0 * s,
+        1.5 * s,
+        &Paint::fill(base),
+    );
 
     // 箭头压在文件夹上。线宽也得跟着缩，否则 48 像素上是根细丝、16 像素上糊成一坨
     let arrow = Paint::fill(pal.accent);
     let w = (1.7 * s).max(1.0);
     canvas.draw_polyline(&[(px(8.0), py(12.5)), (px(8.0), py(5.5))], w, &arrow);
     canvas.draw_polyline(
-        &[
-            (px(4.6), py(8.9)),
-            (px(8.0), py(5.3)),
-            (px(11.4), py(8.9)),
-        ],
+        &[(px(4.6), py(8.9)), (px(8.0), py(5.3)), (px(11.4), py(8.9))],
         w,
         &arrow,
     );
@@ -2156,7 +2172,7 @@ mod key_tests {
     fn f2_就地重命名_不弹窗_落在光标行() {
         let mut fx = fixture("rename");
         fx.press(Key::End); // b.txt，第 3 行（`..`, sub, a.txt, b.txt）
-        // 输入框的位置取自绘制时记下的光标格子；测试里不跑 paint，直接摆一个进去
+                            // 输入框的位置取自绘制时记下的光标格子；测试里不跑 paint，直接摆一个进去
         fx.app.name_cell[0].set((12, 3 * ROW_H, 180));
         let res = fx.press(Key::F(2));
         assert!(res.open_windows.is_empty(), "就地改名不该弹窗");
@@ -2443,11 +2459,7 @@ mod key_tests {
         assert_eq!(fx.cursor(), "..");
         let res = fx.press(Key::F(7));
         assert_eq!(res.open_windows.len(), 1, "F7 应开出新建目录对话框");
-        assert_eq!(
-            fx.app.dialogs.input_text.get(),
-            "",
-            "光标在 `..` 上时留空"
-        );
+        assert_eq!(fx.app.dialogs.input_text.get(), "", "光标在 `..` 上时留空");
 
         fx.press(Key::Down); // sub
         assert_eq!(fx.cursor(), "sub");

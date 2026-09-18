@@ -28,7 +28,9 @@ use crate::app::AppCtx;
 pub enum Preview {
     Empty,
     /// 后台正在读。标题先摆出来，免得看着像还停在上一个文件上。
-    Loading { title: String },
+    Loading {
+        title: String,
+    },
     Data(PreviewData),
 }
 
@@ -682,9 +684,15 @@ mod browse_tests {
     fn 命中落在正确的行上() {
         let b = Rect::new(100, 50, 400, 200);
         assert_eq!(row_index_at(b, Point::new(110, 50), 5), Some(0));
-        assert_eq!(row_index_at(b, Point::new(110, 50 + LIST_ROW_H), 5), Some(1));
+        assert_eq!(
+            row_index_at(b, Point::new(110, 50 + LIST_ROW_H), 5),
+            Some(1)
+        );
         // 最后一行的下方是空白，不是最后一行
-        assert_eq!(row_index_at(b, Point::new(110, 50 + LIST_ROW_H * 5), 5), None);
+        assert_eq!(
+            row_index_at(b, Point::new(110, 50 + LIST_ROW_H * 5), 5),
+            None
+        );
         // 列表之外
         assert_eq!(row_index_at(b, Point::new(99, 60), 5), None);
         assert_eq!(row_index_at(b, Point::new(110, 49), 5), None);

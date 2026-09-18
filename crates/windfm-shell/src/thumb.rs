@@ -81,11 +81,18 @@ pub fn big_icon_rgba(key: &IconKey, size: u32) -> Option<RgbaIcon> {
         return None;
     }
     // 48 以上用 JUMBO（256）再缩，比把 48 放大清楚
-    let shil = if size > 64 { SHIL_JUMBO } else { SHIL_EXTRALARGE };
+    let shil = if size > 64 {
+        SHIL_JUMBO
+    } else {
+        SHIL_EXTRALARGE
+    };
     // SAFETY: 出参按 IImageList 的 IID 取。
     let list: IImageList = unsafe { SHGetImageList(shil as i32) }.ok()?;
     // SAFETY: iIcon 来自上面的查询，属于同一套系统图像列表。
-    let hicon = unsafe { list.GetIcon(info.iIcon, 1 /* ILD_TRANSPARENT */) }.ok()?;
+    let hicon = unsafe {
+        list.GetIcon(info.iIcon, 1 /* ILD_TRANSPARENT */)
+    }
+    .ok()?;
     let out = unsafe { crate::icons::hicon_to_rgba(hicon) };
     // SAFETY: GetIcon 产出的图标归调用方释放。
     unsafe {

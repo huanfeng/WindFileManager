@@ -160,7 +160,15 @@ mod global_chord_tests {
 
     #[test]
     fn 裸键归面板_否则按下与生效的地方对不上() {
-        for c in ["enter", "space", "backspace", "delete", "up", "down", "insert"] {
+        for c in [
+            "enter",
+            "space",
+            "backspace",
+            "delete",
+            "up",
+            "down",
+            "insert",
+        ] {
             assert!(
                 !is_global_chord(c),
                 "{c} 是面板的键，全局兜底会让人在盘符栏敲空格就触发算容量"

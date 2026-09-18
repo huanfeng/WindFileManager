@@ -180,7 +180,10 @@ mod tests {
         let PreviewData::Listing { info, rows, .. } = data else {
             panic!("应当是列表");
         };
-        assert!(info.starts_with("目录 ·") && info.contains("1 个目录，1 个文件"), "{info}");
+        assert!(
+            info.starts_with("目录 ·") && info.contains("1 个目录，1 个文件"),
+            "{info}"
+        );
         assert_eq!(rows.len(), 2);
     }
 
@@ -193,6 +196,9 @@ mod tests {
         // 包**内**的条目：宿主不会给 archive_format，否则会按外层包列出一堆无关条目
         let mut inner = Fake::file("inner.zip", b"");
         inner.in_archive = true;
-        assert!(!inner.with(|s| ArchiveProvider.can_handle(s)), "包内的不该认");
+        assert!(
+            !inner.with(|s| ArchiveProvider.can_handle(s)),
+            "包内的不该认"
+        );
     }
 }

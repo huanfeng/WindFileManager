@@ -178,7 +178,10 @@ mod tests {
 
     #[test]
     fn svg没有像素尺寸也能预览() {
-        let f = Fake::file("logo.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>");
+        let f = Fake::file(
+            "logo.svg",
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+        );
         let data = f.with(|s| ImageProvider.preview(s)).unwrap();
         assert!(matches!(data, PreviewData::Image { .. }), "{data:?}");
     }

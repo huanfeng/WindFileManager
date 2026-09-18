@@ -139,7 +139,8 @@ impl SettingsUi {
                 .index(),
         );
         self.right_hint.set(c.right_menu_hint_ms.to_string());
-        self.jobs_transfer.set(c.jobs_transfer_per_volume.to_string());
+        self.jobs_transfer
+            .set(c.jobs_transfer_per_volume.to_string());
         self.jobs_light.set(c.jobs_light_per_volume.to_string());
         self.size_threads.set(c.size_threads.to_string());
         self.dirs_first.set(c.dirs_first);
@@ -248,8 +249,10 @@ impl SettingsUi {
         cfg.quick_search_pinyin = self.qs_pinyin.get();
         cfg.quick_search_stop_empty = self.qs_stop_empty.get();
         cfg.unpack_separate_subdirs = self.unpack_separate.get();
-        cfg.default_view = crate::view::ViewMode::ALL
-            [self.default_view.get().min(crate::view::ViewMode::ALL.len() - 1)]
+        cfg.default_view = crate::view::ViewMode::ALL[self
+            .default_view
+            .get()
+            .min(crate::view::ViewMode::ALL.len() - 1)]
         .id()
         .to_string();
         // 数值框：填了能解析的数就用，否则原值不动（空串、手滑打了字母都算"没改"）

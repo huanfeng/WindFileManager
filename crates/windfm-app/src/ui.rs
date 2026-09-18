@@ -854,19 +854,15 @@ fn dest_picker(app: &Rc<AppCtx>, text: Signal<String>, mode: DestMode, pane: usi
         );
     }
 
-    Element::col()
-        .width_match()
-        .spacing(8)
-        .child(quick)
-        .child(
-            Element::scroll()
-                .width_match()
-                .height(DEST_LIST_H)
-                .bg_role(Role::Surface)
-                .border_role(Role::Divider, 1)
-                .corner(6.0)
-                .child(recent.padding(4)),
-        )
+    Element::col().width_match().spacing(8).child(quick).child(
+        Element::scroll()
+            .width_match()
+            .height(DEST_LIST_H)
+            .bg_role(Role::Surface)
+            .border_role(Role::Divider, 1)
+            .corner(6.0)
+            .child(recent.padding(4)),
+    )
 }
 
 /// 快捷目标区里那列候选的高度。
@@ -937,7 +933,12 @@ fn dest_shortcut_labeled(
                 .tint(th.palette.text_muted)
                 .size(14, 14),
         )
-        .child(Element::label(label).weight(1.0).max_lines(1).font_size(12.0));
+        .child(
+            Element::label(label)
+                .weight(1.0)
+                .max_lines(1)
+                .font_size(12.0),
+        );
     if let Some(t) = trailing {
         row = row.child(t);
     }

@@ -311,7 +311,9 @@ mod icon_resource_tests {
             let want = Image::from_svg_bytes(BRAND_SVG.as_bytes(), Some(px))
                 .unwrap_or_else(|err| panic!("光栅化 {px}px 失败: {err:?}"))
                 .to_rgba();
-            let got = e.decode().unwrap_or_else(|err| panic!("{px} 档解码失败: {err}"));
+            let got = e
+                .decode()
+                .unwrap_or_else(|err| panic!("{px} 档解码失败: {err}"));
             let got = got.rgba_data();
             assert_eq!(got.len(), want.len(), "{px} 档像素数对不上");
             // 逐通道比，留一点余量：ICO 往返经过一次 PNG/BMP 编解码，

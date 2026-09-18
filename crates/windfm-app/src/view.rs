@@ -250,12 +250,7 @@ fn intersects(a: Rect, b: Rect) -> bool {
 
 /// 把一个矩形按 (x0,y0)-(x1,y1) 两点归一化（拖框时终点可能在起点左上角）。
 pub fn normalized(x0: i32, y0: i32, x1: i32, y1: i32) -> Rect {
-    Rect::new(
-        x0.min(x1),
-        y0.min(y1),
-        (x1 - x0).abs(),
-        (y1 - y0).abs(),
-    )
+    Rect::new(x0.min(x1), y0.min(y1), (x1 - x0).abs(), (y1 - y0).abs())
 }
 
 #[cfg(test)]

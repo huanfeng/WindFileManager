@@ -230,11 +230,10 @@ pub fn known_folder(name: &str) -> Option<PathBuf> {
         "favorites" => dirs::home_dir().map(|p| p.join("Favorites")),
         "recent" => dirs::config_dir().map(|p| p.join("Microsoft/Windows/Recent")),
         "startmenu" => dirs::config_dir().map(|p| p.join("Microsoft/Windows/Start Menu")),
-        "programs" => {
-            dirs::config_dir().map(|p| p.join("Microsoft/Windows/Start Menu/Programs"))
+        "programs" => dirs::config_dir().map(|p| p.join("Microsoft/Windows/Start Menu/Programs")),
+        "startup" => {
+            dirs::config_dir().map(|p| p.join("Microsoft/Windows/Start Menu/Programs/Startup"))
         }
-        "startup" => dirs::config_dir()
-            .map(|p| p.join("Microsoft/Windows/Start Menu/Programs/Startup")),
         "publicdocuments" => public().map(|p| p.join("Documents")),
         "publicpictures" => public().map(|p| p.join("Pictures")),
         "publicmusic" => public().map(|p| p.join("Music")),
@@ -421,10 +420,7 @@ mod tests {
     #[test]
     fn 漏写end时在末尾自动收层() {
         // 手写配置漏一个 end 是常事，不该让整张菜单消失。
-        let dirs = vec![
-            HotDir::submenu("忘了收"),
-            HotDir::dir("里面", "%TEMP%"),
-        ];
+        let dirs = vec![HotDir::submenu("忘了收"), HotDir::dir("里面", "%TEMP%")];
         let tree = build_tree(&dirs);
         assert_eq!(titles(&tree), ["[忘了收]"]);
     }
@@ -523,10 +519,7 @@ mod tests {
         check(&menu);
         // 任何一台 Windows 上都至少该有桌面
         #[cfg(windows)]
-        assert!(
-            !menu.is_empty(),
-            "内置系统菜单不该是空的（桌面总该存在）"
-        );
+        assert!(!menu.is_empty(), "内置系统菜单不该是空的（桌面总该存在）");
     }
 
     #[test]
@@ -566,11 +559,9 @@ mod tests {
     #[test]
     fn 老配置没有kind字段时按目录项处理() {
         // 向后兼容：升级前写下的 hotdirs.toml 里只有 title 与 path
-        let cfg: Vec<HotDir> = toml::from_str(
-            "[[dirs]]\ntitle = \"旧项\"\npath = \"%TEMP%\"\n",
-        )
-        .map(|v: std::collections::BTreeMap<String, Vec<HotDir>>| v["dirs"].clone())
-        .expect("老格式应当还能解析");
+        let cfg: Vec<HotDir> = toml::from_str("[[dirs]]\ntitle = \"旧项\"\npath = \"%TEMP%\"\n")
+            .map(|v: std::collections::BTreeMap<String, Vec<HotDir>>| v["dirs"].clone())
+            .expect("老格式应当还能解析");
         assert_eq!(cfg[0].kind, "");
         assert_eq!(titles(&build_tree(&cfg)), ["旧项"]);
     }

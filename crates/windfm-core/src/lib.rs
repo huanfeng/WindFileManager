@@ -28,9 +28,9 @@ pub fn stem_range(name: &str) -> Option<(usize, usize)> {
 pub use collate::{name_matches, Collation, Collator, MatchOpts};
 pub use command::Command;
 pub use config::{Config, SelectionMode, Tool};
-pub use hotdirs::{HotDir, HotNode};
 pub use entry::{Attrs, Entry, EntryKind};
 pub use history::History;
+pub use hotdirs::{HotDir, HotNode};
 pub use keymap::{Keymap, Profile};
 pub use selection::Selection;
 pub use session::Session;

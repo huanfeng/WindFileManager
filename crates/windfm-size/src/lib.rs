@@ -136,10 +136,7 @@ mod tests {
         let d = temp("believable");
 
         // 空目录：0 是对的
-        assert!(
-            believable(&d, DirStats::default()),
-            "真空目录报 0 应当可信"
-        );
+        assert!(believable(&d, DirStats::default()), "真空目录报 0 应当可信");
 
         // 非空目录报 0：Everything 没索引这个卷，必须判为不可信、退回实际遍历
         std::fs::write(d.join("a.txt"), b"x").unwrap();
