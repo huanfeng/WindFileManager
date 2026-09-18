@@ -821,13 +821,17 @@ fn dest_picker(app: &Rc<AppCtx>, text: Signal<String>, mode: DestMode, pane: usi
         any = true;
         recent = recent.child(dest_shortcut(text, p.clone(), "recent", mode));
     }
-    for h in app.hotdirs.borrow().iter().take(8) {
-        let path = crate::commands::expand_path(&h.path, &cur_dir);
+    // 常用目录：与菜单同一份表（含内置系统目录），只是这里没有子菜单可用，摊成
+    // 带前缀的一列。上限放宽到 16——摊平后系统目录也在其中，8 条连桌面都排不到。
+    for (label, path) in windfm_core::hotdirs::flatten_paths(&app.hotdirs_tree())
+        .into_iter()
+        .take(16)
+    {
         if !seen.insert(path.clone()) {
             continue;
         }
         any = true;
-        recent = recent.child(dest_shortcut(text, path, "star", mode));
+        recent = recent.child(dest_shortcut_labeled(text, path, "star", mode, label));
     }
     if !any {
         recent = recent.child(
@@ -876,9 +880,33 @@ fn dest_text(old: &str, dir: &Path, mode: DestMode) -> String {
 
 /// 目标候选的一行：图标 + 路径，点一下填进输入框。
 fn dest_shortcut(text: Signal<String>, path: PathBuf, icon: &str, mode: DestMode) -> Element {
-    let th = windui::theme::current();
     let label = path.to_string_lossy().into_owned();
-    Element::row()
+    dest_shortcut_labeled(text, path, icon, mode, label)
+}
+
+/// 同上，但显示名单独给。
+///
+/// 常用目录那一列显示的是"系统 / Windows"这样的名字，光有名字又看不出指向哪里
+/// （用户自己也可以把某项命名成"图片"却指向别处），所以名字在左、真实路径在右侧
+/// 跟一行灰字。路径长了就从**头部**截断——尾部那几段才是分得清彼此的部分。
+fn dest_shortcut_labeled(
+    text: Signal<String>,
+    path: PathBuf,
+    icon: &str,
+    mode: DestMode,
+    label: String,
+) -> Element {
+    let th = windui::theme::current();
+    let full = path.to_string_lossy().into_owned();
+    // 名字与路径一样时不重复显示同一串字
+    let trailing = (full != label).then(|| {
+        Element::label(full)
+            .fg_role(Role::TextMuted)
+            .max_lines(1)
+            .truncate(Truncate::Start)
+            .font_size(11.0)
+    });
+    let mut row = Element::row()
         .width_match()
         .height(24)
         .spacing(6)
@@ -896,7 +924,11 @@ fn dest_shortcut(text: Signal<String>, path: PathBuf, icon: &str, mode: DestMode
                 .tint(th.palette.text_muted)
                 .size(14, 14),
         )
-        .child(Element::label(label).weight(1.0).max_lines(1).font_size(12.0))
+        .child(Element::label(label).weight(1.0).max_lines(1).font_size(12.0));
+    if let Some(t) = trailing {
+        row = row.child(t);
+    }
+    row
 }
 
 /// 传输对话框的确定：关窗 + 提交任务。

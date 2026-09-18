@@ -57,12 +57,7 @@ pub struct Tool {
     pub cwd: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
-#[serde(default)]
-pub struct HotDir {
-    pub title: String,
-    pub path: String,
-}
+pub use crate::hotdirs::HotDir;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -239,29 +234,30 @@ pub struct HotDirsConfig {
 }
 
 impl HotDirsConfig {
-    /// 第一次运行的预置：系统已知目录（桌面 / 文档 / 下载 / 图片 / 音乐 / 视频 / 主目录 /
-    /// AppData / 临时目录）。TC 老用户打开常用目录菜单第一眼找的就是这些；只放存在的。
+    /// 第一次运行的预置：**空**。
+    ///
+    /// 系统目录（桌面 / 文档 / Program Files…）改由 [`crate::hotdirs::system_menu`] 内置
+    /// 提供，不再往用户的表里塞。此前那份预置写的是生成那一刻的绝对路径，换台机器、
+    /// 或系统语言变了就全指向不存在的地方；而且用户自己加的目录和系统目录混在一张表里，
+    /// 想整理自己的项得先从十条系统目录里把它认出来。
+    ///
+    /// 这张表现在只装用户按「添加当前目录」加进去的东西。
     pub fn defaults() -> Self {
-        let mut dirs = Vec::new();
-        let mut add = |title: &str, p: Option<PathBuf>| {
-            if let Some(p) = p.filter(|p| p.is_dir()) {
-                dirs.push(HotDir {
-                    title: title.to_string(),
-                    path: p.to_string_lossy().into_owned(),
-                });
-            }
-        };
-        add("桌面", dirs::desktop_dir());
-        add("文档", dirs::document_dir());
-        add("下载", dirs::download_dir());
-        add("图片", dirs::picture_dir());
-        add("音乐", dirs::audio_dir());
-        add("视频", dirs::video_dir());
-        add("主目录", dirs::home_dir());
-        add("AppData（漫游）", dirs::config_dir());
-        add("AppData（本地）", dirs::data_local_dir());
-        add("临时目录", Some(std::env::temp_dir()));
-        Self { dirs }
+        Self::default()
+    }
+
+    /// 菜单要显示的完整结构：用户自己的项在前，内置系统目录在后。
+    ///
+    /// 两段之间加分隔线，来源一眼分得清。用户表为空时不加那条线，否则菜单顶上会
+    /// 挂一条没有上文的横线。
+    pub fn menu_tree(&self) -> Vec<crate::hotdirs::HotNode> {
+        let mut nodes = crate::hotdirs::build_tree(&self.dirs);
+        let system = crate::hotdirs::system_menu();
+        if !nodes.is_empty() && !system.is_empty() {
+            nodes.push(crate::hotdirs::HotNode::Separator);
+        }
+        nodes.extend(system);
+        nodes
     }
 }
 

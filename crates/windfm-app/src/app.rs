@@ -2182,6 +2182,17 @@ impl AppCtx {
         s
     }
 
+    /// 常用目录菜单的完整结构：用户自己的项 + 内置系统目录。
+    ///
+    /// 每次现算而不缓存：这张表最多几十项，而缓存要处理"用户刚加了一项"与
+    /// "U 盘插上了"两种失效，代价远高于重算。
+    pub fn hotdirs_tree(&self) -> Vec<windfm_core::HotNode> {
+        windfm_core::config::HotDirsConfig {
+            dirs: self.hotdirs.borrow().clone(),
+        }
+        .menu_tree()
+    }
+
     pub fn save_hotdirs(&self) {
         let cfg = HotDirsConfig {
             dirs: self.hotdirs.borrow().clone(),

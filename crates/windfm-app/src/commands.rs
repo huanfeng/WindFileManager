@@ -1409,7 +1409,14 @@ pub fn expand_path(text: &str, base: &std::path::Path) -> PathBuf {
         };
         let end = start + 1 + end_rel;
         let var = &s[start + 1..end];
-        let val = std::env::var(var).unwrap_or_default();
+        // `%$Desktop%` 这类已知文件夹与 `%TEMP%` 这类环境变量同样支持，写法与
+        // 常用目录配置、与 TC 都一致——地址栏里能敲的和配置里能写的不该是两套。
+        let val = match var.strip_prefix('$') {
+            Some(known) => windfm_core::hotdirs::known_folder(known)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            None => std::env::var(var).unwrap_or_default(),
+        };
         s.replace_range(start..=end, &val);
     }
     let p = PathBuf::from(&s);
@@ -1586,6 +1593,54 @@ fn drive_menu_items(app: &Rc<AppCtx>, pane: usize, f: impl FnOnce(Vec<MenuItem>)
     f(items);
 }
 
+/// 把常用目录树翻成菜单项。子菜单原样嵌套，分隔线原样保留。
+///
+/// 递归而不是摊平：分组的价值就在于"平时收着"，摊开三十条系统目录等于没分组。
+fn hot_items(app: &Rc<AppCtx>, pane: usize, nodes: Vec<windfm_core::HotNode>) -> Vec<MenuItem> {
+    use windfm_core::HotNode;
+    nodes
+        .into_iter()
+        .map(|n| match n {
+            HotNode::Separator => MenuItem::separator(),
+            HotNode::Dir {
+                title,
+                path,
+                mnemonic,
+            } => {
+                let app2 = app.clone();
+                let mi = MenuItem::run(
+                    title,
+                    move |ctx| {
+                        // 存在性在这一刻才查：U 盘拔了、网络盘断了都是常事，
+                        // 建菜单时查过不代表点下去还在。
+                        if path.is_dir() {
+                            app2.navigate(pane, path.clone(), None, true);
+                        } else {
+                            ctx.toast_err(format!("目录不存在: {}", path.display()));
+                        }
+                    },
+                    false,
+                );
+                match mnemonic {
+                    Some(m) => mi.mnemonic(m),
+                    None => mi,
+                }
+            }
+            HotNode::Submenu {
+                title,
+                mnemonic,
+                items,
+            } => {
+                let mi = MenuItem::submenu(title, hot_items(app, pane, items));
+                match mnemonic {
+                    Some(m) => mi.mnemonic(m),
+                    None => mi,
+                }
+            }
+        })
+        .collect()
+}
+
 fn hotdirs_menu(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize) {
     let mut items = Vec::new();
     let cur = app.pane(pane).borrow().path.clone();
@@ -1599,10 +1654,9 @@ fn hotdirs_menu(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize) {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| cur2.to_string_lossy().into_owned());
-                app2.hotdirs.borrow_mut().push(HotDir {
-                    title,
-                    path: cur2.to_string_lossy().into_owned(),
-                });
+                app2.hotdirs
+                    .borrow_mut()
+                    .push(HotDir::dir(&title, &cur2.to_string_lossy()));
                 app2.save_hotdirs();
                 ctx.toast_ok("已加入常用目录");
             },
@@ -1631,30 +1685,11 @@ fn hotdirs_menu(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize) {
         );
         items.push(MenuItem::separator());
     }
-    let dirs = app.hotdirs.borrow().clone();
-    if dirs.is_empty() {
+    let tree = app.hotdirs_tree();
+    if tree.is_empty() {
         items.push(MenuItem::run("（空）", |_| {}, false).enabled(false));
     }
-    for h in dirs {
-        let app2 = app.clone();
-        let path = PathBuf::from(&h.path);
-        let label = if h.title.is_empty() {
-            h.path.clone()
-        } else {
-            h.title.clone()
-        };
-        items.push(MenuItem::run(
-            label,
-            move |ctx| {
-                if path.is_dir() {
-                    app2.navigate(pane, path.clone(), None, true);
-                } else {
-                    ctx.toast_err(format!("目录不存在: {}", path.display()));
-                }
-            },
-            false,
-        ));
-    }
+    items.extend(hot_items(app, pane, tree));
     let b = ctx.bounds();
     ctx.show_menu(Point::new(b.x + 8, b.y + 8), items, 240);
 }

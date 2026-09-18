@@ -8,6 +8,7 @@ pub mod config;
 pub mod entry;
 pub mod format;
 pub mod history;
+pub mod hotdirs;
 pub mod keymap;
 pub mod selection;
 pub mod session;
@@ -24,7 +25,8 @@ pub fn stem_range(name: &str) -> Option<(usize, usize)> {
 }
 
 pub use command::Command;
-pub use config::{Config, HotDir, SelectionMode, Tool};
+pub use config::{Config, SelectionMode, Tool};
+pub use hotdirs::{HotDir, HotNode};
 pub use entry::{Attrs, Entry, EntryKind};
 pub use history::History;
 pub use keymap::{Keymap, Profile};
