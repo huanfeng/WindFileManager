@@ -1688,7 +1688,7 @@ impl Widget for Body {
                         0.0,
                         1.0,
                     ),
-                    None => draw_fallback_icon(canvas, ix, iy, e, pal),
+                    None => draw_fallback_icon(canvas, ix, iy, icon_px, e, pal),
                 }
                 let text = if e.is_parent() { ".." } else { &e.name };
                 if p.view == ViewMode::Icons {
@@ -1729,7 +1729,7 @@ impl Widget for Body {
                                 0.0,
                                 1.0,
                             ),
-                            None => draw_fallback_icon(canvas, ix, iy, e, pal),
+                            None => draw_fallback_icon(canvas, ix, iy, ICON, e, pal),
                         }
                         let text = if e.is_parent() {
                             ".."
@@ -1799,29 +1799,72 @@ impl Widget for Body {
 }
 
 /// 没有系统图标时的通用图标：目录画文件夹形，文件画带折角的纸。
+/// 取不到系统图标时的兜底图形。
+///
+/// 所有坐标按 16 像素见方写，再统一乘 `size / 16` 铺到实际坑位上。别把这些数字
+/// 直接当像素用：大图标模式给的是 48 像素的坑，照 16 画出来就是一小团缩在左上角，
+/// 看着像整个图标漏画了。
 fn draw_fallback_icon(
     canvas: &mut dyn Canvas,
     x: i32,
     y: i32,
+    size: i32,
     e: &Entry,
     pal: &windui::theme::Palette,
 ) {
-    let (x, y) = (x as f32, y as f32);
-    if e.is_dir_like() {
+    let s = size as f32 / 16.0;
+    let (ox, oy) = (x as f32, y as f32);
+    // 基准坐标 -> 实际坐标
+    let px = |u: f32| ox + u * s;
+    let py = |u: f32| oy + u * s;
+
+    if e.is_parent() {
+        draw_parent_icon(canvas, &px, &py, s, pal);
+    } else if e.is_dir_like() {
         let c = pal.accent.scale_alpha(0.85);
-        canvas.fill_round_rect(x + 1.0, y + 3.0, 14.0, 11.0, 2.0, &Paint::fill(c));
-        canvas.fill_round_rect(x + 1.0, y + 2.0, 7.0, 4.0, 1.5, &Paint::fill(c));
+        canvas.fill_round_rect(px(1.0), py(3.0), 14.0 * s, 11.0 * s, 2.0 * s, &Paint::fill(c));
+        canvas.fill_round_rect(px(1.0), py(2.0), 7.0 * s, 4.0 * s, 1.5 * s, &Paint::fill(c));
     } else {
         canvas.stroke_round_rect(
-            x + 3.5,
-            y + 1.5,
-            10.0,
-            13.0,
-            1.5,
-            1.0,
+            px(3.5),
+            py(1.5),
+            10.0 * s,
+            13.0 * s,
+            1.5 * s,
+            1.0 * s,
             &Paint::fill(pal.text_muted),
         );
     }
+}
+
+/// `..` 的图标：淡文件夹底 + 一个向上的箭头。
+///
+/// 它不是磁盘上的东西，问系统要不到图标，只能自己画。画成"文件夹里往上走"而不是
+/// 光秃秃一个箭头，是为了在大图标模式下跟同屏的目录看着是一类东西。
+fn draw_parent_icon(
+    canvas: &mut dyn Canvas,
+    px: &dyn Fn(f32) -> f32,
+    py: &dyn Fn(f32) -> f32,
+    s: f32,
+    pal: &windui::theme::Palette,
+) {
+    let base = pal.accent.scale_alpha(0.30);
+    canvas.fill_round_rect(px(1.0), py(3.0), 14.0 * s, 11.0 * s, 2.0 * s, &Paint::fill(base));
+    canvas.fill_round_rect(px(1.0), py(2.0), 7.0 * s, 4.0 * s, 1.5 * s, &Paint::fill(base));
+
+    // 箭头压在文件夹上。线宽也得跟着缩，否则 48 像素上是根细丝、16 像素上糊成一坨
+    let arrow = Paint::fill(pal.accent);
+    let w = (1.7 * s).max(1.0);
+    canvas.draw_polyline(&[(px(8.0), py(12.5)), (px(8.0), py(5.5))], w, &arrow);
+    canvas.draw_polyline(
+        &[
+            (px(4.6), py(8.9)),
+            (px(8.0), py(5.3)),
+            (px(11.4), py(8.9)),
+        ],
+        w,
+        &arrow,
+    );
 }
 
 #[cfg(test)]
