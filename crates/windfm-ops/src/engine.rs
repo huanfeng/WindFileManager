@@ -1179,6 +1179,20 @@ mod tests {
         }
         assert!(d.join("dst1/s1/a.bin").exists());
         assert!(d.join("dst2/s2/b.bin").exists());
+
+        // Finished 是工作线程在**销账之前**发的：`pump` 里是 `run_one(..)` 跑完
+        // （事件在它内部发出）才轮到 `finish(..)` 去 free_slots + flags.remove。
+        // 所以收到最后一个 Finished 的那一刻，账目可能还差一手没销完。
+        //
+        // 这个窗口在开发机上窄到撞不上，在 CI 那种核少的机器上会稳定命中——本地
+        // 全绿了十几次，第一次上 CI 就红在这里。
+        //
+        // 不是放宽断言：仍然要求账目必须销干净，只是允许它比事件晚一点到。真没销掉
+        // 的话，五秒后照样失败。
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while e.pending() != 0 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(e.pending(), 0, "收尾后账目应销干净");
     }
 }
