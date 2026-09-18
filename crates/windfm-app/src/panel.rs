@@ -19,7 +19,7 @@ use windui::style::Style;
 use windui::text::{TextEngine, TextStyle};
 
 use windfm_core::format::{format_size, format_time};
-use windfm_core::{Entry, SelectionMode, SortKey, SortOrder};
+use windfm_core::{name_matches, Entry, SelectionMode, SortKey, SortOrder};
 use windfm_shell::IconKey;
 
 use crate::app::AppCtx;
@@ -758,15 +758,17 @@ impl Body {
         }
         let hit = {
             let p = self.app.pane(self.pane).borrow();
-            let q = p.quick_search.to_lowercase();
+            let q = &p.quick_search;
             if q.is_empty() {
                 None
             } else {
+                // 从光标处往下绕一圈找下一个匹配。匹配规则见 `name_matches`：
+                // 任意位置、不分大小写，中文名字还认全拼和首字母
                 let n = p.entries.len();
                 let start = p.sel.cursor;
                 (0..n)
                     .map(|k| (start + k) % n)
-                    .find(|&i| p.entries[i].name.to_lowercase().starts_with(&q))
+                    .find(|&i| name_matches(&p.entries[i].name, q))
             }
         };
         if let Some(i) = hit {
@@ -2174,7 +2176,9 @@ mod key_tests {
     fn 打字快速搜索_跳到匹配_esc清除_backspace无词时回上级() {
         let mut fx = fixture("quick");
         fx.press(Key::Char('b'));
-        assert_eq!(fx.cursor(), "b.txt");
+        // 目录是 [.., sub, a.txt, b.txt]。匹配是**任意位置**的，从光标（`..`）往下
+        // 第一个含 b 的是 `sub`，不是 `b.txt`——只认开头的老行为会跳过 sub
+        assert_eq!(fx.cursor(), "sub");
         assert_eq!(fx.app.pane(0).borrow().quick_search, "b");
         fx.press(Key::Backspace);
         assert_eq!(

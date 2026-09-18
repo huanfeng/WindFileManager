@@ -16,7 +16,8 @@ use windui::prelude::*;
 use windfm_core::config::{HotDirsConfig, KeymapConfig};
 use windfm_core::format::{grouped, human_duration, human_size};
 use windfm_core::{
-    sort_entries, Command, Config, Entry, History, HotDir, Keymap, Selection, Session, SortSpec,
+    name_matches, sort_entries, Command, Config, Entry, History, HotDir, Keymap, Selection,
+    Session, SortSpec,
 };
 use windfm_ops::{Engine, JobEvent, JobId, JobKind, JobSpec};
 use windfm_shell::Drive;
@@ -218,11 +219,12 @@ impl PaneState {
         if sync_sizes {
             self.sync_sizes_back();
         }
-        let q = self.quick_search.to_lowercase();
+        // `..` 永远留着：把回上一层的路筛没了，用户就只能靠快捷键退出去
+        let q = &self.quick_search;
         self.entries = self
             .all_entries
             .iter()
-            .filter(|e| e.is_parent() || q.is_empty() || e.name.to_lowercase().contains(&q))
+            .filter(|e| e.is_parent() || name_matches(&e.name, q))
             .cloned()
             .collect();
         let first_match = self
@@ -469,6 +471,38 @@ mod quick_filter_tests {
             file("notes.md"),
         ]);
         p
+    }
+
+    /// 带中文名的一份，单独放：混进 `pane()` 会让其余测试的条目数断言全都要改
+    fn pane_cn() -> PaneState {
+        let mut p = pane();
+        let mut all = p.entries.clone();
+        all.push(file("年度报告.docx"));
+        p.set_listing(all);
+        p
+    }
+
+    #[test]
+    fn 过滤认拼音首字母与全拼() {
+        let mut p = pane_cn();
+        p.begin_filter();
+
+        p.quick_search.push_str("ndbg");
+        p.rebuild_visible();
+        let names: Vec<_> = p.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["..", "年度报告.docx"], "首字母");
+
+        p.quick_search.clear();
+        p.quick_search.push_str("baogao");
+        p.rebuild_visible();
+        let names: Vec<_> = p.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["..", "年度报告.docx"], "全拼，且不限于开头");
+
+        p.quick_search.clear();
+        p.quick_search.push_str("报告");
+        p.rebuild_visible();
+        let names: Vec<_> = p.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["..", "年度报告.docx"], "直接打汉字");
     }
 
     #[test]
