@@ -34,6 +34,8 @@ pub struct SettingsUi {
     confirm_copy: Signal<bool>,
     /// 0 = 跳到匹配项，1 = 过滤列表。
     quick_filter: Signal<usize>,
+    single_instance: Signal<bool>,
+    minimize_to_tray: Signal<bool>,
     qs_anywhere: Signal<bool>,
     qs_initials: Signal<bool>,
     qs_pinyin: Signal<bool>,
@@ -80,6 +82,8 @@ impl SettingsUi {
             confirm_delete: signal(true),
             confirm_copy: signal(true),
             quick_filter: signal(0),
+            single_instance: signal(true),
+            minimize_to_tray: signal(false),
             qs_anywhere: signal(false),
             qs_initials: signal(true),
             qs_pinyin: signal(true),
@@ -123,6 +127,8 @@ impl SettingsUi {
             .set(c.context_menu.eq_ignore_ascii_case("windfm") as usize);
         self.show_hidden.set(c.show_hidden);
         self.quick_filter.set(c.quick_search_filter as usize);
+        self.single_instance.set(c.single_instance);
+        self.minimize_to_tray.set(c.minimize_to_tray);
         self.qs_anywhere.set(c.quick_search_anywhere);
         self.qs_initials.set(c.quick_search_initials);
         self.qs_pinyin.set(c.quick_search_pinyin);
@@ -235,6 +241,8 @@ impl SettingsUi {
         cfg.confirm_delete = self.confirm_delete.get();
         cfg.confirm_copy = self.confirm_copy.get();
         cfg.quick_search_filter = self.quick_filter.get() == 1;
+        cfg.single_instance = self.single_instance.get();
+        cfg.minimize_to_tray = self.minimize_to_tray.get();
         cfg.quick_search_anywhere = self.qs_anywhere.get();
         cfg.quick_search_initials = self.qs_initials.get();
         cfg.quick_search_pinyin = self.qs_pinyin.get();
@@ -458,6 +466,7 @@ const NAV: &[(&str, Option<usize>)] = &[
     ("操作方式", Some(PAGE_MOUSE)),
     ("快速搜索", Some(PAGE_SEARCH)),
     ("确认", Some(PAGE_CONFIRM)),
+    ("窗口", Some(PAGE_WINDOW)),
     ("显示", None),
     ("列表", Some(PAGE_LIST)),
     ("格式", Some(PAGE_FORMAT)),
@@ -474,6 +483,7 @@ const NAV: &[(&str, Option<usize>)] = &[
 const PAGE_MOUSE: usize = 0;
 const PAGE_SEARCH: usize = 1;
 const PAGE_CONFIRM: usize = 2;
+const PAGE_WINDOW: usize = 12;
 const PAGE_LIST: usize = 3;
 const PAGE_FORMAT: usize = 4;
 const PAGE_CHROME: usize = 5;
@@ -483,7 +493,7 @@ const PAGE_SIZE: usize = 8;
 const PAGE_PROGRAMS: usize = 9;
 const PAGE_KEYS: usize = 10;
 const PAGE_ADVANCED: usize = 11;
-const PAGE_COUNT: usize = 12;
+const PAGE_COUNT: usize = 13;
 
 /// 目录行高。高亮层与文字行都用它——见 [`nav_item`] 里为什么不能用 `fill()`。
 const NAV_ROW_H: i32 = 30;
@@ -706,6 +716,20 @@ fn page_body(app: &Rc<AppCtx>, id: usize) -> Element {
                     ),
                 ),
                 note("外部工具、工具栏、常用目录仍在 TOML 里编辑（菜单栏「配置」）。"),
+            ],
+        ),
+        PAGE_WINDOW => page(
+            "窗口",
+            "",
+            vec![
+                Element::checkbox(
+                    "只跑一个实例：再启动一次就唤回这个窗口",
+                    s.single_instance,
+                ),
+                Element::checkbox("最小化时收进托盘（点托盘图标唤回）", s.minimize_to_tray),
+                note(
+                    "关掉单例可以同时开好几个窗口，但历史、会话、常用目录是同一份文件，                     几个实例各写各的，退出得最晚的那个说了算——先关的那个的标签页和光标                     位置会被覆盖。两项都要重启才生效。",
+                ),
             ],
         ),
         PAGE_KEYS => keymap_page(app),

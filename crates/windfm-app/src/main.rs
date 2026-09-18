@@ -33,6 +33,32 @@ use windfm_core::Session;
 
 use crate::app::{AppCtx, PendingUi, UiMsg};
 
+/// 单实例的标识。**带上配置目录**：用同一份配置的才算"同一个实例"。
+///
+/// 写死一个名字的话，便携版与安装版、日常那份与开发那份会互相吞掉——后启动的那个
+/// 直接退出、把前一个唤到前台，而它们本该是各管各的两份状态。
+fn single_key(cfg_dir: &std::path::Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    cfg_dir.hash(&mut h);
+    format!("windfm-{:016x}", h.finish())
+}
+
+/// 命令行里第一个存在的目录：`windfm D:\work` 直接开在那儿，也是第二个实例把
+/// "要看哪儿"捎给已有窗口的方式。文件路径取它所在的目录。
+fn dir_from_args(argv: &[String]) -> Option<std::path::PathBuf> {
+    argv.iter().skip(1).find_map(|a| {
+        let p = std::path::Path::new(a);
+        if p.is_dir() {
+            Some(p.to_path_buf())
+        } else if p.is_file() {
+            p.parent().map(|d| d.to_path_buf())
+        } else {
+            None
+        }
+    })
+}
+
 fn main() {
     let cfg_dir = config_dir();
     let log_path = logging::init(cfg_dir.join("state").join("windfm.log"));
@@ -60,7 +86,11 @@ fn main() {
         h
     };
     let session_path = cfg_dir.join("state").join("session.toml");
-    let session: Session = load_or_warn(&session_path);
+    let mut session: Session = load_or_warn(&session_path);
+    let argv: Vec<String> = std::env::args().collect();
+    if let Some(dir) = dir_from_args(&argv) {
+        session.panes[session.active.min(1)].path = dir;
+    }
 
     // 默认 GPU（Windows 走 Direct2D），建不起来自动回退软件光栅：软件光栅在这个窗口
     // 尺寸下每次重绘要几毫秒，拖列、悬停、滚动都会发涩。
@@ -98,6 +128,59 @@ fn main() {
     let app = AppCtx::new(cfg_dir.clone(), config, keymap, hotdirs, &session, tx);
     *app.theme.borrow_mut() = Some(theme_handle);
     *slot.borrow_mut() = Some(app.clone());
+
+    let (want_single, want_tray) = {
+        let c = app.config.borrow();
+        (c.single_instance, c.minimize_to_tray)
+    };
+    if want_single {
+        // 第二个实例的命令行捎回来：窗口由框架唤到前台，这里只管"去哪儿"。
+        // 回调不在 UI 线程的事件分发里，拿不到 ctx，所以走通道绕一圈（见通道文档）。
+        let tx_argv = win.channel::<Vec<String>>({
+            let slot = slot.clone();
+            move |ctx, argv| {
+                let Some(app) = slot.borrow().clone() else {
+                    return;
+                };
+                if let Some(dir) = dir_from_args(&argv) {
+                    let pane = app.active_pane();
+                    app.navigate(pane, dir, None, true);
+                    ctx.mark_dirty_all();
+                }
+            }
+        });
+        win = win.single_instance(single_key(&cfg_dir), move |argv| {
+            let _ = tx_argv.send(argv);
+        });
+    }
+    if want_tray {
+        app.has_tray.set(true);
+        let mut tray = windui::platform::Tray::new().tooltip("WindFM");
+        if let Some((w, h, rgba)) = svg_icons::tray_icon_rgba(32) {
+            tray = tray.icon_rgba(w, h, &rgba);
+        }
+        // 左键在"显示"与"收起"之间切：收进托盘之后，这个图标就是唯一的开关，
+        // 只会显示不会收起的话，它就成了单程票
+        let toggle = |app: &Rc<AppCtx>| {
+            let app = app.clone();
+            move |ctx: &mut windui::platform::TrayCtx| {
+                if app.window_shown.get() {
+                    ctx.hide_window();
+                } else {
+                    ctx.show_window();
+                }
+                app.window_shown.set(!app.window_shown.get());
+            }
+        };
+        tray = tray
+            .on_left_click(toggle(&app))
+            .menu(vec![
+                windui::platform::TrayMenuItem::item("显示 / 隐藏", toggle(&app)),
+                windui::platform::TrayMenuItem::separator(),
+                windui::platform::TrayMenuItem::item("退出", |ctx| ctx.quit()),
+            ]);
+        win = win.tray(tray);
+    }
     for i in 0..2 {
         app.load_initial(i);
     }

@@ -1008,6 +1008,13 @@ pub struct AppCtx {
     pub dest_history: RefCell<Vec<PathBuf>>,
     /// 就地重命名（F2）：见 [`InlineRename`]。同一时刻只可能有一处。
     pub inline_rename: Signal<Vec<InlineRename>>,
+    /// 托盘图标装了没有（配置里开了 `minimize_to_tray` 才装）。
+    ///
+    /// 标题栏的最小化按钮据此改行为：装了就收进托盘，没装就老老实实最小化。
+    pub has_tray: Cell<bool>,
+    /// 窗口此刻是显示着还是收在托盘里。托盘图标是收起后唯一的开关，它得知道
+    /// 该显示还是该隐藏，否则收进托盘就成了单程票。
+    pub window_shown: Cell<bool>,
     /// 下一帧把键盘焦点交给这一栏。面板的 `on_update` 认领它。
     ///
     /// 为什么要这么绕：windui 里按钮按下时无条件 `request_focus`（`focusable(false)`
@@ -1166,6 +1173,8 @@ impl AppCtx {
             closed_tabs: [RefCell::new(Vec::new()), RefCell::new(Vec::new())],
             dest_history: RefCell::new(Vec::new()),
             inline_rename: signal(Vec::new()),
+            has_tray: Cell::new(false),
+            window_shown: Cell::new(true),
             // 一启动就把焦点放到活动栏上，不用先点一下才能打字
             focus_pane: Cell::new(Some(session.active.min(1))),
             rename_text: signal(String::new()),

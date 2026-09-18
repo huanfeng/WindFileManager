@@ -227,6 +227,16 @@ pub fn default_icon_for(cmd_id: &str) -> Option<&'static str> {
 pub const BRAND_SVG: &str = include_str!("../assets/brand.svg");
 
 /// 窗口 / 任务栏图标：按平台要的尺寸现光栅，每档 1:1。
+/// 托盘图标的像素：跟窗口图标同一份品牌图，光栅到 `px` 见方。
+///
+/// 托盘要的是**非预乘 RGBA8**，而 `Image` 不外露像素，所以借道 `WindowIcon`——
+/// 它本来就是为"交给平台当图标"造的，转换与反预乘都在里头做过了。
+pub fn tray_icon_rgba(px: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let img = Image::from_svg_bytes(BRAND_SVG.as_bytes(), Some(px.max(16))).ok()?;
+    let icon = windui::icon::WindowIcon::from_image(&img)?;
+    Some((icon.width(), icon.height(), icon.rgba().to_vec()))
+}
+
 pub fn window_icon() -> windui::icon::IconSource {
     windui::icon::IconSource::sized(|px| {
         let px = px.max(16);

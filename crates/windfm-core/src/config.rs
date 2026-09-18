@@ -84,6 +84,18 @@ pub struct Config {
     pub confirm_delete: bool,
     pub confirm_copy: bool,
     /// TC 模式下右键按住多久算"要菜单"而不是"要标记"（毫秒）。
+    /// 只跑一个实例：再启动一次就把已有窗口唤到前台，新进程自己退掉；带了路径参数
+    /// 就让已有窗口跳过去。
+    ///
+    /// 关掉它可以同时开好几个窗口，但**历史、会话、常用目录是同一份文件**，几个实例
+    /// 各写各的，退出得最晚的那个说了算——先关的那个的标签页、光标位置会被覆盖掉。
+    /// 这是关掉单例的代价，不是可以修的 bug：除非把状态改成按实例分文件，而那样
+    /// "下次打开还是上次的样子"就没了。
+    pub single_instance: bool,
+    /// 最小化时收进托盘：任务栏里不再占位，点托盘图标唤回来，再点收回去。
+    ///
+    /// 开着才有托盘图标——没开这功能的人不该平白多一个图标。
+    pub minimize_to_tray: bool,
     /// 新标签 / 首次运行用哪种视图（`details` / `list` / `icons`）。
     /// 每一栏当前用的是哪种记在会话里，不在这儿。
     pub default_view: String,
@@ -202,6 +214,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             selection_mode: SelectionMode::Tc,
+            single_instance: true,
+            minimize_to_tray: false,
             quick_search_filter: false,
             quick_search_anywhere: false,
             quick_search_initials: true,
