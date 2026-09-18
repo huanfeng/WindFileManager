@@ -198,32 +198,44 @@ fn draw_cell_text_styled(
     } else {
         0
     };
-    let line = line_rect(inner, tw, align);
+    let (line, engine_align) = line_rect(inner, tw, align);
     canvas.save();
     canvas.clip_rect(inner);
-    // 交给引擎的对齐永远是 Start——理由见 `line_rect`
-    canvas.draw_text(text, line, color, Align::Start, ts);
+    canvas.draw_text(text, line, color, engine_align, ts);
     canvas.restore();
 }
 
-/// 排版矩形：对齐一律靠**平移矩形**实现，而不是把 align 交给文字引擎。
+/// 排版矩形，以及**交给引擎的**对齐方式。
 ///
 /// 引擎是在排版矩形内部按 align 摆文字的，而这个矩形宽 [`WIDE`]（故意给的，见
-/// [`draw_cell_text`]：为了让它永不折行）。真把 `Center` 交给引擎，文字就会被居中到
-/// 三万像素之外——症状是名字一个字也看不见，而图标好端端地画着。`End` 一直是靠
-/// 平移绕开的，`Center` 同理。
+/// [`draw_cell_text`]：为了让它永不折行）。三种对齐因此各走各的路：
+///
+/// - `Start`：矩形左沿贴单元格左沿，引擎左对齐。
+/// - `End`：矩形**右**沿贴单元格右沿，引擎右对齐——两头都对上，文字正好落在右边。
+/// - `Center`：引擎会把文字居中到这个三万像素宽的矩形中间去，也就是屏幕之外。
+///   只有它要自己算起点，再按 `Start` 交出去。
+///
+/// 把三种都"统一"成平移矩形 + Start 是错的：`End` 的矩形左沿在负三万像素处，
+/// 左对齐就是画到那儿去。症状是右对齐的列（大小）整列空白——而左对齐的列一切正常，
+/// 很容易看不出来。
 ///
 /// `text_w` 只有 `Center` 用得上，另外两种传 0 即可。
-fn line_rect(inner: Rect, text_w: i32, align: Align) -> Rect {
+fn line_rect(inner: Rect, text_w: i32, align: Align) -> (Rect, Align) {
     match align {
-        Align::End => Rect::new(inner.x + inner.w - WIDE, inner.y, WIDE, inner.h),
-        Align::Center => Rect::new(
-            inner.x + ((inner.w - text_w) / 2).max(0),
-            inner.y,
-            WIDE,
-            inner.h,
+        Align::End => (
+            Rect::new(inner.x + inner.w - WIDE, inner.y, WIDE, inner.h),
+            Align::End,
         ),
-        _ => Rect::new(inner.x, inner.y, WIDE, inner.h),
+        Align::Center => (
+            Rect::new(
+                inner.x + ((inner.w - text_w) / 2).max(0),
+                inner.y,
+                WIDE,
+                inner.h,
+            ),
+            Align::Start,
+        ),
+        _ => (Rect::new(inner.x, inner.y, WIDE, inner.h), Align::Start),
     }
 }
 
@@ -1857,27 +1869,32 @@ mod pure_tests {
         // 它会在这个三万像素宽的矩形里居中——图标画得好好的，名字一个字看不见。
         let inner = Rect::new(100, 10, 200, 20);
 
-        let start = line_rect(inner, 0, Align::Start);
+        let (start, a) = line_rect(inner, 0, Align::Start);
         assert_eq!(start.x, inner.x, "左对齐从单元格左沿起");
+        assert_eq!(a, Align::Start);
 
-        let end = line_rect(inner, 0, Align::End);
+        let (end, a) = line_rect(inner, 0, Align::End);
         assert_eq!(
             end.x + end.w,
             inner.x + inner.w,
             "右对齐让排版矩形的右端贴住单元格右沿"
         );
+        // 回归：这里必须仍是 End。矩形左沿在负三万像素处，交给引擎左对齐就是画到
+        // 那儿去——症状是右对齐的列整列空白，而左对齐的列一切正常。
+        assert_eq!(a, Align::End, "右对齐要让引擎也右对齐，两头才对得上");
 
         // 文字宽 60，居中后左沿应在 100 + (200-60)/2 = 170
-        let mid = line_rect(inner, 60, Align::Center);
+        let (mid, a) = line_rect(inner, 60, Align::Center);
         assert_eq!(mid.x, 170);
-        // 关键断言：起点必须落在单元格内，而不是 inner.x + WIDE/2 那种屏幕外的位置
+        // 居中是唯一要自己算起点的：交给引擎会居中到三万像素宽矩形的中间去
+        assert_eq!(a, Align::Start, "居中已经算进矩形起点，引擎按左对齐画");
         assert!(
             mid.x >= inner.x && mid.x < inner.x + inner.w,
             "居中起点跑出了单元格：{}",
             mid.x
         );
         // 文字放不下时不让起点跑到单元格左边去（裁剪矩形会把左半截切掉）
-        let wide_text = line_rect(inner, 999, Align::Center);
+        let (wide_text, _) = line_rect(inner, 999, Align::Center);
         assert_eq!(wide_text.x, inner.x);
     }
 
