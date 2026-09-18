@@ -148,9 +148,23 @@ fn title_bar(app: Rc<AppCtx>) -> Element {
         .child(brand)
         .child(menubar::menu_bar(app, true))
         .child(Element::row().weight(1.0).height(h).window_drag())
-        .child(Element::window_button(WindowButtonKind::Minimize).fg_role(Role::Text))
-        .child(Element::window_button(WindowButtonKind::Maximize).fg_role(Role::Text))
-        .child(Element::window_button(WindowButtonKind::Close).fg_role(Role::Text))
+        // 退出 Tab 焦点环：原生标题栏按钮同样不参与 Tab，而按到它们上面的后果格外
+        // 难受——焦点停在"关闭"上，接着敲空格就把窗口关了
+        .child(
+            Element::window_button(WindowButtonKind::Minimize)
+                .fg_role(Role::Text)
+                .focusable(false),
+        )
+        .child(
+            Element::window_button(WindowButtonKind::Maximize)
+                .fg_role(Role::Text)
+                .focusable(false),
+        )
+        .child(
+            Element::window_button(WindowButtonKind::Close)
+                .fg_role(Role::Text)
+                .focusable(false),
+        )
 }
 
 /// 不进 Tab 焦点环的小按钮。

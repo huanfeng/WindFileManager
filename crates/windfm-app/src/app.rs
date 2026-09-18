@@ -740,6 +740,8 @@ pub enum PendingUi {
     OpenTab(usize, PathBuf),
     /// 运行外部工具（命令面板选中的）。
     Tool(String, usize),
+    /// 焦点丢在 chrome 上时敲的字符：照样喂给面板的快速搜索。
+    Type(char, usize),
     /// 弹 WindFM 自己的菜单（系统菜单里的「WindFM 菜单…」，或系统菜单弹不出来时的回退）。
     Menu {
         pane: usize,

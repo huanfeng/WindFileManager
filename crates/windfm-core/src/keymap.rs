@@ -124,6 +124,8 @@ impl Keymap {
             ("Ctrl+Left", Command::OpenInOtherPane),
             ("Ctrl+Right", Command::OpenInOtherPane),
             ("Tab", Command::SwitchPane),
+            // 反向遍历同样不该跑去标题栏：两栏之间没有正反，都是换一栏
+            ("Shift+Tab", Command::SwitchPane),
             ("Alt+F1", Command::DriveMenuLeft),
             ("Alt+F2", Command::DriveMenuRight),
             ("Ctrl+D", Command::HotDirs),

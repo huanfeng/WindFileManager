@@ -127,6 +127,12 @@ pub fn is_global_chord(chord: &str) -> bool {
     if chord.contains('+') {
         return true;
     }
+    // Tab 在哪儿按都该换一栏。不留给框架的焦点环遍历：那会顺着环一路轮到工具栏、
+    // 标题栏的最小化 / 最大化 / 关闭按钮上去，而这扇窗里配得上 Tab 的目标只有两栏。
+    // 与下面那些"裸键归面板"的键不同，Tab 落在盘符栏、工具栏上本来也没有别的用途。
+    if chord == "tab" {
+        return true;
+    }
     // f1..f12：`chord_of` 对功能键产出的就是这个形状。
     chord
         .strip_prefix('f')
@@ -143,6 +149,13 @@ mod global_chord_tests {
         for c in ["alt+1", "ctrl+l", "ctrl+shift+n", "f5", "f12", "alt+f4"] {
             assert!(is_global_chord(c), "{c} 应是全局加速键");
         }
+    }
+
+    #[test]
+    fn tab_是全局的_不能留给焦点环遍历() {
+        // 留给框架遍历的话，焦点会顺着环轮到工具栏、标题栏的关闭按钮上去
+        assert!(is_global_chord("tab"));
+        assert!(is_global_chord("shift+tab"), "反向也一样");
     }
 
     #[test]

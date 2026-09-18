@@ -115,6 +115,17 @@ fn main() {
         //
         // 这条兜底只在焦点控件**没消费**这个键时才被调用，因此与面板不会抢：列表
         // 有焦点时它自己先处理完，根本轮不到这里。
+        // 裸字符键：焦点不在面板上（点过工具栏之类）时照样喂给快速搜索。放在查键位表
+        // 之前——键位表里没有裸字母，查了也是白查。输入框会自己消费字符键，走不到这儿。
+        if let Key::Char(c) = ev.key {
+            if ev.pressed && !ev.ctrl && !ev.alt && !ev.meta && !c.is_control() {
+                app_key
+                    .pending_ui
+                    .borrow_mut()
+                    .push(PendingUi::Type(c, app_key.active_pane()));
+                return true;
+            }
+        }
         let Some(chord) = keys::chord_of(&ev) else {
             return false;
         };

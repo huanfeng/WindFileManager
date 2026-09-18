@@ -963,6 +963,9 @@ pub fn run_pending(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
             PendingUi::Tool(id, pane) => {
                 run_tool_by_id(app, ctx, &id, pane);
             }
+            PendingUi::Type(c, pane) => {
+                type_into_panel(app, ctx, c, pane);
+            }
             PendingUi::OpenTab(pane, path) => {
                 app.new_tab(pane, Some(path));
                 ctx.mark_layout_dirty();
@@ -975,6 +978,49 @@ pub fn run_pending(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
             } => windfm_menu(app, ctx, pane, pos, background),
         }
     }
+}
+
+/// 把一个字符喂给面板的快速搜索，效果同直接在列表上打字。
+///
+/// 走这条路的是"焦点不在面板上"的那些字符——点过工具栏之后接着打字，用户的意思
+/// 显然还是搜文件，而不是让这一下掉进空气里。输入框不受影响：它自己会消费字符键，
+/// 根本轮不到这里（见 `main.rs` 的 `on_shortcut`）。
+fn type_into_panel(app: &Rc<AppCtx>, ctx: &mut EventCtx, c: char, pane: usize) {
+    let (opts, auto_filter, stop_empty) = {
+        let cfg = app.config.borrow();
+        (
+            cfg.match_opts(),
+            cfg.quick_search_filter,
+            cfg.quick_search_stop_empty,
+        )
+    };
+    {
+        let mut p = app.pane(pane).borrow_mut();
+        if auto_filter {
+            p.begin_filter(&opts);
+        }
+        if !p.push_search(c, &opts, stop_empty) {
+            return;
+        }
+        if p.filtering {
+            p.rebuild_visible(&opts);
+        } else {
+            let n = p.entries.len();
+            let start = p.sel.cursor;
+            let hit = (0..n)
+                .map(|k| (start + k) % n)
+                .find(|&i| windfm_core::name_matches(&p.entries[i].name, &p.quick_search, &opts));
+            if let Some(i) = hit {
+                p.sel.cursor = i;
+                p.ensure_visible = true;
+            }
+        }
+    }
+    // 焦点顺势收回面板：接着还要再打几个字
+    app.focus_pane.set(Some(pane));
+    app.update_status(pane);
+    ctx.mark_layout_dirty();
+    ctx.mark_dirty_all();
 }
 
 /// F10 按内容比较。取哪两个文件（TC 的规则）：本栏正好标记了两个文件 → 比它们；
