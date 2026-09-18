@@ -10,9 +10,19 @@
 //! 不持有状态、不看上下文，以后要换成配置驱动的映射表、甚至挪到进程外，调用方
 //! 一行都不用改。
 //!
-//! 有意识的取舍：**不处理多音字**。「重庆」按 `zhong` 而不是 `chong` 排。要判多音
-//! 得看词而不是字，得带词库、得分词，代价远超收益——文件名里的人名地名本来就没有
-//! 公认顺序，排得稳定一致比排得"对"更要紧。
+//! # 多音字只用在简拼上
+//!
+//! 「重庆」的简拼要同时认 `zq` 和 `cq`，但全拼只认主音 `zhongqing`。这不是偷懒，
+//! 是两种匹配的形状不同：每个汉字**恰好**贡献一个首字母，所以简拼是一串定长的
+//! "每位多候选"，逐位取交集就能匹配，不必回溯；全拼一个字贡献的字母数随读音变
+//! （`zhong` 五个、`chong` 五个、`tong` 四个），带多音就成了组合搜索。TC 也是
+//! 只做简拼、不做全拼，同一个道理。
+//!
+//! 排序仍只取主音——排序要的是稳定一致，一个字有两个位置反而没法排。
+//!
+//! 多音字表收得很全，冷僻读音也在里头（「件」除了 jiàn 还有个 miàn），所以简拼会比
+//! 常识稍宽，`mgl` 也能命中「文件管理」。宁可宽一点多命中，也好过按"常用读音"裁剪
+//! 之后漏掉真正要找的那个——搜索里漏比多更难受，多打一个字母就能收敛。
 
 use std::borrow::Cow;
 use std::sync::OnceLock;
@@ -26,7 +36,32 @@ pub trait Collator: Send + Sync {
     ///
     /// 不归自己管时**必须原样返回 `false` 且不碰 `out`**——注册表要靠这个往下一个
     /// collator 试。展开结果应当全小写 ASCII，比较和搜索都指望这一点。
+    ///
+    /// 一个字符有多个读音时给主音：这条路上的结果要用来排序，得稳定。
     fn expand(&self, c: char, out: &mut String) -> bool;
+
+    /// `c` 的简拼候选（多音字不止一个），去重后追加到 `out`。
+    ///
+    /// 默认取 [`expand`](Self::expand) 的首字符——没有多音问题的语言不必重写。
+    fn initials(&self, c: char, out: &mut Vec<char>) -> bool {
+        let mut buf = String::new();
+        if !self.expand(c, &mut buf) {
+            return false;
+        }
+        match buf.chars().next() {
+            Some(f) => {
+                push_unique(out, f);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+fn push_unique(v: &mut Vec<char>, c: char) {
+    if !v.contains(&c) {
+        v.push(c);
+    }
 }
 
 /// 汉字 → 无声调拼音。
@@ -46,6 +81,19 @@ impl Collator for PinyinCollator {
             }
             None => false,
         }
+    }
+
+    fn initials(&self, c: char, out: &mut Vec<char>) -> bool {
+        use pinyin::ToPinyinMulti;
+        let Some(multi) = c.to_pinyin_multi() else {
+            return false;
+        };
+        for i in 0..multi.count() {
+            if let Some(f) = multi.get(i).plain().chars().next() {
+                push_unique(out, f);
+            }
+        }
+        true
     }
 }
 
@@ -75,7 +123,7 @@ impl Collation {
         self.list.iter().map(|c| c.id())
     }
 
-    /// 排序 / 搜索用的键：非拉丁字符换成拉丁串，其余原样。
+    /// 排序 / 全拼搜索用的键：非拉丁字符换成拉丁串（多音取主音），其余原样。
     ///
     /// 纯 ASCII 的名字（绝大多数）直接借出去，一个字节都不分配——这条捷径是有意义的，
     /// 排一个十万条目的目录要取十万次键。
@@ -105,27 +153,27 @@ impl Collation {
         }
     }
 
-    /// 首字母串：`文件管理v2` → `wjglv2`。名字里没有任何可展开的字符时返回 `None`。
-    pub fn initials(&self, name: &str) -> Option<String> {
+    /// 简拼候选：名字每个字符一格，格里是它所有读音的首字母。
+    ///
+    /// `文件管理` → `[[w], [j], [g], [l]]`，`重庆` → `[[z, c, t], [q]]`，
+    /// ASCII 字符那格就是它自己（小写）。名字里没有任何可展开的字符时返回 `None`。
+    pub fn initial_candidates(&self, name: &str) -> Option<Vec<Vec<char>>> {
         if name.is_ascii() || self.list.is_empty() {
             return None;
         }
-        let mut out = String::new();
-        let mut buf = String::new();
+        let mut out: Vec<Vec<char>> = Vec::with_capacity(name.chars().count());
         let mut touched = false;
         for c in name.chars() {
             if c.is_ascii() {
-                out.push(c.to_ascii_lowercase());
+                out.push(vec![c.to_ascii_lowercase()]);
                 continue;
             }
-            buf.clear();
-            if self.expand(c, &mut buf) {
-                if let Some(f) = buf.chars().next() {
-                    out.push(f);
-                    touched = true;
-                }
+            let mut cand = Vec::new();
+            if self.initials_of(c, &mut cand) {
+                touched = true;
+                out.push(cand);
             } else {
-                out.push(c);
+                out.push(vec![c]);
             }
         }
         touched.then_some(out)
@@ -133,6 +181,10 @@ impl Collation {
 
     fn expand(&self, c: char, out: &mut String) -> bool {
         self.list.iter().any(|col| col.expand(c, out))
+    }
+
+    fn initials_of(&self, c: char, out: &mut Vec<char>) -> bool {
+        self.list.iter().any(|col| col.initials(c, out))
     }
 }
 
@@ -148,36 +200,112 @@ pub fn collation() -> &'static Collation {
     C.get_or_init(Collation::builtin)
 }
 
-/// 快速搜索的匹配规则：三条路任意一条命中就算匹配。
+/// 快速搜索认哪几种写法。默认是 TC 的行为：只从开头匹配，简拼与全拼都认。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MatchOpts {
+    /// 名字的任意位置都算命中，而不是只看开头。
+    ///
+    /// 默认关：开着会"多"命中，目录里有 `sub` 和 `b.txt` 时打 `b` 会先停在 `sub` 上。
+    pub anywhere: bool,
+    /// 简拼：`wjgl` 命中「文件管理」。多音字的每个读音都认。
+    pub initials: bool,
+    /// 全拼：`wenjian` 命中「文件」。只认主音。
+    pub full: bool,
+}
+
+impl Default for MatchOpts {
+    fn default() -> Self {
+        Self {
+            anywhere: false,
+            initials: true,
+            full: true,
+        }
+    }
+}
+
+impl MatchOpts {
+    /// 只按字面从开头匹配，拼音一概不认。
+    pub fn literal() -> Self {
+        Self {
+            anywhere: false,
+            initials: false,
+            full: false,
+        }
+    }
+}
+
+/// 快速搜索的匹配规则：几条路任意一条命中就算匹配。
 ///
-/// 1. 名字本身包含 `query`（不分大小写，**任意位置**而非只看开头）
-/// 2. 全拼包含：`wenjian` 命中「文件」
-/// 3. 首字母包含：`wj` 命中「文件」
+/// 1. 名字本身（不分大小写）
+/// 2. 全拼：`wenjian` 命中「文件」
+/// 3. 简拼：`wj` 命中「文件」，多音字每个读音都认
+///
+/// 每条路各自受 `anywhere` 控制：关着就是从开头匹配，开着是任意位置。
 ///
 /// 查询里带了非 ASCII 字符时只走第 1 条——用户已经打出汉字了，再去比拼音只会
 /// 多出些莫名其妙的命中。
-pub fn name_matches(name: &str, query: &str) -> bool {
+pub fn name_matches(name: &str, query: &str, o: &MatchOpts) -> bool {
     if query.is_empty() {
         return true;
     }
     let q = query.to_lowercase();
-    if name.to_lowercase().contains(&q) {
+    if hit(&name.to_lowercase(), &q, o.anywhere) {
         return true;
     }
+    // 名字全是 ASCII 就没有拼音可言，查询带汉字则第 1 条已经判过了
     if !q.is_ascii() || name.is_ascii() {
         return false;
     }
     let col = collation();
-    if col.key(name).contains(&q) {
+    if o.full && hit(&col.key(name), &q, o.anywhere) {
         return true;
     }
-    col.initials(name)
-        .is_some_and(|ini| ini.contains(&q))
+    if o.initials {
+        if let Some(cands) = col.initial_candidates(name) {
+            return initials_hit(&cands, &q, o.anywhere);
+        }
+    }
+    false
+}
+
+fn hit(hay: &str, needle: &str, anywhere: bool) -> bool {
+    if anywhere {
+        hay.contains(needle)
+    } else {
+        hay.starts_with(needle)
+    }
+}
+
+/// 在"每位多候选"的简拼序列上找 `q`。
+///
+/// 每个汉字恰好占一格，所以长度是定的：拿 `q` 逐位跟候选集求交，全中就算命中，
+/// 不需要回溯。多音字体现为某一格里有好几个字母。
+fn initials_hit(cands: &[Vec<char>], q: &str, anywhere: bool) -> bool {
+    let qs: Vec<char> = q.chars().collect();
+    if qs.is_empty() || qs.len() > cands.len() {
+        return false;
+    }
+    let last = cands.len() - qs.len();
+    let starts = if anywhere { 0..=last } else { 0..=0 };
+    starts.into_iter().any(|s| {
+        qs.iter()
+            .enumerate()
+            .all(|(k, ch)| cands[s + k].contains(ch))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 任意位置 + 简拼 + 全拼全开，用来单独考察某一条路。
+    fn all() -> MatchOpts {
+        MatchOpts {
+            anywhere: true,
+            initials: true,
+            full: true,
+        }
+    }
 
     #[test]
     fn 汉字换成拼音_英文原样借出() {
@@ -202,16 +330,32 @@ mod tests {
     fn 空表等于关掉拼音() {
         let c = Collation::empty();
         assert_eq!(c.key("文件"), "文件");
-        assert_eq!(c.initials("文件"), None);
+        assert_eq!(c.initial_candidates("文件"), None);
     }
 
     #[test]
-    fn 首字母串() {
+    fn 简拼候选每字一格_多音字一格多个() {
         let c = Collation::builtin();
-        assert_eq!(c.initials("文件管理").as_deref(), Some("wjgl"));
-        assert_eq!(c.initials("文件管理v2").as_deref(), Some("wjglv2"));
-        // 全 ASCII 没有首字母可言
-        assert_eq!(c.initials("readme"), None);
+        let wjgl = c.initial_candidates("文件管理").unwrap();
+        assert_eq!(wjgl.len(), 4, "每个汉字恰好占一格");
+        for (格, 该有) in wjgl.iter().zip(['w', 'j', 'g', 'l']) {
+            assert!(格.contains(&该有), "{格:?} 里该有 {该有}");
+        }
+        // 断言用包含而不是相等：多音字表里带着冷僻读音（「件」除了 jiàn 还有个
+        // miàn），候选会比常识多出几个。宁可宽一点多命中，也好过漏掉正确的读音
+        assert!(wjgl[1].contains(&'m'), "冷僻读音也在：{:?}", wjgl[1]);
+        // 多音字：「重」的读音里既有 zhong 也有 chong
+        let cq = c.initial_candidates("重庆").unwrap();
+        assert!(cq[0].contains(&'z'), "主音 zhong：{:?}", cq[0]);
+        assert!(cq[0].contains(&'c'), "多音 chong：{:?}", cq[0]);
+        assert_eq!(cq[1], vec!['q']);
+        // ASCII 那格就是它自己
+        assert_eq!(
+            c.initial_candidates("文v2"),
+            Some(vec![vec!['w'], vec!['v'], vec!['2']])
+        );
+        // 全 ASCII 没有简拼可言
+        assert_eq!(c.initial_candidates("readme"), None);
     }
 
     #[test]
@@ -225,32 +369,86 @@ mod tests {
     }
 
     #[test]
-    fn 任意位置匹配_而不是只看开头() {
-        assert!(name_matches("my-report.txt", "report"), "中间也要命中");
-        assert!(name_matches("My-Report.txt", "report"), "不分大小写");
-        assert!(!name_matches("my-report.txt", "zzz"));
+    fn 默认只从开头匹配() {
+        let o = MatchOpts::default();
+        assert!(name_matches("report.txt", "rep", &o));
+        assert!(
+            !name_matches("my-report.txt", "report", &o),
+            "默认不认中间命中"
+        );
+        assert!(name_matches("My-Report.txt", "my-r", &o), "不分大小写");
         // 空查询谁都匹配
-        assert!(name_matches("anything", ""));
+        assert!(name_matches("anything", "", &o));
     }
 
     #[test]
-    fn 拼音搜索() {
-        assert!(name_matches("文件管理器", "wj"), "首字母");
-        assert!(name_matches("文件管理器", "wjgl"), "首字母连打");
-        assert!(name_matches("文件管理器", "wenjian"), "全拼");
-        assert!(name_matches("文件管理器", "jianguan"), "全拼中间段");
-        assert!(name_matches("文件管理器", "文件"), "汉字本身");
-        assert!(!name_matches("文件管理器", "abc"));
-        // 首字母不该乱命中：`gl` 在「文件管理」里是连着的，`lw` 不是
-        assert!(name_matches("文件管理", "gl"));
-        assert!(!name_matches("文件管理", "lw"));
+    fn 任意位置开关() {
+        let mut o = MatchOpts::default();
+        assert!(!name_matches("my-report.txt", "report", &o));
+        o.anywhere = true;
+        assert!(name_matches("my-report.txt", "report", &o));
+        // 拼音也跟着这个开关走
+        assert!(name_matches("2026年度报告.docx", "ndbg", &o), "中间段简拼");
+        o.anywhere = false;
+        assert!(
+            !name_matches("2026年度报告.docx", "ndbg", &o),
+            "只从开头时，简拼也得从头算"
+        );
+        assert!(
+            name_matches("2026年度报告.docx", "2026nd", &o),
+            "从头算：数字段也在序列里"
+        );
     }
 
     #[test]
-    fn 中英混排的名字() {
-        assert!(name_matches("2026年度报告v2.docx", "ndbg"), "中间段首字母");
-        assert!(name_matches("2026年度报告v2.docx", "2026"), "数字段");
-        assert!(name_matches("2026年度报告v2.docx", "baogao"), "全拼");
-        assert!(name_matches("2026年度报告v2.docx", "docx"), "扩展名");
+    fn 简拼与全拼各自可关() {
+        let mut o = all();
+        assert!(name_matches("文件管理器", "wj", &o));
+        assert!(name_matches("文件管理器", "wenjian", &o));
+
+        o.initials = false;
+        assert!(!name_matches("文件管理器", "wjgl", &o), "关了简拼");
+        assert!(name_matches("文件管理器", "wenjian", &o), "全拼还在");
+
+        o.initials = true;
+        o.full = false;
+        assert!(name_matches("文件管理器", "wjgl", &o), "简拼还在");
+        assert!(!name_matches("文件管理器", "wenjian", &o), "关了全拼");
+
+        // 两个都关就只剩字面匹配
+        let lit = MatchOpts::literal();
+        assert!(!name_matches("文件管理器", "wj", &lit));
+        assert!(name_matches("文件管理器", "文件", &lit), "汉字本身照样认");
+    }
+
+    #[test]
+    fn 多音字只在简拼上认() {
+        let o = all();
+        // 「重庆」主音 zhong：简拼 zq 和 cq 都该命中
+        assert!(name_matches("重庆.txt", "zq", &o), "主音简拼");
+        assert!(name_matches("重庆.txt", "cq", &o), "多音简拼");
+        // 全拼只认主音——这是有意的取舍，见模块头
+        assert!(name_matches("重庆.txt", "zhongqing", &o), "全拼主音");
+        assert!(
+            !name_matches("重庆.txt", "chongqing", &o),
+            "全拼不认多音，带上就成了组合搜索"
+        );
+    }
+
+    #[test]
+    fn 简拼要连着_不能跳字() {
+        let o = all();
+        // `gl` 在「文件管理」里是连着的两位，`lw` 不是
+        assert!(name_matches("文件管理", "gl", &o));
+        assert!(!name_matches("文件管理", "lw", &o));
+        // 查询比名字长，直接不可能
+        assert!(!name_matches("文件", "wjgl", &o));
+    }
+
+    #[test]
+    fn 打出汉字时不再比拼音() {
+        let o = all();
+        assert!(name_matches("文件管理器", "文件", &o));
+        assert!(!name_matches("文件管理器", "管文", &o), "汉字要按字面连着");
     }
 }

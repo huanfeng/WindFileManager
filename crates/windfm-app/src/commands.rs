@@ -251,11 +251,12 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
         Command::UnmarkAll => app.pane(pane).borrow_mut().sel.clear(),
         Command::QuickFilter => {
             // 再按一次退出（TC 的 Ctrl+S 也是开关）
+            let opts = app.config.borrow().match_opts();
             let mut p = app.pane(pane).borrow_mut();
             if p.filtering {
                 p.clear_quick_search();
             } else {
-                p.begin_filter();
+                p.begin_filter(&opts);
             }
             drop(p);
             app.update_status(pane);

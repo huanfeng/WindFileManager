@@ -63,9 +63,22 @@ pub use crate::hotdirs::HotDir;
 #[serde(default)]
 pub struct Config {
     pub selection_mode: SelectionMode,
-    /// 面板上直接打字：`true` 过滤列表（只留名字含输入的项，TC 的 QuickSearchAutoFilter），
-    /// `false` 跳到第一个以输入开头的项。Ctrl+S 可随时临时进入过滤。
+    /// 面板上直接打字：`true` 过滤列表（只留匹配的项，TC 的 QuickSearchAutoFilter），
+    /// `false` 跳到第一个匹配项。Ctrl+S 可随时临时进入过滤。
     pub quick_search_filter: bool,
+    /// 匹配名字的任意位置，而不是只看开头。
+    ///
+    /// 默认关，跟 TC 一致。开着会"多"命中：目录里有 `sub` 和 `b.txt` 时打 `b`
+    /// 会先停在 `sub` 上，因为 sub 里也有个 b。
+    pub quick_search_anywhere: bool,
+    /// 简拼匹配：`wjgl` 命中「文件管理」。多音字的每个读音都认（`cq` 能找到「重庆」）。
+    pub quick_search_initials: bool,
+    /// 全拼匹配：`wenjian` 命中「文件」。只认主音——理由见 `collate` 模块头。
+    pub quick_search_pinyin: bool,
+    /// 过滤模式下，再多打一个字会让列表空掉时拒绝这个字（TC 的行为）。
+    ///
+    /// 打空了再退回去要连按 Backspace，中间那几下全是白打的；不如根本不让它空。
+    pub quick_search_stop_empty: bool,
     pub show_hidden: bool,
     pub dirs_first: bool,
     pub confirm_delete: bool,
@@ -174,11 +187,26 @@ pub const ACCENT_PRESETS: [(&str, &str); 7] = [
     ("灰", "#6B7280"),
 ];
 
+impl Config {
+    /// 快速搜索认哪几种写法。界面上是四个独立开关，往下传就是这一个值。
+    pub fn match_opts(&self) -> crate::collate::MatchOpts {
+        crate::collate::MatchOpts {
+            anywhere: self.quick_search_anywhere,
+            initials: self.quick_search_initials,
+            full: self.quick_search_pinyin,
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
             selection_mode: SelectionMode::Tc,
             quick_search_filter: false,
+            quick_search_anywhere: false,
+            quick_search_initials: true,
+            quick_search_pinyin: true,
+            quick_search_stop_empty: true,
             show_hidden: false,
             dirs_first: true,
             confirm_delete: true,

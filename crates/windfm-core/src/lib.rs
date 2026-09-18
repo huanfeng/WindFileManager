@@ -25,7 +25,7 @@ pub fn stem_range(name: &str) -> Option<(usize, usize)> {
     Some((0, name[..dot].chars().count()))
 }
 
-pub use collate::{name_matches, Collation, Collator};
+pub use collate::{name_matches, Collation, Collator, MatchOpts};
 pub use command::Command;
 pub use config::{Config, SelectionMode, Tool};
 pub use hotdirs::{HotDir, HotNode};

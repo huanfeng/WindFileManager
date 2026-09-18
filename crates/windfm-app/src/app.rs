@@ -16,8 +16,8 @@ use windui::prelude::*;
 use windfm_core::config::{HotDirsConfig, KeymapConfig};
 use windfm_core::format::{grouped, human_duration, human_size};
 use windfm_core::{
-    name_matches, sort_entries, Command, Config, Entry, History, HotDir, Keymap, Selection,
-    Session, SortSpec,
+    name_matches, sort_entries, Command, Config, Entry, History, HotDir, Keymap, MatchOpts,
+    Selection, Session, SortSpec,
 };
 use windfm_ops::{Engine, JobEvent, JobId, JobKind, JobSpec};
 use windfm_shell::Drive;
@@ -156,11 +156,11 @@ impl PaneState {
     }
 
     /// 读目录 / 刷新后换上新列表；过滤开着就按当前词重新筛。
-    pub fn set_listing(&mut self, entries: Vec<Entry>) {
+    pub fn set_listing(&mut self, entries: Vec<Entry>, opts: &MatchOpts) {
         if self.filtering {
             self.all_entries = entries;
             // 新列表就是新列表：旧显示列表上算出的目录容量不往里带（与不过滤时刷新一致）
-            self.rebuild_visible_inner(false);
+            self.rebuild_visible_inner(false, opts);
         } else {
             self.entries = entries;
         }
@@ -182,13 +182,39 @@ impl PaneState {
     }
 
     /// 进入过滤态（Ctrl+S，或配置为"打字即过滤"时的第一个字符）。已在过滤则不动。
-    pub fn begin_filter(&mut self) {
+    pub fn begin_filter(&mut self, opts: &MatchOpts) {
         if self.filtering {
             return;
         }
         self.filtering = true;
         self.all_entries = std::mem::take(&mut self.entries);
-        self.rebuild_visible();
+        self.rebuild_visible(opts);
+    }
+
+    /// 过滤模式下往搜索词末尾添一个字符。
+    ///
+    /// `stop_empty` 开着且这个字符会让列表空掉时原样拒绝，返回 `false`——打空了再退
+    /// 回去要连按 Backspace，中间那几下全是白打的，不如根本不让它空（TC 的行为）。
+    /// 非过滤模式下没有"结果"可言，一律接受。
+    pub fn push_search(&mut self, c: char, opts: &MatchOpts, stop_empty: bool) -> bool {
+        if !self.filtering || !stop_empty {
+            self.quick_search.push(c);
+            return true;
+        }
+        let probe = {
+            let mut s = self.quick_search.clone();
+            s.push(c);
+            s
+        };
+        let any = self
+            .all_entries
+            .iter()
+            .any(|e| !e.is_parent() && name_matches(&e.name, &probe, opts));
+        if !any {
+            return false;
+        }
+        self.quick_search = probe;
+        true
     }
 
     /// 退出快速搜索 / 过滤：清词，恢复全量列表，光标尽量停在原条目上。
@@ -209,11 +235,11 @@ impl PaneState {
 
     /// 过滤态下按当前词重建显示列表（`..` 永远保留；不区分大小写的子串匹配）。
     /// 光标跟着原条目走，它被筛掉了就落到第一个匹配项。
-    pub fn rebuild_visible(&mut self) {
-        self.rebuild_visible_inner(true);
+    pub fn rebuild_visible(&mut self, opts: &MatchOpts) {
+        self.rebuild_visible_inner(true, opts);
     }
 
-    fn rebuild_visible_inner(&mut self, sync_sizes: bool) {
+    fn rebuild_visible_inner(&mut self, sync_sizes: bool, opts: &MatchOpts) {
         debug_assert!(self.filtering);
         let name = self.cursor_entry().map(|e| e.name.clone());
         if sync_sizes {
@@ -224,7 +250,7 @@ impl PaneState {
         self.entries = self
             .all_entries
             .iter()
-            .filter(|e| e.is_parent() || name_matches(&e.name, q))
+            .filter(|e| e.is_parent() || name_matches(&e.name, q, opts))
             .cloned()
             .collect();
         let first_match = self
@@ -444,6 +470,14 @@ mod quick_filter_tests {
     use super::*;
     use windfm_core::EntryKind;
 
+    /// 这些用例考察的是过滤机制本身，不是默认匹配策略，所以显式把三条路都打开——
+    /// 默认的 `MatchOpts` 只从开头匹配，"ot" 这类中间段会一个都筛不出来
+    const ANY: MatchOpts = MatchOpts {
+        anywhere: true,
+        initials: true,
+        full: true,
+    };
+
     fn file(name: &str) -> Entry {
         Entry {
             name: name.into(),
@@ -469,7 +503,7 @@ mod quick_filter_tests {
             file("Report.txt"),
             file("photo.jpg"),
             file("notes.md"),
-        ]);
+        ], &ANY);
         p
     }
 
@@ -478,29 +512,51 @@ mod quick_filter_tests {
         let mut p = pane();
         let mut all = p.entries.clone();
         all.push(file("年度报告.docx"));
-        p.set_listing(all);
+        p.set_listing(all, &ANY);
         p
+    }
+
+    #[test]
+    fn 过滤时会筛空的那个字不收() {
+        let mut p = pane();
+        p.begin_filter(&ANY);
+        assert!(p.push_search('d', &ANY, true));
+        p.rebuild_visible(&ANY);
+        assert!(p.entries.len() > 1, "d 还能筛出东西");
+
+        // 再打下去就一个都不剩了：原样挡回去，词不动、列表不动
+        assert!(!p.push_search('z', &ANY, true), "会筛空，该拒绝");
+        assert_eq!(p.quick_search, "d", "被拒的字不该留在词里");
+
+        // 关掉这个行为就照单全收，列表空掉也认
+        assert!(p.push_search('z', &ANY, false));
+        assert_eq!(p.quick_search, "dz");
+
+        // 非过滤模式（打字只是跳光标）没有"结果为空"可言，一律收下
+        let mut q = pane();
+        assert!(q.push_search('z', &ANY, true));
+        assert_eq!(q.quick_search, "z");
     }
 
     #[test]
     fn 过滤认拼音首字母与全拼() {
         let mut p = pane_cn();
-        p.begin_filter();
+        p.begin_filter(&ANY);
 
         p.quick_search.push_str("ndbg");
-        p.rebuild_visible();
+        p.rebuild_visible(&ANY);
         let names: Vec<_> = p.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["..", "年度报告.docx"], "首字母");
 
         p.quick_search.clear();
         p.quick_search.push_str("baogao");
-        p.rebuild_visible();
+        p.rebuild_visible(&ANY);
         let names: Vec<_> = p.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["..", "年度报告.docx"], "全拼，且不限于开头");
 
         p.quick_search.clear();
         p.quick_search.push_str("报告");
-        p.rebuild_visible();
+        p.rebuild_visible(&ANY);
         let names: Vec<_> = p.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["..", "年度报告.docx"], "直接打汉字");
     }
@@ -509,9 +565,9 @@ mod quick_filter_tests {
     fn 过滤只留含词的项_保留上级_退出恢复全量() {
         let mut p = pane();
         p.sel.cursor = 3; // photo.jpg
-        p.begin_filter();
+        p.begin_filter(&ANY);
         p.quick_search.push_str("ot");
-        p.rebuild_visible();
+        p.rebuild_visible(&ANY);
         let names: Vec<&str> = p.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["..", "photo.jpg", "notes.md"]);
         assert_eq!(
@@ -520,7 +576,7 @@ mod quick_filter_tests {
             "光标跟着原条目"
         );
         p.quick_search.push('e');
-        p.rebuild_visible();
+        p.rebuild_visible(&ANY);
         assert_eq!(p.entries.len(), 2);
         assert_eq!(
             p.cursor_entry().unwrap().name,
@@ -537,19 +593,19 @@ mod quick_filter_tests {
     #[test]
     fn 刷新时过滤保持_目录容量不丢() {
         let mut p = pane();
-        p.begin_filter();
+        p.begin_filter(&ANY);
         p.quick_search.push('d');
-        p.rebuild_visible();
+        p.rebuild_visible(&ANY);
         p.entries
             .iter_mut()
             .find(|e| e.name == "Docs")
             .unwrap()
             .size = Some(42);
-        p.set_listing(vec![Entry::parent(), dir("Docs"), file("new.doc")]);
+        p.set_listing(vec![Entry::parent(), dir("Docs"), file("new.doc")], &ANY);
         let names: Vec<&str> = p.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["..", "Docs", "new.doc"]);
         p.quick_search.clear();
-        p.rebuild_visible();
+        p.rebuild_visible(&ANY);
         assert_eq!(
             p.entries.iter().find(|e| e.name == "Docs").unwrap().size,
             None,
@@ -561,7 +617,7 @@ mod quick_filter_tests {
             .unwrap()
             .size = Some(7);
         p.quick_search.push('d');
-        p.rebuild_visible();
+        p.rebuild_visible(&ANY);
         assert_eq!(
             p.entries.iter().find(|e| e.name == "Docs").unwrap().size,
             Some(7)
@@ -1731,6 +1787,7 @@ impl AppCtx {
             (p.path.clone(), p.sort)
         };
         let show_hidden = self.show_hidden.get();
+        let opts = self.config.borrow().match_opts();
         let result = self.vfs.list(&path, show_hidden).map(|mut v| {
             if path.parent().is_some() {
                 v.push(Entry::parent());
@@ -1742,7 +1799,7 @@ impl AppCtx {
             let mut p = self.pane(idx).borrow_mut();
             match result {
                 Ok(entries) => {
-                    p.set_listing(entries);
+                    p.set_listing(entries, &opts);
                     p.error = None;
                     p.volume = windfm_shell::drives::volume_space(&path);
                 }
@@ -1764,6 +1821,7 @@ impl AppCtx {
                 result,
                 volume,
             } => {
+                let opts = self.config.borrow().match_opts();
                 {
                     let mut p = self.pane(pane).borrow_mut();
                     if gen != p.gen {
@@ -1780,7 +1838,7 @@ impl AppCtx {
                             if changed {
                                 p.clear_quick_search();
                             }
-                            p.set_listing(entries);
+                            p.set_listing(entries, &opts);
                             let pending = p.pending_cursor.take();
                             p.retain_marks();
                             match pending {

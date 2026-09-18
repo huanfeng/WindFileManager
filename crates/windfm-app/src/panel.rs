@@ -748,7 +748,8 @@ impl Body {
     /// （不区分大小写），找不到再从头找。
     fn quick_jump(&mut self, ctx: &mut EventCtx) {
         if self.app.pane(self.pane).borrow().filtering {
-            self.app.pane(self.pane).borrow_mut().rebuild_visible();
+            let opts = self.app.config.borrow().match_opts();
+            self.app.pane(self.pane).borrow_mut().rebuild_visible(&opts);
             self.app.update_status(self.pane);
             self.scroll_to_cursor(ctx);
             // 行数变了，正文高度要重算
@@ -756,6 +757,7 @@ impl Body {
             ctx.mark_dirty();
             return;
         }
+        let opts = self.app.config.borrow().match_opts();
         let hit = {
             let p = self.app.pane(self.pane).borrow();
             let q = &p.quick_search;
@@ -768,7 +770,7 @@ impl Body {
                 let start = p.sel.cursor;
                 (0..n)
                     .map(|k| (start + k) % n)
-                    .find(|&i| name_matches(&p.entries[i].name, q))
+                    .find(|&i| name_matches(&p.entries[i].name, q, &opts))
             }
         };
         if let Some(i) = hit {
@@ -1329,12 +1331,23 @@ impl Body {
         // 快速搜索：裸字符累积
         if let Key::Char(c) = ev.key {
             if plain && !c.is_control() {
+                let (opts, auto_filter, stop_empty) = {
+                    let cfg = self.app.config.borrow();
+                    (
+                        cfg.match_opts(),
+                        cfg.quick_search_filter,
+                        cfg.quick_search_stop_empty,
+                    )
+                };
                 {
                     let mut p = self.app.pane(self.pane).borrow_mut();
-                    if self.app.config.borrow().quick_search_filter {
-                        p.begin_filter();
+                    if auto_filter {
+                        p.begin_filter(&opts);
                     }
-                    p.quick_search.push(c);
+                    if !p.push_search(c, &opts, stop_empty) {
+                        // 这个字会把列表筛空：原样不收，词、列表、光标都不动
+                        return true;
+                    }
                 }
                 self.quick_jump(ctx);
                 return true;
@@ -2176,9 +2189,10 @@ mod key_tests {
     fn 打字快速搜索_跳到匹配_esc清除_backspace无词时回上级() {
         let mut fx = fixture("quick");
         fx.press(Key::Char('b'));
-        // 目录是 [.., sub, a.txt, b.txt]。匹配是**任意位置**的，从光标（`..`）往下
-        // 第一个含 b 的是 `sub`，不是 `b.txt`——只认开头的老行为会跳过 sub
-        assert_eq!(fx.cursor(), "sub");
+        // 目录是 [.., sub, a.txt, b.txt]。默认只从名字开头匹配，所以落在 b.txt 上；
+        // 打开「任意位置」后同样一下会先停在 `sub`（它里头也有个 b）——那条路子由
+        // core 的 `name_matches` 用例覆盖
+        assert_eq!(fx.cursor(), "b.txt");
         assert_eq!(fx.app.pane(0).borrow().quick_search, "b");
         fx.press(Key::Backspace);
         assert_eq!(
