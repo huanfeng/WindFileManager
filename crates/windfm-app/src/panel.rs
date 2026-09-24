@@ -622,6 +622,8 @@ pub struct Body {
     right: Option<RightDrag>,
     /// 资源管理器模式：右键按下后等松开再弹菜单。
     explorer_menu_pending: bool,
+    /// 刚被键位表消费掉的那个键随后会补来的字符（见 [`trailing_char`]），来了就吞掉。
+    swallow_char: Option<char>,
     /// 橡皮筋框选：空白处左键按下的起点（窗口坐标）与当前点。
     rubber: Option<RubberBand>,
 }
@@ -647,6 +649,7 @@ impl Body {
             hover: None,
             right: None,
             explorer_menu_pending: false,
+            swallow_char: None,
             rubber: None,
         }
     }
@@ -1325,6 +1328,13 @@ impl Body {
             return false;
         }
         let plain = !ev.ctrl && !ev.alt && !ev.meta;
+        // 键位表刚把 Space 这类键当命令用掉：系统随后补来的那个字符不是"打字"，吞掉。
+        // 只认紧挨着的下一条——任何别的键事件都让这笔账作废。
+        match (ev.key, self.swallow_char.take()) {
+            // 中文输入法的全角标点状态下，Space 补来的是全角空格
+            (Key::Char(c), Some(w)) if c == w || (w == ' ' && c == '\u{3000}') => return true,
+            _ => {}
+        }
         // 快速搜索：裸字符累积
         if let Key::Char(c) = ev.key {
             if plain && !c.is_control() {
@@ -1441,7 +1451,7 @@ impl Body {
             return false;
         };
         let cmd = self.app.keymap.borrow().lookup(&chord);
-        match cmd {
+        let used = match cmd {
             Some(cmd) => commands::dispatch(&self.app, ctx, cmd, self.pane),
             None => {
                 let tool = self
@@ -1458,7 +1468,30 @@ impl Body {
                     None => false,
                 }
             }
+        };
+        if used && !ev.alt {
+            self.swallow_char = trailing_char(ev.key);
         }
+        used
+    }
+}
+
+/// 这个键按下后，系统还会**另外**补一条什么字符（Windows 的 `TranslateMessage`
+/// 把 WM_KEYDOWN 翻成 WM_CHAR，windui 把它当 `Key::Char` 再发一遍）。
+///
+/// 键位表把这类键当命令用掉时，那条字符不能再流进快速搜索：Space 标记并算容量之后
+/// 紧跟的 `' '` 曾被当成搜索词——目录里有带空格的名字时，光标就跳去第一个匹配项
+/// （打字即过滤的模式下更是把列表筛成只剩带空格的名字）。第二次再按，搜索词变成两个
+/// 空格匹配不上，于是只有"第一次"出事。Enter / Backspace 补来的是控制字符，windui
+/// 已经滤掉，不必列。
+fn trailing_char(key: Key) -> Option<char> {
+    match key {
+        Key::Space => Some(' '),
+        Key::NumpadAdd => Some('+'),
+        Key::NumpadSubtract => Some('-'),
+        Key::NumpadMultiply => Some('*'),
+        Key::NumpadDivide => Some('/'),
+        _ => None,
     }
 }
 
@@ -2101,6 +2134,54 @@ mod key_tests {
                 let _ = std::fs::remove_dir_all(root);
             }
         }
+    }
+
+    /// Space 标记并算容量后，系统补来的 `' '` 不能流进快速搜索。
+    ///
+    /// 曾经的现象：一个目录里**第一次**按 Space 算容量，光标跳到别处——那个空格成了
+    /// 搜索词，跳到第一个名字带空格的项上；打字即过滤的模式下更是把列表筛了一遍。
+    /// 第二次按时搜索词变成两个空格、匹配不上，所以"再按就好了"。
+    #[test]
+    fn 空格算容量后_补来的空格字符不进快速搜索() {
+        for filter in [false, true] {
+            let mut fx = fixture(&format!("space-char-{filter}"));
+            std::fs::create_dir(fx.dir.join("with space")).unwrap();
+            fx.app.load_initial(0); // 同步重读，让它进列表
+            fx.app.config.borrow_mut().quick_search_filter = filter;
+            fx.press(Key::Down);
+            let before = fx.cursor();
+            assert_eq!(before, "sub");
+            // 真机上的顺序：WM_KEYDOWN(Space) → WM_CHAR(' ')
+            fx.press(Key::Space);
+            fx.press(Key::Char(' '));
+            // 全角标点状态下补来的是全角空格，同样要吞
+            fx.press(Key::Space);
+            fx.press(Key::Char('\u{3000}'));
+            fx.press(Key::Space);
+            let p = fx.app.pane(0).borrow();
+            assert!(p.sel.is_marked("sub"), "Space 本身照常标记");
+            assert_eq!(
+                p.cursor_entry().map(|e| e.name.as_str()),
+                Some("sub"),
+                "filter={filter}：光标不该跳走"
+            );
+            assert!(
+                p.quick_search.is_empty(),
+                "filter={filter}：没打字就不该有搜索词"
+            );
+            assert!(!p.filtering, "filter={filter}：也不该进入过滤态");
+        }
+    }
+
+    /// 只吞**紧挨着**的那一个：之后正常打的空格（名字里本来就有空格）照常收。
+    #[test]
+    fn 只吞紧随命令键的那个字符() {
+        let mut fx = fixture("space-char-once");
+        fx.press(Key::Space);
+        fx.press(Key::Char(' '));
+        fx.press(Key::Char('a'));
+        fx.press(Key::Char(' '));
+        assert_eq!(fx.app.pane(0).borrow().quick_search, "a ");
     }
 
     #[test]
