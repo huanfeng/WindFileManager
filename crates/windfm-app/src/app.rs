@@ -751,6 +751,12 @@ pub enum PendingUi {
         pos: Point,
         background: bool,
     },
+    /// 弹系统菜单（WindFM 菜单里的「系统菜单…」）。
+    ShellMenu {
+        pane: usize,
+        pos: Point,
+        background: bool,
+    },
 }
 
 /// 正在进行的面板内拖放。由按下的那个面板正文持有指针捕获并更新；两个面板绘制时

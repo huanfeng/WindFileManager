@@ -564,6 +564,7 @@ fn page_body(app: &Rc<AppCtx>, id: usize) -> Element {
                     "右键菜单",
                     Element::segmented(vec!["系统菜单", "WindFM 菜单"], s.ctx_menu),
                 ),
+                note("这里选的是默认弹哪种；按住 Ctrl 再右键弹另一种，两种菜单里也都有一项通往对方。"),
                 row(
                     "右键按住阈值",
                     Element::text_input(s.right_delay, "毫秒，TC 模式下超过它弹菜单而不是标记"),

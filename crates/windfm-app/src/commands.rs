@@ -861,8 +861,14 @@ const X_CALC: u32 = 3;
 const X_NEW_FILE: u32 = 4;
 const X_WINDFM_MENU: u32 = 9;
 
-/// 右键 / 菜单键：按配置弹系统原生菜单或 WindFM 自己的菜单。
+/// 右键 / 菜单键：按配置弹系统原生菜单或 WindFM 自己的菜单；**按住 Ctrl 换成另一种**。
 /// `background` = 点在空白处（目录级菜单）。
+///
+/// 两种菜单各有所长，只让选一种的话总有一边的东西够不着：系统菜单有"打开方式"、
+/// "发送到"和第三方扩展，WindFM 菜单有自己的命令与快捷键提示。所以两边都能到：
+/// 配置决定默认弹哪种，Ctrl+右键弹另一种，各自的菜单里也都有一项通往对方。
+/// 选 Ctrl 而不是 Shift：Shift+右键是资源管理器的"扩展菜单"（在此处打开 PowerShell、
+/// 复制为路径…），系统菜单那边要原样留着它。
 pub fn open_context_menu(
     app: &Rc<AppCtx>,
     ctx: &mut EventCtx,
@@ -870,15 +876,41 @@ pub fn open_context_menu(
     pos: Point,
     background: bool,
 ) {
-    let dir = app.pane(pane).borrow().path.clone();
-    let use_shell = app
-        .config
+    if prefers_shell_menu(app) != windfm_shell::ctrl_held() && shell_menu_available(app, pane) {
+        shell_menu(app, ctx, pane, pos, background);
+    } else {
+        windfm_menu(app, ctx, pane, pos, background);
+    }
+}
+
+/// 配置里默认弹的是不是系统菜单。
+fn prefers_shell_menu(app: &Rc<AppCtx>) -> bool {
+    app.config
         .borrow()
         .context_menu
         .eq_ignore_ascii_case("shell")
-        && windfm_vfs::split_archive_path(&dir).is_none();
-    let hwnd = windui::platform::native_window_handle();
-    let (Some(hwnd), true) = (hwnd, use_shell) else {
+}
+
+/// 这一栏此刻弹得出系统菜单吗：压缩包里的条目 Shell 不认识，非 Windows 平台没有。
+fn shell_menu_available(app: &Rc<AppCtx>, pane: usize) -> bool {
+    cfg!(windows)
+        && windui::platform::native_window_handle().is_some()
+        && windfm_vfs::split_archive_path(&app.pane(pane).borrow().path).is_none()
+}
+
+/// 右键菜单里"换另一种菜单"那一项的快捷提示：只有当它确实是 Ctrl+右键的那一种时才标。
+fn other_menu_hint(app: &Rc<AppCtx>, other_is_shell: bool) -> &'static str {
+    if prefers_shell_menu(app) != other_is_shell {
+        "Ctrl+右键"
+    } else {
+        "右键"
+    }
+}
+
+/// 系统原生菜单。弹不出来时退回 WindFM 菜单。
+fn shell_menu(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize, pos: Point, background: bool) {
+    let dir = app.pane(pane).borrow().path.clone();
+    let Some(hwnd) = windui::platform::native_window_handle() else {
         windfm_menu(app, ctx, pane, pos, background);
         return;
     };
@@ -904,7 +936,10 @@ pub fn open_context_menu(
             extra.push((X_CALC, "计算容量\tSpace".into()));
         }
     }
-    extra.push((X_WINDFM_MENU, "WindFM 菜单…".into()));
+    extra.push((
+        X_WINDFM_MENU,
+        format!("WindFM 菜单…\t{}", other_menu_hint(app, false)),
+    ));
     let app2 = app.clone();
     // 弹菜单自带消息泵、阻塞到关闭，必须排到本次事件分发返回之后
     ctx.defer_blocking(move || {
@@ -937,13 +972,33 @@ pub fn open_context_menu(
     });
 }
 
-/// WindFM 自己的菜单。
+/// WindFM 自己的菜单，末尾挂一项通往系统菜单（弹得出来时）。
 fn windfm_menu(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize, pos: Point, background: bool) {
-    let items = if background {
+    let mut items = if background {
         background_menu_items(app, pane)
     } else {
         context_menu_items(app, pane)
     };
+    if shell_menu_available(app, pane) {
+        let app2 = app.clone();
+        items.push(MenuItem::separator());
+        items.push(
+            MenuItem::run(
+                "系统菜单…",
+                move |ctx| {
+                    // 这里还在 WindFM 菜单的回调里；系统菜单自带消息泵，排到下一帧再弹
+                    app2.pending_ui.borrow_mut().push(PendingUi::ShellMenu {
+                        pane,
+                        pos,
+                        background,
+                    });
+                    ctx.mark_dirty_all();
+                },
+                false,
+            )
+            .shortcut(other_menu_hint(app, true).to_string()),
+        );
+    }
     ctx.show_context_menu(pos, items);
 }
 
@@ -976,6 +1031,11 @@ pub fn run_pending(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
                 pos,
                 background,
             } => windfm_menu(app, ctx, pane, pos, background),
+            PendingUi::ShellMenu {
+                pane,
+                pos,
+                background,
+            } => shell_menu(app, ctx, pane, pos, background),
         }
     }
 }

@@ -47,12 +47,33 @@ pub fn init_thread_com() {
 pub fn shift_held() -> bool {
     #[cfg(windows)]
     {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
-        // 最高位 = 当前按下
-        (unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) } as u16 & 0x8000) != 0
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT;
+        key_held(VK_SHIFT.0)
     }
     #[cfg(not(windows))]
     {
         false
     }
+}
+
+/// 此刻 Ctrl 是否按着。右键菜单据此在系统菜单与 WindFM 菜单之间换一种：
+/// 菜单可能在按下时、松开时或长按到点时弹出，不是每条路都带着那次指针事件的修饰键，
+/// 统一在弹的那一刻问。
+pub fn ctrl_held() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL;
+        key_held(VK_CONTROL.0)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(windows)]
+fn key_held(vk: u16) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    // 最高位 = 当前按下
+    (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0
 }
