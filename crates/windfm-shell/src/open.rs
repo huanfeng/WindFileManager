@@ -3,6 +3,17 @@
 use std::path::Path;
 use std::process::Command;
 
+/// 被启动程序应当获得的工作目录。
+///
+/// 不给的话子进程继承的是**我们自己的**工作目录（通常是 windfm.exe 所在处），
+/// 于是那些"在 exe 旁边找配置、往 exe 旁边写日志"的绿色软件会读错、写错地方。
+/// 资源管理器双击一个 exe 时给的是它所在的文件夹，这里照同一条规矩：
+/// 目录本身用它自己，文件用它的父目录。
+fn launch_dir(path: &Path) -> Option<&Path> {
+    let dir = if path.is_dir() { path } else { path.parent()? };
+    dir.is_dir().then_some(dir)
+}
+
 /// 用系统默认程序打开文件或目录。
 pub fn open_default(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
@@ -12,13 +23,17 @@ pub fn open_default(path: &Path) -> Result<(), String> {
         use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
         let file = wide(path.as_os_str());
         let verb = wide_str("open");
+        // lpDirectory 必须显式给，见 `launch_dir`。空 Vec 时传 null（而不是指向空串）：
+        // ShellExecute 对空串的处理没有保证，null 才是"照旧"的正式写法。
+        let dir = launch_dir(path).map(|d| wide(d.as_os_str()));
+        let dir_ptr = dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr()));
         let r = unsafe {
             ShellExecuteW(
                 None,
                 PCWSTR(verb.as_ptr()),
                 PCWSTR(file.as_ptr()),
                 PCWSTR::null(),
-                PCWSTR::null(),
+                dir_ptr,
                 SW_SHOWNORMAL,
             )
         };
@@ -31,19 +46,21 @@ pub fn open_default(path: &Path) -> Result<(), String> {
     }
     #[cfg(target_os = "macos")]
     {
-        Command::new("open")
-            .arg(path)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        let mut cmd = Command::new("open");
+        cmd.arg(path);
+        if let Some(d) = launch_dir(path) {
+            cmd.current_dir(d);
+        }
+        cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        Command::new("xdg-open")
-            .arg(path)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(path);
+        if let Some(d) = launch_dir(path) {
+            cmd.current_dir(d);
+        }
+        cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
     }
 }
 
@@ -186,6 +203,26 @@ fn wide_str(s: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 被启动的程序必须拿到**它自己那个目录**做工作目录。
+    ///
+    /// 不给的话它继承的是 windfm.exe 所在处，于是绿色软件会去我们的安装目录
+    /// 读配置、写日志。这一条以前就是靠"没人注意"撑着的：ShellExecute 照样返回
+    /// 成功，错只出现在别人的程序里。
+    #[test]
+    fn 启动目录取所在文件夹() {
+        let dir = std::env::temp_dir().join("windfm-launch-dir");
+        let file = dir.join("app.exe");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&file, b"").unwrap();
+
+        assert_eq!(launch_dir(&file), Some(dir.as_path()), "文件 → 它的父目录");
+        assert_eq!(launch_dir(&dir), Some(dir.as_path()), "目录 → 它自己");
+        // 父目录不存在（盘符根、已被删掉的路径）时不硬塞一个假目录进去
+        assert_eq!(launch_dir(Path::new("no-such-relative-file")), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn 参数拆分保留引号段() {
