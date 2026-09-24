@@ -152,7 +152,7 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
         Command::TabClose => {
             if app.tab_count(pane) <= 1 {
                 ctx.toast("只剩一个标签了");
-            } else if app.pane(pane).borrow().locked {
+            } else if app.pane(pane).borrow().lock.is_locked() {
                 ctx.toast("标签已锁定，先解锁再关闭");
             } else {
                 app.close_tab(pane);
@@ -161,6 +161,7 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
         Command::TabNext => app.next_tab(pane, 1),
         Command::TabPrev => app.next_tab(pane, -1),
         Command::TabDuplicate => app.duplicate_tab(pane),
+        Command::TabSettings => crate::ui::open_tab_settings(app, ctx, pane),
         Command::TabLock => {
             let on = app.toggle_tab_lock(pane);
             ctx.toast(if on {
@@ -1756,6 +1757,25 @@ fn hot_items(app: &Rc<AppCtx>, pane: usize, nodes: Vec<windfm_core::HotNode>) ->
         .collect()
 }
 
+/// 视图模式 → 切到它的命令。**全应用只此一张表**：菜单的单选勾、右键的视图子菜单、
+/// 工具栏的分段控件都从这里取，加一种视图时不会漏改其中一处。
+///
+/// 反向（命令 → 模式）由 [`view_of_command`] 按 `ViewMode::ALL` 反查，不另立表。
+pub fn view_command(v: crate::view::ViewMode) -> Command {
+    match v {
+        crate::view::ViewMode::Details => Command::ViewDetails,
+        crate::view::ViewMode::List => Command::ViewList,
+        crate::view::ViewMode::Icons => Command::ViewIcons,
+    }
+}
+
+/// [`view_command`] 的反向查找；不是视图命令就返回 None。
+pub fn view_of_command(cmd: Command) -> Option<crate::view::ViewMode> {
+    crate::view::ViewMode::ALL
+        .into_iter()
+        .find(|v| view_command(*v) == cmd)
+}
+
 fn set_view(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize, mode: crate::view::ViewMode) {
     app.set_view(pane, mode);
     // 内容高度变了，滚动条量程跟着变——只 mark_dirty 的话列表会用旧量程画一帧
@@ -1880,28 +1900,25 @@ fn view_submenu(app: &Rc<AppCtx>, pane: usize) -> MenuItem {
     use crate::view::ViewMode;
     let cur = app.pane(pane).borrow().view;
     let km = app.keymap.borrow();
-    let items: Vec<MenuItem> = [
-        (ViewMode::Details, Command::ViewDetails),
-        (ViewMode::List, Command::ViewList),
-        (ViewMode::Icons, Command::ViewIcons),
-    ]
-    .into_iter()
-    .map(|(mode, cmd)| {
-        let app2 = app.clone();
-        // run 的第三个参数就是勾选态（当前模式打勾）
-        let mut mi = MenuItem::run(
-            mode.label(),
-            move |ctx| {
-                dispatch(&app2, ctx, cmd, pane);
-            },
-            mode == cur,
-        );
-        if let Some(k) = km.chords_of(cmd).first() {
-            mi = mi.shortcut(k.clone());
-        }
-        mi
-    })
-    .collect();
+    let items: Vec<MenuItem> = ViewMode::ALL
+        .into_iter()
+        .map(|mode| {
+            let cmd = view_command(mode);
+            let app2 = app.clone();
+            // run 的第三个参数就是勾选态（当前模式打勾）
+            let mut mi = MenuItem::run(
+                mode.label(),
+                move |ctx| {
+                    dispatch(&app2, ctx, cmd, pane);
+                },
+                mode == cur,
+            );
+            if let Some(k) = km.chords_of(cmd).first() {
+                mi = mi.shortcut(k.clone());
+            }
+            mi
+        })
+        .collect();
     MenuItem::submenu("视图", items)
 }
 

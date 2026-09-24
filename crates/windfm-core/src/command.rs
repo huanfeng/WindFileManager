@@ -64,6 +64,7 @@ commands! {
     TabPrev = "tab.prev", "上一个标签", tc = "cm_SwitchToPreviousTab";
     TabDuplicate = "tab.duplicate", "复制标签";
     TabLock = "tab.lock", "锁定 / 解锁标签", tc = "cm_ToggleLockCurrentTab";
+    TabSettings = "tab.settings", "重命名 / 锁定标签…";
     TabCloseOthers = "tab.close_others", "关闭其他标签", tc = "cm_CloseAllTabs";
     TabReopen = "tab.reopen", "重新打开关闭的标签";
     SplitEven = "layout.split_even", "双栏五五分", tc = "cm_50Percent";

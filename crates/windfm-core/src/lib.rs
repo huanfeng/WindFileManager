@@ -33,7 +33,7 @@ pub use history::History;
 pub use hotdirs::{HotDir, HotNode};
 pub use keymap::{Keymap, Profile};
 pub use selection::Selection;
-pub use session::Session;
+pub use session::{ResolvedTabs, Session};
 pub use sort::{natural_cmp, sort_entries, SortKey, SortOrder, SortSpec};
 
 #[cfg(test)]

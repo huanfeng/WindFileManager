@@ -331,6 +331,13 @@ impl ToolbarItem {
             icon: String::new(),
         }
     }
+    /// 视图模式分段控件（详细 / 列表 / 大图标）。它是自绘的一整块，没有 `id`。
+    pub fn view_switch() -> Self {
+        Self {
+            kind: "view_switch".into(),
+            ..Default::default()
+        }
+    }
     pub fn separator() -> Self {
         Self {
             kind: "separator".into(),
@@ -390,6 +397,11 @@ impl Default for ToolbarConfig {
                 ToolbarItem::separator(),
                 ToolbarItem::command("goto", "跳转到路径"),
                 ToolbarItem::command("hotdirs.menu", "常用目录"),
+                ToolbarItem::separator(),
+                // 视图切换：一组单选式分段控件（当前模式那一段点亮）。
+                // 放在工具栏而不是只藏进菜单：换视图是"看一眼就想换回来"的高频动作。
+                ToolbarItem::view_switch(),
+                ToolbarItem::separator(),
                 ToolbarItem::command("toggle_hidden", "显示隐藏文件"),
                 ToolbarItem::command("view.quick", "快速预览"),
                 ToolbarItem::command("layout.toggle", "单栏 / 双栏"),

@@ -152,6 +152,8 @@ fn toggle_state(app: &AppCtx, cmd: Command) -> Option<bool> {
         Command::QuickView => app.quick_view.get(),
         Command::TogglePaneLayout => app.single_layout.get(),
         Command::ToggleTree => app.show_tree.get(),
+        // 视图不走这里：`on` 是**建树时**算死的（工具栏只在重载配置时重建），
+        // 而视图是随时会换的。它由自绘的 `ViewSwitch` 承担，每帧读当前标签。
         _ => return None,
     })
 }
@@ -195,6 +197,7 @@ fn toolbar_item(app: &Rc<AppCtx>, it: &windfm_core::config::ToolbarItem) -> Elem
     match it.kind.as_str() {
         "separator" => Element::divider().width(1).height(18).margin_xy(4, 0),
         "spacer" => Element::flex_spacer(),
+        "view_switch" => ViewSwitch::element(app.clone()),
         "tool" => {
             let app2 = app.clone();
             let id = it.id.clone();
@@ -376,6 +379,142 @@ fn drive_icon(kind: DriveKind) -> &'static str {
 fn draw_icon(canvas: &mut dyn Canvas, name: &'static str, color: Color, x: i32, y: i32, px: i32) {
     if let Some(img) = svg_icons::image(name, color, px as u32) {
         canvas.draw_image(&img, Rect::new(x, y, px, px), Fit::Contain, 0.0, 1.0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 视图模式分段控件
+// ---------------------------------------------------------------------------
+
+/// 一段的边长（正方，与工具栏图标按钮同高）。
+const VS_SEG: i32 = 30;
+
+/// 工具栏上的视图切换：详细 / 列表 / 大图标三段单选，当前那段点亮。
+///
+/// 为什么自绘而不是三个 `icon_button`：工具栏的按钮是**建树时**把开关态算死的
+/// （整条栏只在重载配置、换主题时重建），而视图既随命令换、也随"切到另一栏 /
+/// 另一个标签"换。声明式做法得在每一处状态变更后重建整条工具栏，包括每一次
+/// 面板焦点切换——代价和遗漏的风险都不划算。自绘每帧读一下当前标签，就完了。
+pub struct ViewSwitch {
+    app: Rc<AppCtx>,
+    hover: Option<usize>,
+    /// paint 时记下的各段矩形（paint 是 &self，故 RefCell）。
+    hits: RefCell<Vec<Rect>>,
+}
+
+impl ViewSwitch {
+    pub fn element(app: Rc<AppCtx>) -> Element {
+        Element::leaf()
+            .widget(ViewSwitch {
+                app,
+                hover: None,
+                hits: RefCell::new(Vec::new()),
+            })
+            .width(VS_SEG * crate::view::ViewMode::ALL.len() as i32)
+            .height(VS_SEG)
+            .margin_xy(2, 0)
+    }
+
+    /// 当前活动栏的视图。工具栏在两栏之上，它该说的是"你正看着的那一栏是什么模式"。
+    fn current(&self) -> crate::view::ViewMode {
+        self.app.pane(self.app.active_pane()).borrow().view
+    }
+
+    fn hit_at(&self, pos: Point) -> Option<usize> {
+        self.hits.borrow().iter().position(|r| r.contains(pos))
+    }
+}
+
+/// 三种视图各自的工具栏图标。与 `svg_icons::default_icon_for` 同一份命名。
+fn view_icon(v: crate::view::ViewMode) -> &'static str {
+    match v {
+        crate::view::ViewMode::Details => "table",
+        crate::view::ViewMode::List => "list",
+        crate::view::ViewMode::Icons => "layout-grid",
+    }
+}
+
+impl Widget for ViewSwitch {
+    fn measure(&self, _avail: Size, _style: &Style, _text: &mut dyn TextEngine) -> Size {
+        Size::new(VS_SEG * crate::view::ViewMode::ALL.len() as i32, VS_SEG)
+    }
+
+    fn paint(
+        &self,
+        bounds: Rect,
+        _content: Rect,
+        _focused: bool,
+        _enabled: bool,
+        canvas: &mut dyn Canvas,
+        _style: &Style,
+    ) {
+        let th = windui::theme::current();
+        let pal = &th.palette;
+        let cur = self.current();
+        let mut hits = Vec::with_capacity(crate::view::ViewMode::ALL.len());
+        for (i, v) in crate::view::ViewMode::ALL.iter().enumerate() {
+            let r = Rect::new(bounds.x + i as i32 * VS_SEG, bounds.y, VS_SEG, VS_SEG);
+            let on = *v == cur;
+            if on {
+                chip_bg(canvas, r, pal.accent.scale_alpha(0.14), 6.0);
+            } else if self.hover == Some(i) {
+                chip_bg(canvas, r, pal.text.scale_alpha(HOVER_A), 6.0);
+            }
+            const PX: i32 = 16;
+            draw_icon(
+                canvas,
+                view_icon(*v),
+                if on { pal.accent } else { pal.text },
+                r.x + (VS_SEG - PX) / 2,
+                r.y + (VS_SEG - PX) / 2,
+                PX,
+            );
+            hits.push(r);
+        }
+        *self.hits.borrow_mut() = hits;
+    }
+
+    fn on_event(&mut self, ctx: &mut EventCtx, ev: &Event) -> bool {
+        let Event::Pointer(p) = ev else {
+            return false;
+        };
+        match p.kind {
+            PointerKind::Move | PointerKind::Enter => {
+                let h = self.hit_at(p.pos);
+                if h != self.hover {
+                    self.hover = h;
+                    ctx.mark_dirty();
+                }
+                true
+            }
+            PointerKind::Leave => {
+                self.hover = None;
+                ctx.mark_dirty();
+                true
+            }
+            PointerKind::Down if p.button == MouseButton::Left => {
+                let Some(i) = self.hit_at(p.pos) else {
+                    return false;
+                };
+                let Some(v) = crate::view::ViewMode::ALL.get(i).copied() else {
+                    return false;
+                };
+                let pane = self.app.active_pane();
+                commands::dispatch(&self.app, ctx, commands::view_command(v), pane);
+                // 点工具栏时焦点已被这里收走，换完还给面板——否则接着打字打进空气里
+                self.app.refocus_panel();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn cursor(&self) -> CursorShape {
+        if self.hover.is_some() {
+            CursorShape::Hand
+        } else {
+            CursorShape::Arrow
+        }
     }
 }
 
@@ -640,6 +779,9 @@ impl Widget for DriveBar {
 // ---------------------------------------------------------------------------
 
 const TS_H: i32 = 30;
+/// 标签相对卡片左右边框的内缩。缝合线**不**内缩：它要横贯整张卡片，
+/// 才像是面板顶边被活动标签咬开了一个口子。
+const TS_INSET: i32 = 6;
 const TAB_H: i32 = 26;
 const TAB_PAD: i32 = 10;
 const TAB_GAP: i32 = 2;
@@ -697,7 +839,6 @@ impl TabStrip {
         Element::leaf()
             .widget(TabStrip::new(app, pane))
             .width_match()
-            .margin_xy(4, 0)
             .visible_when(move || {
                 app_v.config.borrow().tabs_always_show
                     || labels.with(|v| v.first().map(|l| l.len() > 1).unwrap_or(false))
@@ -746,20 +887,16 @@ impl TabStrip {
         let app = &self.app;
         app.active.set(idx);
         let cur = app.cur_tab[idx].get();
-        let locked = app.tab_locked(idx);
-        let mut items: Vec<MenuItem> = app
-            .tab_paths(idx)
+        let labels: Vec<crate::app::TabLabel> =
+            app.tab_labels[idx].with(|v| v.first().cloned().unwrap_or_default());
+        let mut items: Vec<MenuItem> = labels
             .into_iter()
             .enumerate()
-            .map(|(k, path)| {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.display().to_string());
-                let label = if locked.get(k).copied().unwrap_or(false) {
-                    format!("{name}  🔒")
-                } else {
-                    name
+            .map(|(k, l)| {
+                let label = match l.lock {
+                    crate::app::TabLock::Off => l.title,
+                    crate::app::TabLock::Locked => format!("{}  🔒", l.title),
+                    crate::app::TabLock::Roam => format!("{}  📌", l.title),
                 };
                 let app2 = app.clone();
                 MenuItem::run(
@@ -793,7 +930,7 @@ impl TabStrip {
         if self.app.cur_tab[idx].get() != k {
             app.switch_tab(idx, k);
         }
-        let locked = app.pane(idx).borrow().locked;
+        let locked = app.pane(idx).borrow().lock.is_locked();
         let path = app.pane(idx).borrow().path.clone();
         let many = app.tab_count(idx) > 1;
         let mk = |label: &str, cmd: Command, enabled: bool| {
@@ -812,6 +949,7 @@ impl TabStrip {
             mk("新建标签", Command::TabNew, true),
             mk("复制标签", Command::TabDuplicate, true),
             MenuItem::separator(),
+            mk("重命名 / 锁定…", Command::TabSettings, true),
             mk(
                 if locked {
                     "解锁标签"
@@ -859,8 +997,13 @@ impl Widget for TabStrip {
         let ts = TextStyle::new(TAB_FONT);
         let mut bold = TextStyle::new(TAB_FONT);
         bold.weight = 600;
-        let y = bounds.y + (TS_H - TAB_H) / 2;
-        let new_r = Rect::new(bounds.right() - TAB_H, y, TAB_H, TAB_H);
+        // 标签**底对齐**到缝合线，不再竖直居中：活动标签要正好坐在那条线上，
+        // 把它咬开一个口子——这就是"连体"的全部机关。下面留 1 像素给线本身。
+        let seam_y = bounds.bottom() - 1;
+        let y = seam_y - TAB_H;
+        let left = bounds.x + TS_INSET;
+        let right = bounds.right() - TS_INSET;
+        let new_r = Rect::new(right - TAB_H, y, TAB_H, TAB_H);
         let active_pane = self.app.active.get() == self.pane;
         let want_close = self.app.config.borrow().tabs_show_close;
 
@@ -869,7 +1012,7 @@ impl Widget for TabStrip {
             .iter()
             .map(|l| {
                 let style = if l.active { &bold } else { &ts };
-                let lock_w = if l.locked { TAB_LOCK + 4 } else { 0 };
+                let lock_w = if l.lock.is_locked() { TAB_LOCK + 4 } else { 0 };
                 let close_w = if want_close { TAB_CLOSE + 4 } else { 0 };
                 (canvas.measure_text(&l.title, style).w + TAB_PAD * 2 + close_w + lock_w)
                     .min(TAB_MAX_W)
@@ -877,7 +1020,7 @@ impl Widget for TabStrip {
             .collect();
         let want: i32 = ideal.iter().map(|w| w + TAB_GAP).sum();
         // 放不下时右侧让出一个"全部标签"下拉钮
-        let full_avail = (new_r.x - TAB_GAP - bounds.x).max(0);
+        let full_avail = (new_r.x - TAB_GAP - left).max(0);
         let overflow = want > full_avail;
         let avail = if overflow {
             (full_avail - TAB_H).max(0)
@@ -916,12 +1059,29 @@ impl Widget for TabStrip {
         }
         self.scroll.set(first);
 
+        // 缝合线：横贯整条，活动标签那一段留空——面板的顶边在那里被咬开，
+        // 于是标签的内部与下面的列表是同一块地方。分两段画，中间的空档由活动
+        // 标签自己的左右描边收口。
+        let seam = |canvas: &mut dyn Canvas, x0: i32, x1: i32| {
+            if x1 > x0 {
+                canvas.fill_rect(
+                    x0 as f32,
+                    seam_y as f32,
+                    (x1 - x0) as f32,
+                    1.0,
+                    &Paint::fill(pal.divider),
+                );
+            }
+        };
+        // 活动标签的 x 区间，画完标签才知道；先记下来，最后补缝合线
+        let mut gap: Option<(i32, i32)> = None;
+
         let mut hits = Vec::with_capacity(labels.len() * 2 + 2);
-        let mut x = bounds.x;
+        let mut x = left;
         for (i, l) in labels.iter().enumerate().skip(first) {
             let w = widths[i];
             // 放不下就停（至少画一个，否则窄窗口下标签条会整条空掉）
-            if i > first && x + w > bounds.x + avail {
+            if i > first && x + w > left + avail {
                 break;
             }
             let r = Rect::new(x, y, w, TAB_H);
@@ -929,12 +1089,18 @@ impl Widget for TabStrip {
             let hovered = matches!(self.hover, Some(TabHit::Tab(k) | TabHit::Close(k)) if k == i);
             let dragging = self.dragging == Some(i);
             if l.active {
-                chip_bg(canvas, r, pal.surface, 6.0);
+                // 只有上面两个角是圆的、底边不封口：把矩形向下多画 6 像素，
+                // 让下方的圆角落到裁剪区之外。比起"画圆角再拿方块补底"，这样
+                // 描边也一并被切干净，不会在缝隙处留下两小截竖线头。
+                let tall = Rect::new(r.x, r.y, r.w, r.h + 6);
+                canvas.save();
+                canvas.clip_rect(Rect::new(r.x - 1, r.y, r.w + 2, r.h));
+                chip_bg(canvas, tall, pal.surface, 6.0);
                 canvas.stroke_round_rect(
-                    r.x as f32 + 0.5,
-                    r.y as f32 + 0.5,
-                    r.w as f32 - 1.0,
-                    r.h as f32 - 1.0,
+                    tall.x as f32 + 0.5,
+                    tall.y as f32 + 0.5,
+                    tall.w as f32 - 1.0,
+                    tall.h as f32 - 1.0,
                     6.0,
                     1.0,
                     &Paint::fill(if dragging {
@@ -942,21 +1108,32 @@ impl Widget for TabStrip {
                     } else if active_pane {
                         pal.accent.scale_alpha(0.55)
                     } else {
-                        pal.border
+                        pal.divider
                     }),
                 );
+                canvas.restore();
+                gap = Some((r.x, r.right()));
             } else if self.pressed == Some(hit) {
                 chip_bg(canvas, r, pal.text.scale_alpha(PRESS_A), 6.0);
             } else if hovered {
                 chip_bg(canvas, r, pal.text.scale_alpha(HOVER_A), 6.0);
+            } else {
+                // 未选中的标签略微下沉：与活动标签（同面板底色）拉开层次，
+                // 否则一排标签在同一张卡片上会糊成一片。
+                chip_bg(canvas, r, pal.text.scale_alpha(0.04), 6.0);
             }
             // 关闭钮：配置开了才画，且只在活动 / 悬停的标签上（锁定的不给——它关不掉）
-            let show_close = want_close && (l.active || hovered) && !l.locked;
+            let show_close = want_close && (l.active || hovered) && !l.lock.is_locked();
             let mut tx = x + TAB_PAD;
-            if l.locked {
+            if l.lock.is_locked() {
                 draw_icon(
                     canvas,
-                    "lock",
+                    // 两种锁定一眼要分得开：锁 = 进目录开新标签；图钉 = 可以走开，切回来回家
+                    if l.lock == crate::app::TabLock::Roam {
+                        "pin"
+                    } else {
+                        "lock"
+                    },
                     if l.active { pal.accent } else { pal.text_muted },
                     tx,
                     y + (TAB_H - TAB_LOCK) / 2,
@@ -1038,6 +1215,14 @@ impl Widget for TabStrip {
             14,
         );
         hits.push((new_r, TabHit::New));
+        match gap {
+            Some((x0, x1)) => {
+                seam(canvas, bounds.x, x0);
+                seam(canvas, x1, bounds.right());
+            }
+            // 活动标签被滚动到视野之外：整条封口，别留一道无来由的缺口
+            None => seam(canvas, bounds.x, bounds.right()),
+        }
         *self.hits.borrow_mut() = hits;
     }
 

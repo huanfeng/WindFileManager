@@ -89,6 +89,7 @@ const MENUS: &[MenuDef] = &[
             Some(Command::TabNew),
             Some(Command::TabDuplicate),
             Some(Command::TabLock),
+            Some(Command::TabSettings),
             Some(Command::TabClose),
             Some(Command::TabCloseOthers),
             Some(Command::TabReopen),
@@ -238,20 +239,30 @@ fn build_menu(app: &Rc<AppCtx>, items: &[Option<Command>]) -> Vec<MenuItem> {
                     mi = mi.shortcut(k.clone());
                 }
                 let enabled = commands::is_enabled(app, cmd, pane);
-                let checked = match cmd {
-                    Command::TabLock => app.pane(pane).borrow().locked,
-                    Command::ToggleToolbar => app.config.borrow().show_toolbar,
-                    Command::ToggleDriveBar => app.config.borrow().show_drive_bar,
-                    Command::ToggleTabBar => app.config.borrow().tabs_always_show,
-                    Command::ToggleVbar => app.config.borrow().show_vbar,
-                    Command::ToggleFkeyBar => app.config.borrow().show_fkey_bar,
-                    Command::ToggleTree => app.show_tree.get(),
-                    Command::ToggleHidden => app.show_hidden.get(),
-                    Command::QuickView => app.quick_view.get(),
-                    Command::TogglePaneLayout => app.single_layout.get(),
-                    _ => false,
+                // `None` = 这不是个开关项。要区分出来而不是一律 `check(false)`：
+                // 菜单按"本级有没有开关项"决定让不让出勾选列，全都声明成开关的话，
+                // 「文件」这种一个开关都没有的菜单也会白白缩进一列。
+                let checked: Option<bool> = match cmd {
+                    Command::TabLock => Some(app.pane(pane).borrow().lock.is_locked()),
+                    Command::ToggleToolbar => Some(app.config.borrow().show_toolbar),
+                    Command::ToggleDriveBar => Some(app.config.borrow().show_drive_bar),
+                    Command::ToggleTabBar => Some(app.config.borrow().tabs_always_show),
+                    Command::ToggleVbar => Some(app.config.borrow().show_vbar),
+                    Command::ToggleFkeyBar => Some(app.config.borrow().show_fkey_bar),
+                    Command::ToggleTree => Some(app.show_tree.get()),
+                    Command::ToggleHidden => Some(app.show_hidden.get()),
+                    Command::QuickView => Some(app.quick_view.get()),
+                    Command::TogglePaneLayout => Some(app.single_layout.get()),
+                    // 视图三项是一组单选：当前那个带勾
+                    cmd => {
+                        commands::view_of_command(cmd).map(|v| app.pane(pane).borrow().view == v)
+                    }
                 };
-                mi.enabled(enabled).check(checked)
+                mi = mi.enabled(enabled);
+                match checked {
+                    Some(on) => mi.check(on),
+                    None => mi,
+                }
             }
         })
         .collect()

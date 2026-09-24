@@ -77,7 +77,8 @@ pub fn svg(name: &str) -> Option<&'static str> {
              <circle cx=\"12\" cy=\"12\" r=\"3\"/>"
         ),
         "pause" => icon!(
-            "<rect x=\"6\" y=\"4\" width=\"4\" height=\"16\" rx=\"1\"/>             <rect x=\"14\" y=\"4\" width=\"4\" height=\"16\" rx=\"1\"/>"
+            "<rect x=\"6\" y=\"4\" width=\"4\" height=\"16\" rx=\"1\"/>\r
+             <rect x=\"14\" y=\"4\" width=\"4\" height=\"16\" rx=\"1\"/>"
         ),
         "play" => icon!("<path d=\"M6 3v18l15-9Z\"/>"),
         "plus" => icon!("<path d=\"M5 12h14\"/><path d=\"M12 5v14\"/>"),
@@ -169,9 +170,29 @@ pub fn svg(name: &str) -> Option<&'static str> {
             "<rect width=\"18\" height=\"11\" x=\"3\" y=\"11\" rx=\"2\" ry=\"2\"/>\
              <path d=\"M7 11V7a5 5 0 0 1 10 0v4\"/>"
         ),
+        // 可切换目录的锁定标签：钉在一个"家"上，但人可以走开
+        "pin" => icon!(
+            "<path d=\"M12 17v5\"/>\
+             <path d=\"M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z\"/>"
+        ),
         "sun" => icon!(
             "<circle cx=\"12\" cy=\"12\" r=\"4\"/><path d=\"M12 2v2\"/><path d=\"M12 20v2\"/><path d=\"m4.93 4.93 1.41 1.41\"/>\
              <path d=\"m17.66 17.66 1.41 1.41\"/><path d=\"M2 12h2\"/><path d=\"M20 12h2\"/><path d=\"m6.34 17.66-1.41 1.41\"/><path d=\"m19.07 4.93-1.41 1.41\"/>"
+        ),
+        // 视图模式三件套（工具栏的分段切换）
+        "table" => icon!(
+            "<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"/><path d=\"M3 9h18\"/>\r
+             <path d=\"M3 15h18\"/><path d=\"M10 3v18\"/>"
+        ),
+        "list" => icon!(
+            "<path d=\"M3 6h.01\"/><path d=\"M3 12h.01\"/><path d=\"M3 18h.01\"/>\r
+             <path d=\"M8 6h13\"/><path d=\"M8 12h13\"/><path d=\"M8 18h13\"/>"
+        ),
+        "layout-grid" => icon!(
+            "<rect width=\"7\" height=\"7\" x=\"3\" y=\"3\" rx=\"1\"/>\r
+             <rect width=\"7\" height=\"7\" x=\"14\" y=\"3\" rx=\"1\"/>\r
+             <rect width=\"7\" height=\"7\" x=\"3\" y=\"14\" rx=\"1\"/>\r
+             <rect width=\"7\" height=\"7\" x=\"14\" y=\"14\" rx=\"1\"/>"
         ),
         "moon" => icon!("<path d=\"M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z\"/>"),
         _ => return None,
@@ -202,6 +223,9 @@ pub fn default_icon_for(cmd_id: &str) -> Option<&'static str> {
         "drive.next" => "arrow-right",
         "copy_dir_path" => "folder",
         "tab.reopen" => "refresh-cw",
+        "view.details" => "table",
+        "view.list" => "list",
+        "view.icons" => "layout-grid",
         "swap_panes" => "arrow-left-right",
         "target_eq_source" => "arrow-right-to-line",
         "open_in_other" => "arrow-right-to-line",
@@ -421,6 +445,7 @@ mod tests {
             "moon",
             "arrow-right-to-line",
             "lock",
+            "pin",
         ];
         for n in names {
             let img = Image::from_svg_bytes(svg(n).unwrap().as_bytes(), Some(32));

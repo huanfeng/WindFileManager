@@ -341,10 +341,13 @@ fn pane_column(app: Rc<AppCtx>, idx: usize) -> Element {
         .on_drop_files(move |ctx, paths| commands::drop_external(&app_drop, ctx, idx, paths))
         .child(chrome::DriveBar::element(app.clone(), idx))
         .child(address)
-        .child(chrome::TabStrip::element(app.clone(), idx))
         .child(
             // 面板本体：一块圆角的表面卡片，边线用最淡的分隔色——两栏之间靠留白与卡片
             // 边界区分，不再画深色框线。
+            //
+            // 标签条是卡片的**第一个孩子**，不是卡片外面独立的一条。这是"标签长在
+            // 面板上"这句话在布局上的唯一说法：在外面的话，中间隔着列间距、还各有
+            // 一条自己的边框，活动标签与它所代表的那块内容就被两条线断开了。
             Element::col()
                 .fill()
                 .weight(1.0)
@@ -352,6 +355,7 @@ fn pane_column(app: Rc<AppCtx>, idx: usize) -> Element {
                 .bg_role(Role::Surface)
                 .border_role(Role::Divider, 1)
                 .corner(6.0)
+                .child(chrome::TabStrip::element(app.clone(), idx))
                 .child(header)
                 .child(body),
         )
@@ -1044,6 +1048,67 @@ fn input_content(app: Rc<AppCtx>) -> Element {
         body,
         dialog_footer("确定", move |ctx| commands::input_ok(&app_ok2, ctx)),
     )
+}
+
+/// 标签设置：改名 + 锁定方式，作用于 `pane` 栏的当前标签。
+///
+/// 名字与锁定放在同一个框里，是因为给标签起名字的时候，多半就是打算长期留着它——
+/// 那正是锁定的场景。
+pub fn open_tab_settings(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize) {
+    let d = &app.dialogs;
+    let (name, dir_name, lock) = {
+        let p = app.pane(pane).borrow();
+        let dir = p.pending_path.clone().unwrap_or_else(|| p.path.clone());
+        (p.tab_name.clone(), crate::app::tab_title(&dir), p.lock)
+    };
+    d.tab_pane.set(pane);
+    d.tab_name.set(name);
+    d.tab_dir_name
+        .set(format!("留空 = 跟着目录名（{dir_name}）"));
+    d.tab_lock.set(lock.index());
+    let app2 = app.clone();
+    ctx.open_window(
+        dialog_window("重命名 / 锁定标签", 480, 300, "windfm.tab")
+            .content(move || tab_settings_content(app2)),
+    );
+}
+
+fn tab_settings_content(app: Rc<AppCtx>) -> Element {
+    let d = &app.dialogs;
+    let app_ok = app.clone();
+    let app_ok2 = app.clone();
+    let ok = move |app: &Rc<AppCtx>, ctx: &mut EventCtx| {
+        let d = &app.dialogs;
+        let lock = crate::app::TabLock::from_index(d.tab_lock.get());
+        app.set_tab_props(d.tab_pane.get(), &d.tab_name.get(), lock);
+        ctx.request_close();
+    };
+    let body = Element::col()
+        .width_match()
+        .spacing(8)
+        .child(Element::label("名称").fg_role(Role::TextMuted))
+        .child(
+            // 占位在打开对话框时就定了，对话框开着期间目录不会变
+            Element::text_input(d.tab_name, d.tab_dir_name.get())
+                .width_match()
+                .autofocus_select_all()
+                .on_submit(move |ctx| ok(&app_ok, ctx)),
+        )
+        .child(Element::label("锁定").fg_role(Role::TextMuted))
+        .child(Element::segmented(
+            vec!["不锁定", "锁定", "锁定，可切换目录"],
+            d.tab_lock,
+        ))
+        .child(
+            Element::label(
+                "锁定：进入别的目录时在旁边开新标签，本标签原地不动。\n\
+                 可切换目录：在标签里照常进出目录；切到别的标签再切回来\n\
+                 （以及重启后）回到锁定时的目录。两种锁定都关不掉。",
+            )
+            .width_match()
+            .fg_role(Role::TextMuted),
+        );
+    dialog_body(body, dialog_footer("确定", move |ctx| ok(&app_ok2, ctx)))
 }
 
 /// 删除确认。焦点落在「删除」上：Enter 即确认、Esc 取消。

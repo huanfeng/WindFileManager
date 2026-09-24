@@ -85,10 +85,58 @@ pub struct PaneState {
     pub ensure_visible: bool,
     /// 所在卷 (总量, 可用)。
     pub volume: Option<(u64, u64)>,
-    /// 锁定的标签：用户导航到别的目录时不改它，而是开一个新标签（TC 的锁定标签）。
-    pub locked: bool,
+    /// 标签的锁定方式，见 [`TabLock`]。
+    pub lock: TabLock,
+    /// 锁定时的"家"：[`TabLock::Roam`] 的标签被切回来时回到这里。
+    /// 锁定那一刻取当前目录；未锁定时无意义。
+    pub home: PathBuf,
+    /// 用户给这个标签起的名字；空串 = 标题跟着目录名走。
+    pub tab_name: String,
     /// 这一栏的视图模式。
     pub view: crate::view::ViewMode,
+}
+
+/// 标签的锁定方式（TC 的两种锁定）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TabLock {
+    #[default]
+    Off,
+    /// 锁定：进别的目录时不动它，在旁边开新标签。
+    Locked,
+    /// 锁定但允许切换目录：在标签里照常导航；切到别的标签再切回来（以及重启后）
+    /// 回到锁定时的目录。两种锁定都关不掉。
+    Roam,
+}
+
+impl TabLock {
+    pub fn is_locked(self) -> bool {
+        self != TabLock::Off
+    }
+
+    /// 在标签设置对话框里的下标（分段控件）。
+    pub fn index(self) -> usize {
+        match self {
+            TabLock::Off => 0,
+            TabLock::Locked => 1,
+            TabLock::Roam => 2,
+        }
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        match i {
+            1 => TabLock::Locked,
+            2 => TabLock::Roam,
+            _ => TabLock::Off,
+        }
+    }
+
+    fn from_session(locked: bool, roam: bool) -> Self {
+        match (locked, roam) {
+            (false, _) => TabLock::Off,
+            (true, false) => TabLock::Locked,
+            (true, true) => TabLock::Roam,
+        }
+    }
 }
 
 impl PaneState {
@@ -110,7 +158,9 @@ impl PaneState {
             pending_path: None,
             ensure_visible: false,
             volume: None,
-            locked: false,
+            lock: TabLock::Off,
+            home: PathBuf::new(),
+            tab_name: String::new(),
             view: crate::view::ViewMode::default(),
         }
     }
@@ -384,6 +434,128 @@ mod job_tests {
 mod tab_tests {
     use super::*;
 
+    /// 让一次已发起的导航"读完"：测试里没有事件循环，读目录线程的回信没人收，
+    /// 这里按当前代号伪造一条空列表的回信，效果等同读完。
+    fn land(app: &Rc<AppCtx>, idx: usize) {
+        let (gen, path) = {
+            let p = app.pane(idx).borrow();
+            (p.gen, p.pending_path.clone().expect("应有在读的导航"))
+        };
+        let msg = UiMsg::Listing {
+            pane: idx,
+            gen,
+            path,
+            result: Ok(Vec::new()),
+            volume: None,
+        };
+        windui::testing::run_with_ctx(|ctx| app.on_msg(ctx, msg));
+    }
+
+    /// 标签名：自定义了就显示自定义的，清空就回到目录名。
+    #[test]
+    fn 标签自定义名_清空后跟回目录名() {
+        let (root, dir, app) = test_fixture::app_in_temp("tab-name");
+        app.new_tab(0, Some(dir.join("sub")));
+        let title =
+            |app: &Rc<AppCtx>| app.tab_labels[0].with(|v| v[0][app.cur_tab[0].get()].title.clone());
+        assert_eq!(title(&app), "sub");
+        app.set_tab_props(0, "  工作区 ", TabLock::Off);
+        assert_eq!(title(&app), "工作区", "名字两端空白去掉");
+        app.set_tab_props(0, "", TabLock::Off);
+        assert_eq!(title(&app), "sub");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// 「锁定但可切换目录」：在标签里导航不开新标签；切走再切回来回到锁定时的目录。
+    #[test]
+    fn 可切换目录的锁定_就地导航_切回来回家() {
+        let (root, dir, app) = test_fixture::app_in_temp("tab-roam");
+        app.new_tab(0, Some(dir.clone()));
+        app.set_tab_props(0, "", TabLock::Roam);
+        let roam = app.cur_tab[0].get();
+
+        app.navigate(0, dir.join("sub"), None, true);
+        assert!(
+            app.pending_ui.borrow().is_empty(),
+            "不该像普通锁定那样排一个开新标签"
+        );
+        land(&app, 0);
+        assert_eq!(app.pane(0).borrow().path, dir.join("sub"), "就地进去了");
+        assert_eq!(app.tab_count(0), 2);
+
+        // 退出前记会话：记的是家，不是此刻所在处
+        let s = app.session((800, 600));
+        assert_eq!(s.panes[0].tabs[roam], dir, "重启后该在家里");
+        assert!(s.panes[0].roam[roam] && s.panes[0].locked[roam]);
+
+        app.switch_tab(0, 0);
+        app.switch_tab(0, roam);
+        assert_eq!(
+            app.pane(0).borrow().pending_path.as_deref(),
+            Some(dir.as_path()),
+            "切回来就回家"
+        );
+        land(&app, 0);
+        assert_eq!(app.pane(0).borrow().path, dir);
+        assert_eq!(app.close_tab(0), CloseTab::Locked, "同样关不掉");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// 家被删了：会话记此刻所在处，不能记一个不存在的目录让重启时整个标签被剔掉；
+    /// 再点一次确定就以当前目录为新家。
+    #[test]
+    fn 可切换目录的锁定_家被删后不丢标签() {
+        let (root, dir, app) = test_fixture::app_in_temp("tab-roam-gone");
+        let home = dir.join("gone");
+        std::fs::create_dir(&home).unwrap();
+        app.new_tab(0, Some(home.clone()));
+        app.set_tab_props(0, "", TabLock::Roam);
+        let roam = app.cur_tab[0].get();
+        app.navigate(0, dir.clone(), None, true);
+        land(&app, 0);
+        std::fs::remove_dir(&home).unwrap();
+
+        let s = app.session((800, 600));
+        assert_eq!(s.panes[0].tabs[roam], dir, "家没了就记所在处");
+        assert_eq!(s.resolved_tabs(0).paths.len(), 2, "重启后标签还在");
+
+        app.set_tab_props(0, "", TabLock::Roam);
+        assert_eq!(
+            app.pane(0).borrow().home,
+            dir,
+            "家不在了，确定即以当前目录为家"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// 普通锁定不受影响：导航照旧变成"旁边开新标签"。
+    #[test]
+    fn 普通锁定_导航排一个新标签() {
+        let (root, dir, app) = test_fixture::app_in_temp("tab-locked-nav");
+        app.set_tab_props(0, "", TabLock::Locked);
+        app.navigate(0, dir.join("sub"), None, true);
+        assert!(matches!(
+            app.pending_ui.borrow().as_slice(),
+            [PendingUi::OpenTab(0, p)] if *p == dir.join("sub")
+        ));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// 会话往返：名字与两种锁定都能原样读回来。
+    #[test]
+    fn 标签名与锁定方式随会话往返() {
+        let (root, dir, app) = test_fixture::app_in_temp("tab-session");
+        app.set_tab_props(0, "根", TabLock::Locked);
+        app.new_tab(0, Some(dir.join("sub")));
+        app.set_tab_props(0, "子", TabLock::Roam);
+        let s = app.session((800, 600));
+        let r = s.resolved_tabs(0);
+        assert_eq!(r.names, vec!["根", "子"]);
+        assert_eq!(r.locked, vec![true, true]);
+        assert_eq!(r.roam, vec![false, true]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// 锁定的标签关不掉——锁定的用意正是"别把它弄丢"，而中键、右键菜单、Ctrl+W
     /// 都通向 `close_tab`，任何一条都不该绕过它。
     #[test]
@@ -448,6 +620,35 @@ mod tab_tests {
             p.loading || p.pending_path.is_some() || !p.entries.is_empty(),
             "切过去应当重读目录"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// 视图属于**标签**，不属于栏：新标签从当前标签继承一次，此后各走各的。
+    ///
+    /// 只断言 `pane()` 会漏掉一半——切走的标签在槽里，它的视图有没有被一起换走
+    /// 才是关键。`tab_views` 同时也是会话落盘用的那个出口，一并钉住。
+    #[test]
+    fn 视图跟着标签走() {
+        use crate::view::ViewMode;
+        let (root, dir, app) = test_fixture::app_in_temp("tab-view");
+        app.set_view(0, ViewMode::Icons);
+        app.new_tab(0, Some(dir.join("sub")));
+        assert_eq!(
+            app.pane(0).borrow().view,
+            ViewMode::Icons,
+            "新标签继承开它时那一刻的视图"
+        );
+
+        app.set_view(0, ViewMode::List);
+        assert_eq!(app.tab_views(0), vec!["icons", "list"], "两个标签各记各的");
+
+        app.switch_tab(0, 0);
+        assert_eq!(
+            app.pane(0).borrow().view,
+            ViewMode::Icons,
+            "切回去要拿回它自己的视图，而不是沿用刚才那个"
+        );
+        assert_eq!(app.tab_views(0), vec!["icons", "list"], "切换不改任何一个");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -861,6 +1062,13 @@ pub struct Dialogs {
     pub confirm_kind: RefCell<Option<ConfirmKind>>,
     pub conflict_text: Signal<String>,
     pub conflict_reply: RefCell<Option<windfm_ops::ops::ConflictReply>>,
+    /// 标签设置对话框：改的是哪一栏的**当前**标签（对话框是模态的，期间换不了标签）。
+    pub tab_pane: Cell<usize>,
+    pub tab_name: Signal<String>,
+    /// 输入框的占位：留空时标签会显示的目录名。
+    pub tab_dir_name: Signal<String>,
+    /// [`TabLock::index`]。
+    pub tab_lock: Signal<usize>,
 }
 
 impl Dialogs {
@@ -879,6 +1087,10 @@ impl Dialogs {
             confirm_kind: RefCell::new(None),
             conflict_text: signal(String::new()),
             conflict_reply: RefCell::new(None),
+            tab_pane: Cell::new(0),
+            tab_name: signal(String::new()),
+            tab_dir_name: signal(String::new()),
+            tab_lock: signal(0),
         }
     }
 }
@@ -941,7 +1153,7 @@ const DEST_HISTORY: usize = 12;
 pub struct TabLabel {
     pub title: String,
     pub active: bool,
-    pub locked: bool,
+    pub lock: TabLock,
 }
 
 pub struct AppCtx {
@@ -1084,22 +1296,30 @@ impl AppCtx {
         let mut mk_pane = |i: usize, slots: &mut Vec<Option<PaneState>>| {
             let ps = &session.panes[i];
             let columns = Column::from_session(&ps.column_widths, &ps.columns);
-            let view = crate::view::ViewMode::from_id(&ps.view).unwrap_or(default_view);
-            let (tabs, locked, cur) = session.resolved_tabs(i);
-            for (k, path) in tabs.iter().enumerate() {
-                if k == cur {
+            let r = session.resolved_tabs(i);
+            // 每个标签各记各的视图；会话里没写（老会话、新装）就落到配置的默认值
+            let view_of = |k: usize| {
+                crate::view::ViewMode::from_id(r.views.get(k).map_or("", String::as_str))
+                    .unwrap_or(default_view)
+            };
+            for (k, path) in r.paths.iter().enumerate() {
+                if k == r.cur {
                     slots.push(None);
                 } else {
                     let mut st = PaneState::new(path.clone(), ps.sort, columns.clone());
-                    st.locked = locked[k];
-                    st.view = view;
+                    st.lock = TabLock::from_session(r.locked[k], r.roam[k]);
+                    st.home = path.clone();
+                    st.tab_name = r.names[k].clone();
+                    st.view = view_of(k);
                     slots.push(Some(st));
                 }
             }
-            curs[i] = cur;
-            let mut st = PaneState::new(tabs[cur].clone(), ps.sort, columns);
-            st.locked = locked[cur];
-            st.view = view;
+            curs[i] = r.cur;
+            let mut st = PaneState::new(r.paths[r.cur].clone(), ps.sort, columns);
+            st.lock = TabLock::from_session(r.locked[r.cur], r.roam[r.cur]);
+            st.home = r.paths[r.cur].clone();
+            st.tab_name = r.names[r.cur].clone();
+            st.view = view_of(r.cur);
             Rc::new(RefCell::new(st))
         };
         let pane0 = mk_pane(0, &mut slots[0]);
@@ -1236,11 +1456,11 @@ impl AppCtx {
         // 换目录了，留着一个指向旧位置的就地编辑框没有意义
         self.end_inline_edit();
         // 锁定的标签：用户导航（push_history）到别的目录时不动它，下一帧在旁边开新标签。
-        // 刷新 / 历史回退（push_history=false）照常。
+        // 刷新 / 历史回退（push_history=false）照常。允许切换目录的那种锁定不拦。
         {
             let p = self.pane(idx).borrow();
             let target = p.pending_path.clone().unwrap_or_else(|| p.path.clone());
-            if p.locked && push_history && target != path {
+            if p.lock == TabLock::Locked && push_history && target != path {
                 drop(p);
                 self.pending_ui
                     .borrow_mut()
@@ -1444,37 +1664,119 @@ impl AppCtx {
 
     pub fn update_tab_labels(&self, idx: usize) {
         let cur = self.cur_tab[idx].get();
+        let names = self.tab_names(idx);
         let labels: Vec<TabLabel> = self
             .tab_paths(idx)
             .iter()
             .enumerate()
-            .zip(self.tab_locked(idx))
-            .map(|((k, p), locked)| TabLabel {
-                title: tab_title(p),
+            .zip(self.tab_locks(idx))
+            .map(|((k, p), lock)| TabLabel {
+                title: match names.get(k) {
+                    Some(n) if !n.is_empty() => n.clone(),
+                    _ => tab_title(p),
+                },
                 active: k == cur,
-                locked,
+                lock,
             })
             .collect();
         self.tab_labels[idx].set(vec![labels]);
     }
 
-    /// 各标签的锁定标志（与 `tab_paths` 对齐）。
-    pub fn tab_locked(&self, idx: usize) -> Vec<bool> {
+    /// 各标签的锁定方式（与 `tab_paths` 对齐）。
+    pub fn tab_locks(&self, idx: usize) -> Vec<TabLock> {
         self.tabs[idx]
             .borrow()
             .iter()
             .map(|slot| match slot {
-                Some(st) => st.locked,
-                None => self.pane(idx).borrow().locked,
+                Some(st) => st.lock,
+                None => self.pane(idx).borrow().lock,
             })
             .collect()
     }
 
-    /// 锁定 / 解锁当前标签。
+    /// 各标签的自定义名（与 `tab_paths` 对齐；空串 = 用目录名）。
+    pub fn tab_names(&self, idx: usize) -> Vec<String> {
+        self.tabs[idx]
+            .borrow()
+            .iter()
+            .map(|slot| match slot {
+                Some(st) => st.tab_name.clone(),
+                None => self.pane(idx).borrow().tab_name.clone(),
+            })
+            .collect()
+    }
+
+    /// 会话里记的各标签路径：可切换目录的锁定标签记它的"家"而不是此刻所在处——
+    /// 重启后它本就该在家里，这与切回它时回家是同一条规矩。
+    fn tab_session_paths(&self, idx: usize) -> Vec<PathBuf> {
+        let home = |st: &PaneState| {
+            (st.lock == TabLock::Roam && !st.home.as_os_str().is_empty()).then(|| st.home.clone())
+        };
+        let homes: Vec<Option<PathBuf>> = self.tabs[idx]
+            .borrow()
+            .iter()
+            .map(|slot| match slot {
+                Some(st) => home(st),
+                None => home(&self.pane(idx).borrow()),
+            })
+            .collect();
+        self.tab_paths(idx)
+            .into_iter()
+            .zip(homes)
+            // 家已经没了（被删、盘拔了）就记此刻所在处：记一个不存在的目录，重启时
+            // 这一格会被当失效路径整个剔掉——而锁定的本意恰恰是"别把它弄丢"
+            .map(|(p, h)| h.filter(|h| h.is_dir()).unwrap_or(p))
+            .collect()
+    }
+
+    /// 改当前标签的名字与锁定方式（标签设置对话框）。锁定方式变了的话，"家"取
+    /// 此刻所在的目录。
+    pub fn set_tab_props(&self, idx: usize, name: &str, lock: TabLock) {
+        {
+            let mut p = self.pane(idx).borrow_mut();
+            p.tab_name = name.trim().to_string();
+            // 换了锁定方式，或原来的家已经不在了：以此刻所在处为家
+            if p.lock != lock || (lock == TabLock::Roam && !p.home.is_dir()) {
+                p.lock = lock;
+                p.home = p.pending_path.clone().unwrap_or_else(|| p.path.clone());
+            }
+        }
+        self.update_tab_labels(idx);
+    }
+
+    /// 各标签的视图模式 id（与 `tab_paths` 对齐）。
+    pub fn tab_views(&self, idx: usize) -> Vec<String> {
+        self.tabs[idx]
+            .borrow()
+            .iter()
+            .map(|slot| match slot {
+                Some(st) => st.view,
+                None => self.pane(idx).borrow().view,
+            })
+            .map(|v| v.id().to_string())
+            .collect()
+    }
+
+    /// 各标签是否锁定（任一种锁定都算；与 `tab_paths` 对齐）。
+    #[cfg(test)]
+    pub fn tab_locked(&self, idx: usize) -> Vec<bool> {
+        self.tab_locks(idx)
+            .into_iter()
+            .map(TabLock::is_locked)
+            .collect()
+    }
+
+    /// 锁定 / 解锁当前标签（快捷键、菜单的开关项）。已锁定——不论哪种——一律解开；
+    /// 未锁定则上普通锁。另一种锁定从标签设置对话框里选。
     pub fn toggle_tab_lock(&self, idx: usize) -> bool {
         let mut p = self.pane(idx).borrow_mut();
-        p.locked = !p.locked;
-        let on = p.locked;
+        p.lock = if p.lock.is_locked() {
+            TabLock::Off
+        } else {
+            TabLock::Locked
+        };
+        p.home = p.pending_path.clone().unwrap_or_else(|| p.path.clone());
+        let on = p.lock.is_locked();
         drop(p);
         self.update_tab_labels(idx);
         on
@@ -1496,7 +1798,7 @@ impl AppCtx {
             for st in slots.drain(..) {
                 match st {
                     // 锁定的留下；当前标签的槽是 None，上面已经取走
-                    Some(st) if st.locked => kept.push(Some(st)),
+                    Some(st) if st.lock.is_locked() => kept.push(Some(st)),
                     Some(st) => {
                         self.remember_closed(idx, st.path);
                         closed += 1;
@@ -1557,24 +1859,40 @@ impl AppCtx {
             slots[cur] = Some(outgoing);
         }
         self.cur_tab[idx].set(to);
-        let path = self.pane(idx).borrow().path.clone();
+        let (path, home) = {
+            let p = self.pane(idx).borrow();
+            let home = (p.lock == TabLock::Roam
+                && !p.home.as_os_str().is_empty()
+                && !same_dir(&p.path, &p.home))
+            .then(|| p.home.clone());
+            (p.path.clone(), home)
+        };
         self.set_addr(idx, &path);
         self.update_tab_labels(idx);
         self.update_status(idx);
-        self.refresh(idx);
+        match home {
+            // 可切换目录的锁定标签：离开期间走到哪都不算数，切回来就回家。
+            // 记进历史，想回刚才那处按一下后退就行。家还在不在不在这里查：那是一次
+            // 同步的磁盘访问，家在断开的网络盘上会卡住界面；交给读目录线程，读不到
+            // 就照常报错、留在原处。
+            Some(home) => self.navigate(idx, home, None, true),
+            None => self.refresh(idx),
+        }
     }
 
     /// 在当前标签旁新开一个标签（复制当前目录、排序与列宽），并切过去。
     pub fn new_tab(self: &Rc<Self>, idx: usize, path: Option<PathBuf>) {
-        let (path, sort, columns) = {
+        let (path, sort, columns, view) = {
             let p = self.pane(idx).borrow();
             let cur = p.pending_path.clone().unwrap_or_else(|| p.path.clone());
-            (path.unwrap_or(cur), p.sort, p.columns.clone())
+            (path.unwrap_or(cur), p.sort, p.columns.clone(), p.view)
         };
         let cur = self.cur_tab[idx].get();
-        self.tabs[idx]
-            .borrow_mut()
-            .insert(cur + 1, Some(PaneState::new(path, sort, columns)));
+        // 视图跟着当前标签走，与排序、列宽一样：刚把这一栏调成大图标就开个新标签，
+        // 新标签弹回详细模式的话，用户要为每个标签再调一遍。
+        let mut st = PaneState::new(path, sort, columns);
+        st.view = view;
+        self.tabs[idx].borrow_mut().insert(cur + 1, Some(st));
         self.switch_tab(idx, cur + 1);
     }
 
@@ -1607,7 +1925,7 @@ impl AppCtx {
         if n <= 1 {
             return CloseTab::Last;
         }
-        if self.pane(idx).borrow().locked {
+        if self.pane(idx).borrow().lock.is_locked() {
             return CloseTab::Locked;
         }
         let closing = self.pane(idx).borrow().path.clone();
@@ -2317,8 +2635,11 @@ impl AppCtx {
         for i in 0..2 {
             let p = self.pane(i).borrow();
             s.panes[i].path = p.path.clone();
-            s.panes[i].tabs = self.tab_paths(i);
-            s.panes[i].locked = self.tab_locked(i);
+            let locks = self.tab_locks(i);
+            s.panes[i].tabs = self.tab_session_paths(i);
+            s.panes[i].locked = locks.iter().map(|l| l.is_locked()).collect();
+            s.panes[i].roam = locks.iter().map(|l| *l == TabLock::Roam).collect();
+            s.panes[i].names = self.tab_names(i);
             s.panes[i].tab = self.cur_tab[i].get();
             s.panes[i].sort = p.sort;
             s.panes[i].column_widths = p
@@ -2328,6 +2649,7 @@ impl AppCtx {
                 .collect();
             s.panes[i].columns = p.columns.iter().map(|c| c.id.id().to_string()).collect();
             s.panes[i].view = p.view.id().to_string();
+            s.panes[i].views = self.tab_views(i);
         }
         s
     }
@@ -2421,7 +2743,7 @@ fn load_colors(dir: &Path) -> windfm_core::colors::ColorsConfig {
 }
 
 /// 标签标题：目录名，根目录用盘符 / `/`。
-fn tab_title(p: &Path) -> String {
+pub(crate) fn tab_title(p: &Path) -> String {
     match p.file_name() {
         Some(n) => n.to_string_lossy().into_owned(),
         None => {
