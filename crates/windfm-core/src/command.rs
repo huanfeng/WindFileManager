@@ -134,6 +134,7 @@ commands! {
     EditConfig = "config.edit", "编辑 config.toml";
     EditKeymap = "config.keymap", "编辑 keymap.toml";
     EditHotDirs = "config.hotdirs", "编辑 hotdirs.toml";
+    EditColors = "config.colors", "编辑 colors.toml（文件着色）";
     ReloadConfig = "config.reload", "重新加载配置";
 }
 

@@ -137,6 +137,7 @@ const MENUS: &[MenuDef] = &[
             Some(Command::EditConfig),
             Some(Command::EditKeymap),
             Some(Command::EditHotDirs),
+            Some(Command::EditColors),
             Some(Command::OpenConfigDir),
             None,
             Some(Command::ReloadConfig),

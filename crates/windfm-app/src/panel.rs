@@ -317,6 +317,62 @@ fn ellipsize(text: &str, max_w: i32, mut measure: impl FnMut(&str) -> i32) -> St
     cand(lo)
 }
 
+/// 画一个文件名，**主名与后缀分别上色**（为什么要分，见 `windfm_core::colors` 模块文档）。
+///
+/// 两段同色时直接走 [`draw_cell_text`]。这不只是省一次绘制：分两段画时第二段的 x
+/// 由第一段的实测宽度决定，而"逐段测量再拼接"与"整串一次排版"在带字距调整的字体
+/// 下会差出一两像素。同色时那点偏差白白引进来，不划算。
+fn draw_split_name(
+    canvas: &mut dyn Canvas,
+    cell: Rect,
+    name: &str,
+    ext: &str,
+    stem_c: Color,
+    ext_c: Color,
+) {
+    // 没有后缀（目录、无扩展名、`.gitignore` 这类）或两段同色 → 没有可分的
+    if ext.is_empty() || stem_c == ext_c || cell.w <= 0 || name.len() <= ext.len() {
+        draw_cell_text(canvas, cell, name, stem_c, Align::Start);
+        return;
+    }
+    let ts = text_style();
+    let inner = Rect::new(cell.x + PAD, cell.y, (cell.w - PAD * 2).max(0), cell.h);
+    // `name == stem + "." + ext`。点归后缀那一段——".exe" 读起来本来就是一个整体。
+    let (head, tail) = name.split_at(name.len() - ext.len() - 1);
+    let tail_w = canvas.measure_text(tail, &ts).w;
+    let head_shown;
+    let head = if canvas.measure_text(head, &ts).w + tail_w <= inner.w {
+        head
+    } else if tail_w + canvas.measure_text("…", &ts).w <= inner.w {
+        // 放不下就省略**主名**、保住后缀：后缀正是这里要传达的那半份信息，
+        // 截掉它等于这一整套分段着色白做
+        head_shown = ellipsize(head, inner.w - tail_w, |s| canvas.measure_text(s, &ts).w);
+        head_shown.as_str()
+    } else {
+        // 窄到连后缀都放不下 → 退回整串省略，分段就此作罢
+        draw_cell_text(canvas, cell, name, stem_c, Align::Start);
+        return;
+    };
+    let head_w = canvas.measure_text(head, &ts).w;
+    canvas.save();
+    canvas.clip_rect(inner);
+    canvas.draw_text(
+        head,
+        Rect::new(inner.x, inner.y, WIDE, inner.h),
+        stem_c,
+        Align::Start,
+        &ts,
+    );
+    canvas.draw_text(
+        tail,
+        Rect::new(inner.x + head_w, inner.y, WIDE, inner.h),
+        ext_c,
+        Align::Start,
+        &ts,
+    );
+    canvas.restore();
+}
+
 // ---------------------------------------------------------------------------
 // 表头
 // ---------------------------------------------------------------------------
@@ -1701,17 +1757,23 @@ impl Widget for Body {
                     &Paint::fill(pal.accent.scale_alpha(0.9)),
                 );
             }
-            // 前景：标记用强调色；否则查着色规则（可执行 / 压缩包 / 图片 / 今天新增…）；
-            // 再否则隐藏文件淡字、普通文件正文色
-            let fg = if marked {
-                pal.accent
-            } else if let Some((r, g, b)) = colors.color_for(e, dark, now) {
-                Color::rgb(r, g, b)
-            } else if e.attrs.hidden || e.attrs.system {
+            // 前景分两段：主名说"多新"、后缀说"是什么类型"（见 windfm_core::colors）。
+            // 标记项整行强调色——它此刻表达的是"我选了它"，压过其余一切。
+            // 两段各自缺省时：隐藏 / 系统文件淡字，普通文件正文色。
+            let base = if e.attrs.hidden || e.attrs.system {
                 pal.text_muted
             } else {
                 pal.text
             };
+            let ec = colors.colors_for(e, dark, now);
+            let pick = |c: Option<(u8, u8, u8)>| match c {
+                _ if marked => pal.accent,
+                Some((r, g, b)) => Color::rgb(r, g, b),
+                None => base,
+            };
+            // `fg` 是这一行的"主色"：主名、大小、修改时间都用它
+            let fg = pick(ec.stem);
+            let ext_fg = pick(ec.ext);
             if p.view != ViewMode::Details {
                 let icon_px = if p.view == ViewMode::Icons {
                     crate::view::ICON_IMAGE
@@ -1748,7 +1810,10 @@ impl Widget for Body {
                 if p.view == ViewMode::Icons {
                     let top = row.y + 6 + icon_px + 2;
                     let h = (row.bottom() - top - 4).max(0);
-                    draw_name_lines(canvas, Rect::new(row.x, top, row.w, h), text, fg);
+                    // 大图标模式名字要折成两行，折点落在后缀中间的话分段色就成了
+                    // 一道莫名其妙的断色。这个模式退回单色，且**取类型色**——
+                    // 一屏几十个缩略图，"这是什么"比"这有多新"更要紧。
+                    draw_name_lines(canvas, Rect::new(row.x, top, row.w, h), text, ext_fg);
                 } else {
                     let tc = Rect::new(
                         row.x + icon_px + PAD,
@@ -1756,7 +1821,7 @@ impl Widget for Body {
                         (row.w - icon_px - PAD).max(0),
                         row.h,
                     );
-                    draw_cell_text(canvas, tc, text, fg, Align::Start);
+                    draw_split_name(canvas, tc, text, e.ext(), fg, ext_fg);
                 }
                 continue;
             }
@@ -1793,10 +1858,13 @@ impl Widget for Body {
                             &e.name
                         };
                         let text_cell = Rect::new(cx + ICON + PAD, y, cw - ICON - PAD, ROW_H);
-                        draw_cell_text(canvas, text_cell, text, fg, Align::Start);
+                        // 有独立的"扩展名"列时名称列只剩主名，后缀色归那一列管，
+                        // 这里就没有可分的了（传空后缀 → 走单段快路）。
+                        let split_ext = if has_ext_col { "" } else { e.ext() };
+                        draw_split_name(canvas, text_cell, text, split_ext, fg, ext_fg);
                     }
                     ColumnId::Ext => {
-                        draw_cell_text(canvas, cell, e.ext(), fg, Align::Start);
+                        draw_cell_text(canvas, cell, e.ext(), ext_fg, Align::Start);
                     }
                     ColumnId::Size => {
                         let s = match (e.is_dir_like(), e.size) {

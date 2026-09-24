@@ -687,10 +687,11 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
                 ctx.toast_err(e);
             }
         }
-        Command::EditConfig | Command::EditKeymap | Command::EditHotDirs => {
+        Command::EditConfig | Command::EditKeymap | Command::EditHotDirs | Command::EditColors => {
             let name = match cmd {
                 Command::EditConfig => "config.toml",
                 Command::EditKeymap => "keymap.toml",
+                Command::EditColors => "colors.toml",
                 _ => "hotdirs.toml",
             };
             let path = app.config_dir.join(name);
@@ -704,6 +705,9 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
                         &path,
                         &windfm_core::config::KeymapConfig::default(),
                     ),
+                    Command::EditColors => {
+                        windfm_core::config::save_toml(&path, &*app.colors.borrow())
+                    }
                     _ => windfm_core::config::save_toml(
                         &path,
                         &windfm_core::config::HotDirsConfig {

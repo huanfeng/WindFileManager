@@ -61,6 +61,8 @@ pub struct SettingsUi {
     accent: Signal<usize>,
     accent_custom: Signal<String>,
     zebra: Signal<bool>,
+    /// `colors.toml` 的 `[age] enabled`。它不在 `config.toml` 里，所以读写都单走一条路。
+    age_colors: Signal<bool>,
     show_toolbar: Signal<bool>,
     show_drive_bar: Signal<bool>,
     show_fkey_bar: Signal<bool>,
@@ -108,6 +110,7 @@ impl SettingsUi {
             accent: signal(0),
             accent_custom: signal(String::new()),
             zebra: signal(true),
+            age_colors: signal(true),
             show_toolbar: signal(true),
             show_drive_bar: signal(true),
             show_fkey_bar: signal(true),
@@ -187,6 +190,7 @@ impl SettingsUi {
             }
         }
         self.zebra.set(c.zebra);
+        self.age_colors.set(app.colors.borrow().age.enabled);
         self.show_toolbar.set(c.show_toolbar);
         self.show_drive_bar.set(c.show_drive_bar);
         self.show_fkey_bar.set(c.show_fkey_bar);
@@ -329,6 +333,21 @@ impl SettingsUi {
         app.show_hidden.set(cfg.show_hidden);
         for i in 0..2 {
             app.pane(i).borrow_mut().sort.dirs_first = cfg.dirs_first;
+        }
+        // 着色规则在 colors.toml 里，不在 config.toml：这里只管那个总开关，
+        // 档位与具体颜色由用户直接编辑那个文件（配置 → 编辑 colors.toml）。
+        // 必须赶在 reload_config 之前写，否则下一句会把内存里的改动读回旧值。
+        {
+            let mut colors = app.colors.borrow().clone();
+            if colors.age.enabled != self.age_colors.get() {
+                colors.age.enabled = self.age_colors.get();
+                if let Err(e) =
+                    windfm_core::config::save_toml(&app.config_dir.join("colors.toml"), &colors)
+                {
+                    ctx.toast_err(e);
+                    return false;
+                }
+            }
         }
         let note = app.reload_config();
         app.refresh_both();
@@ -619,7 +638,12 @@ fn page_body(app: &Rc<AppCtx>, id: usize) -> Element {
                 Element::checkbox("目录始终排在文件前", s.dirs_first),
                 Element::checkbox("显示隐藏 / 系统文件", s.show_hidden),
                 Element::checkbox("列表隔行淡底（斑马纹）", s.zebra),
-                note("每一栏当前用的是哪种视图记在会话里，关掉再开还是原样。"),
+                Element::checkbox("按修改时间给文件名上色（越新越暖）", s.age_colors),
+                note(
+                    "视图按标签记，切回某个标签还是它原来的样子；工具栏上有三段切换。\n\
+                     文件名分两段上色：主名说它有多新，后缀说它是什么类型。档位天数与\n\
+                     每一档的颜色在 colors.toml 里改（配置 → 编辑 colors.toml）。",
+                ),
             ],
         ),
         PAGE_FORMAT => page(
