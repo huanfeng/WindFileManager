@@ -216,6 +216,14 @@ impl Collector {
         if path.is_empty() {
             return;
         }
+        // 名字来自不可信的包：带 `..` 段或盘符（`C:`、`x:stream`）的条目，拼到解压目标
+        // 上会跑出目标目录（Zip Slip）。直接不收进索引，后面的复制、解压、预览都看不见它。
+        if path
+            .split('/')
+            .any(|seg| seg == ".." || seg == "." || seg.contains(':'))
+        {
+            return;
+        }
         let mut parent = path.as_str();
         while let Some(i) = parent.rfind('/') {
             parent = &parent[..i];
@@ -1444,5 +1452,22 @@ mod tests {
         assert!(!is_archive_name("tar"));
         assert_eq!(norm_name("./a\\b/"), "a/b");
         assert_eq!(norm_name("/x"), "x");
+    }
+
+    #[test]
+    fn 跑出目录的条目名不进索引() {
+        let mut c = Collector::default();
+        for raw in [
+            "ok/a.txt",
+            "../evil.txt",
+            "ok/../../evil2",
+            "C:/x",
+            "a/./b",
+            "s:ads",
+        ] {
+            c.push(raw, false, 1, None);
+        }
+        let names: Vec<_> = c.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(names, vec!["ok", "ok/a.txt"]);
     }
 }
