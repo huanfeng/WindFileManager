@@ -280,6 +280,14 @@ thread_local! {
     static CACHE: RefCell<HashMap<IconKey, Rc<Image>>> = RefCell::new(HashMap::new());
 }
 
+/// 同 [`image`]，但名字不必是 `'static`、也不进缓存：给那些**建一次就不变**的控件
+/// （工具栏按钮，图标名来自配置文件）在构造时光栅好，此后每帧直接画。
+pub fn image_once(name: &str, color: Color, px: u32) -> Option<Rc<Image>> {
+    let src = svg(name)?;
+    let img = Image::from_svg_bytes(src.as_bytes(), Some(px * 2)).ok()?;
+    Some(Rc::new(img.tinted(color)))
+}
+
 /// 自绘控件用：按名字取着好色、光栅到 `px` 逻辑像素边长的位图（缓存）。
 ///
 /// `px` 是逻辑边长，位图按 2× 光栅化再由 `draw_image` 缩放，高 DPI 下也够清晰；

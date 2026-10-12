@@ -340,7 +340,6 @@ fn pane_column(app: Rc<AppCtx>, idx: usize) -> Element {
         .spacing(2)
         .on_drop_files(move |ctx, paths| commands::drop_external(&app_drop, ctx, idx, paths))
         .child(chrome::DriveBar::element(app.clone(), idx))
-        .child(address)
         .child(
             // 面板本体：一块圆角的表面卡片，边线用最淡的分隔色——两栏之间靠留白与卡片
             // 边界区分，不再画深色框线。
@@ -356,6 +355,21 @@ fn pane_column(app: Rc<AppCtx>, idx: usize) -> Element {
                 .border_role(Role::Divider, 1)
                 .corner(6.0)
                 .child(chrome::TabStrip::element(app.clone(), idx))
+                // 地址行属于标签：它说的正是"这个标签此刻在哪"，所以放在活动标签
+                // 咬开的那个口子下面，而不是标签条外面——切标签时它跟着一起换。
+                .child(
+                    Element::row()
+                        .width_match()
+                        .height(36)
+                        .padding_xy(4, 0)
+                        .spacing(2)
+                        .cross(Align::Center)
+                        .child(chrome::pane_nav_button(&app, idx, Command::Back))
+                        .child(chrome::pane_nav_button(&app, idx, Command::Forward))
+                        .child(chrome::pane_nav_button(&app, idx, Command::Up))
+                        .child(address.weight(1.0))
+                        .child(chrome::pane_nav_button(&app, idx, Command::Refresh)),
+                )
                 .child(header)
                 .child(body),
         )

@@ -64,6 +64,7 @@ pub struct SettingsUi {
     /// `colors.toml` 的 `[age] enabled`。它不在 `config.toml` 里，所以读写都单走一条路。
     age_colors: Signal<bool>,
     show_toolbar: Signal<bool>,
+    toolbar_labels: Signal<bool>,
     show_drive_bar: Signal<bool>,
     show_fkey_bar: Signal<bool>,
     show_vbar: Signal<bool>,
@@ -109,9 +110,10 @@ impl SettingsUi {
             theme_mode: signal(0),
             accent: signal(0),
             accent_custom: signal(String::new()),
-            zebra: signal(true),
+            zebra: signal(false),
             age_colors: signal(true),
             show_toolbar: signal(true),
+            toolbar_labels: signal(true),
             show_drive_bar: signal(true),
             show_fkey_bar: signal(true),
             show_vbar: signal(true),
@@ -192,6 +194,7 @@ impl SettingsUi {
         self.zebra.set(c.zebra);
         self.age_colors.set(app.colors.borrow().age.enabled);
         self.show_toolbar.set(c.show_toolbar);
+        self.toolbar_labels.set(c.toolbar_labels);
         self.show_drive_bar.set(c.show_drive_bar);
         self.show_fkey_bar.set(c.show_fkey_bar);
         self.show_vbar.set(c.show_vbar);
@@ -301,6 +304,7 @@ impl SettingsUi {
         };
         cfg.zebra = self.zebra.get();
         cfg.show_toolbar = self.show_toolbar.get();
+        cfg.toolbar_labels = self.toolbar_labels.get();
         cfg.show_drive_bar = self.show_drive_bar.get();
         cfg.show_fkey_bar = self.show_fkey_bar.get();
         cfg.show_vbar = self.show_vbar.get();
@@ -665,6 +669,7 @@ fn page_body(app: &Rc<AppCtx>, id: usize) -> Element {
             "",
             vec![
                 Element::checkbox("显示顶部工具栏", s.show_toolbar),
+                Element::checkbox("工具栏按钮显示文字（新建、复制、删除…）", s.toolbar_labels),
                 Element::checkbox("显示驱动器栏", s.show_drive_bar),
                 Element::checkbox("显示底部功能键栏（F2…F8）", s.show_fkey_bar),
                 Element::checkbox("双栏之间显示竖向快捷栏", s.show_vbar),

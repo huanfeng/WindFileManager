@@ -1,11 +1,11 @@
 //! 主题：从 `config.toml` 的 `theme` / `accent` 派生 windui 主题。
 //!
-//! 只改调色板里与强调色相关的几个槽位，其余（间距、圆角、各控件主题）沿用 windui 的
-//! 浅色 / 深色默认——它们已经和 Windows 11 / macOS 的现代控件观感对齐，应用层只需要
-//! 决定"明暗"和"品牌色"两件事。
+//! 调色板是 WindFM 自己的一套（[`light_palette`] / [`dark_palette`]），其余（间距、圆角、
+//! 各控件主题）沿用 windui 的浅色 / 深色默认——它们已经和 Windows 11 / macOS 的现代控件
+//! 观感对齐。配置里的 `accent` 再覆盖强调色那几个槽位。
 
 use windui::geometry::Color;
-use windui::theme::Theme;
+use windui::theme::{Palette, Theme};
 
 use windfm_core::config::ThemeMode;
 use windfm_core::Config;
@@ -27,6 +27,11 @@ pub fn build(cfg: &Config) -> Theme {
     } else {
         Theme::default()
     };
+    t.palette = if dark {
+        dark_palette()
+    } else {
+        light_palette()
+    };
     if let Some(c) = parse_accent(&cfg.accent) {
         let p = &mut t.palette;
         p.accent = c;
@@ -41,6 +46,64 @@ pub fn build(cfg: &Config) -> Theme {
         p.on_accent = c.pick_fg(Color::hex(0x111111), Color::WHITE);
     }
     t
+}
+
+/// 浅色调色板：取自设计稿（Windows 11 文件管理器那一路的冷灰蓝）。
+///
+/// 层次靠三档底色拉开：窗口外壳（菜单、工具栏、驱动器栏）是带一点蓝的浅灰 `bg`，
+/// 面板卡片与地址栏是纯白 `surface`，标签条这类过渡用 `surface_alt`。正文近黑，
+/// 日期 / 大小 / 表头这些次要信息退到 `text_muted` 的灰——设计稿里一眼先看到名字，
+/// 靠的就是这一档灰。
+pub fn light_palette() -> Palette {
+    Palette {
+        accent: Color::hex(0x0770D2),
+        accent_hover: Color::hex(0x2586E0),
+        accent_active: Color::hex(0x055DAF),
+        on_accent: Color::WHITE,
+        bg: Color::hex(0xEEF2F7),
+        surface: Color::WHITE,
+        surface_alt: Color::hex(0xF5F7FA),
+        surface_inverse: Color::hex(0x2B2F36),
+        on_surface_inverse: Color::hex(0xF3F5F8),
+        text: Color::hex(0x1B1D22),
+        text_muted: Color::hex(0x5A6272),
+        text_subtle: Color::hex(0x8A919C),
+        text_disabled: Color::hex(0xB4BAC3),
+        border: Color::hex(0xD3DBE5),
+        track: Color::hex(0xD3DBE5),
+        placeholder: Color::hex(0xA2A9B4),
+        divider: Color::hex(0xE3E8EF),
+        danger: Color::hex(0xD93A3F),
+        success: Color::hex(0x2E9A4A),
+        warning: Color::hex(0xC96F0A),
+    }
+}
+
+/// 深色调色板：设计稿只有浅色，这里按同一套层次（外壳 < 卡片 < 过渡）与同一个冷色调
+/// 推出来，强调色提亮一档保证在深底上的对比。
+pub fn dark_palette() -> Palette {
+    Palette {
+        accent: Color::hex(0x4B9BEF),
+        accent_hover: Color::hex(0x6AAEF4),
+        accent_active: Color::hex(0x3584D8),
+        on_accent: Color::WHITE,
+        bg: Color::hex(0x1C2027),
+        surface: Color::hex(0x252A32),
+        surface_alt: Color::hex(0x2B313A),
+        surface_inverse: Color::hex(0xE6E9EE),
+        on_surface_inverse: Color::hex(0x1C2027),
+        text: Color::hex(0xE6E9EE),
+        text_muted: Color::hex(0xA0A8B5),
+        text_subtle: Color::hex(0x7C8594),
+        text_disabled: Color::hex(0x59616E),
+        border: Color::hex(0x3A414D),
+        track: Color::hex(0x363D48),
+        placeholder: Color::hex(0x6E7684),
+        divider: Color::hex(0x323843),
+        danger: Color::hex(0xE5484D),
+        success: Color::hex(0x3FB950),
+        warning: Color::hex(0xD29922),
+    }
 }
 
 /// `#RRGGBB` / `#RGB` → 颜色；空串或格式错返回 None。
@@ -78,9 +141,9 @@ mod tests {
             (0x2E, 0x9E, 0x5B)
         );
         assert_ne!(t.palette.accent_hover, t.palette.accent);
-        // 没写强调色时保持 windui 默认
+        // 没写强调色时用 WindFM 自己的调色板
         cfg.accent.clear();
         let d = build(&cfg);
-        assert_eq!(d.palette.accent, Theme::default().palette.accent);
+        assert_eq!(d.palette.accent, light_palette().accent);
     }
 }

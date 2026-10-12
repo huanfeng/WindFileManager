@@ -149,6 +149,9 @@ pub struct Config {
     pub unpack_separate_subdirs: bool,
     /// 顶部工具栏。
     pub show_toolbar: bool,
+    /// 工具栏按钮显示文字（只对 `show_label` 的项起作用）。窗口窄、或只认图标的熟手
+    /// 关掉它，整条栏回到纯图标。
+    pub toolbar_labels: bool,
     /// 每栏顶部的驱动器栏。
     pub show_drive_bar: bool,
     /// 窗口底部的功能键栏（F2…F8）。键盘熟手可以关掉省一行。
@@ -243,9 +246,11 @@ impl Default for Config {
             renderer: "auto".to_string(),
             theme: ThemeMode::System,
             accent: String::new(),
-            zebra: true,
+            // 默认不要斑马纹：行底已有悬停 / 选中两档淡色，再隔行铺一层就花了
+            zebra: false,
             unpack_separate_subdirs: true,
             show_toolbar: true,
+            toolbar_labels: true,
             show_drive_bar: true,
             show_fkey_bar: true,
             show_vbar: true,
@@ -319,6 +324,9 @@ pub struct ToolbarItem {
     pub tooltip: String,
     /// 内置图标名（Lucide 命名，如 `arrow-left`）。空串：命令按默认表取；`none` 强制文字按钮。
     pub icon: String,
+    /// 图标旁边也显示文字（`label`，空则用命令名）。总开关是 [`Config::toolbar_labels`]，
+    /// 关掉时一律只显示图标。
+    pub show_label: bool,
 }
 
 impl ToolbarItem {
@@ -329,7 +337,13 @@ impl ToolbarItem {
             label: label.into(),
             tooltip: String::new(),
             icon: String::new(),
+            show_label: false,
         }
+    }
+    /// 图标旁带文字（见 [`Self::show_label`]）。
+    pub fn labeled(mut self) -> Self {
+        self.show_label = true;
+        self
     }
     /// 视图模式分段控件（详细 / 列表 / 大图标）。它是自绘的一整块，没有 `id`。
     pub fn view_switch() -> Self {
@@ -395,15 +409,26 @@ impl Default for ToolbarConfig {
                 ToolbarItem::command("up", "上级目录"),
                 ToolbarItem::command("refresh", "刷新"),
                 ToolbarItem::separator(),
-                ToolbarItem::command("goto", "跳转到路径"),
-                ToolbarItem::command("hotdirs.menu", "常用目录"),
+                // 对文件动手的操作带文字（设计稿的布局）：图标再直观，"剪切"和"移动"、
+                // "压缩"和"归档"也要先认一下；导航与开关类是纯图标，谁都认得。
+                ToolbarItem::command("mkdir", "新建").labeled(),
+                ToolbarItem::separator(),
+                ToolbarItem::command("clipboard.cut", "剪切").labeled(),
+                ToolbarItem::command("clipboard.copy", "复制").labeled(),
+                ToolbarItem::command("clipboard.paste", "粘贴").labeled(),
+                ToolbarItem::command("delete", "删除").labeled(),
+                ToolbarItem::command("rename", "重命名").labeled(),
+                ToolbarItem::separator(),
+                ToolbarItem::command("pack", "压缩").labeled(),
+                ToolbarItem::command("view.quick", "预览").labeled(),
                 ToolbarItem::separator(),
                 // 视图切换：一组单选式分段控件（当前模式那一段点亮）。
                 // 放在工具栏而不是只藏进菜单：换视图是"看一眼就想换回来"的高频动作。
                 ToolbarItem::view_switch(),
                 ToolbarItem::separator(),
+                ToolbarItem::command("goto", "跳转到路径"),
+                ToolbarItem::command("hotdirs.menu", "常用目录"),
                 ToolbarItem::command("toggle_hidden", "显示隐藏文件"),
-                ToolbarItem::command("view.quick", "快速预览"),
                 ToolbarItem::command("layout.toggle", "单栏 / 双栏"),
                 ToolbarItem::command("tree.toggle", "目录树"),
                 ToolbarItem::command("terminal", "在此打开终端"),
@@ -576,7 +601,7 @@ mod tests {
         std::fs::create_dir_all(d.join("config.d")).unwrap();
         std::fs::write(
             d.join("config.toml"),
-            "editor = \"notepad\"\nzebra = false\n[[tools]]\nid = \"a\"\nexe = \"a.exe\"\n",
+            "editor = \"notepad\"\nzebra = true\n[[tools]]\nid = \"a\"\nexe = \"a.exe\"\n",
         )
         .unwrap();
         std::fs::write(
@@ -599,7 +624,7 @@ mod tests {
         assert!(notes.is_empty(), "{notes:?}");
         assert_eq!(c.editor, "vim", "字典序靠后的片段覆盖靠前的");
         assert_eq!(c.theme, ThemeMode::Dark);
-        assert!(!c.zebra, "主文件里的值没被片段动过就保留");
+        assert!(c.zebra, "主文件里的值没被片段动过就保留");
         let ids: Vec<&str> = c.tools.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, vec!["a", "b", "c"], "tools 三层追加而不是替换");
         // 坏文件只记一条，其余层照常
@@ -635,17 +660,18 @@ id = \"extra\"
         assert_eq!(before.tools.len(), 2);
         assert_eq!(before.editor, "code");
         let mut c = before.clone();
-        c.zebra = false;
+        // 取与默认值相反的值，才算"本次改过的键"
+        c.zebra = !Config::default().zebra;
         save_main_config(&d, &before, &c).unwrap();
         let (c2, _) = load_config_layered(&d);
         let ids: Vec<&str> = c2.tools.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, vec!["own", "extra"], "写回后再加载不重复");
-        assert!(!c2.zebra);
+        assert_eq!(c2.zebra, c.zebra);
         // 片段里的 editor 没被烧进主文件：主文件单独读还是默认
         let main_only: Config =
             toml::from_str(&std::fs::read_to_string(d.join("config.toml")).unwrap()).unwrap();
         assert_eq!(main_only.editor, "", "片段的值不进主文件");
-        assert!(!main_only.zebra, "本次改的键进了主文件");
+        assert_eq!(main_only.zebra, c.zebra, "本次改的键进了主文件");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -656,6 +682,27 @@ id = \"extra\"
         let (c, notes) = load_config_layered(&d);
         assert!(notes.is_empty());
         assert_eq!(c.editor, Config::default().editor);
+    }
+
+    /// 工具栏文字：默认布局里对文件动手的操作带字、导航纯图标；老的 toolbar.toml
+    /// 没有 `show_label` 这一键，读进来必须还是纯图标——升级不该让别人的工具栏变样。
+    #[test]
+    fn 工具栏文字_默认只给操作项_老配置保持纯图标() {
+        assert!(Config::default().toolbar_labels);
+        let tb = ToolbarConfig::default();
+        let labeled = |id: &str| {
+            tb.items
+                .iter()
+                .find(|it| it.id == id)
+                .map(|it| it.show_label)
+                .unwrap_or_else(|| panic!("默认工具栏里应有 {id}"))
+        };
+        assert!(labeled("clipboard.copy") && labeled("delete") && labeled("mkdir"));
+        assert!(!labeled("back") && !labeled("refresh") && !labeled("settings"));
+
+        let old: ToolbarConfig =
+            toml::from_str("[[items]]\nkind = \"command\"\nid = \"copy\"\n").unwrap();
+        assert!(!old.items[0].show_label);
     }
 
     #[test]

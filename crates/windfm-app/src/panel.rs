@@ -1718,21 +1718,23 @@ impl Widget for Body {
                     &Paint::fill(pal.surface_alt.scale_alpha(0.45)),
                 );
             }
-            // 高亮：悬停 → 标记 → 光标（聚焦栏用强调色，非聚焦栏用中性淡底）
+            // 高亮：悬停 → 标记 → 光标（聚焦栏用强调色，非聚焦栏用中性淡底）。
+            // 选中底取设计稿那种很淡的蓝（强调色 12% 左右叠在白底上），字不反白——
+            // 高亮只是"标一下"，不该把整行变成一块需要重新辨认的色块。
             let mut bg: Option<Color> = None;
             if self.hover == Some(i) {
-                bg = Some(pal.text.scale_alpha(0.06));
+                bg = Some(pal.text.scale_alpha(0.045));
             }
             if marked {
-                bg = Some(pal.accent.scale_alpha(0.16));
+                bg = Some(pal.accent.scale_alpha(0.14));
             }
             if is_cursor {
                 bg = Some(if focused {
-                    pal.accent.scale_alpha(if marked { 0.30 } else { 0.20 })
+                    pal.accent.scale_alpha(if marked { 0.24 } else { 0.12 })
                 } else if marked {
-                    pal.accent.scale_alpha(0.16)
+                    pal.accent.scale_alpha(0.14)
                 } else {
-                    pal.text.scale_alpha(0.08)
+                    pal.text.scale_alpha(0.06)
                 });
             }
             let hi = inset(row);
@@ -1754,7 +1756,9 @@ impl Widget for Body {
                     hi.h as f32 - 1.0,
                     4.0,
                     1.0,
-                    &Paint::fill(pal.accent.scale_alpha(0.9)),
+                    // 光标框收淡：设计稿的选中行没有描边，但 TC 的光标与标记是两回事，
+                    // 得留一道能分辨"光标在这、但它没被标记"的细边
+                    &Paint::fill(pal.accent.scale_alpha(0.45)),
                 );
             }
             // 前景分两段：主名说"多新"、后缀说"是什么类型"（见 windfm_core::colors）。
@@ -1771,9 +1775,11 @@ impl Widget for Body {
                 Some((r, g, b)) => Color::rgb(r, g, b),
                 None => base,
             };
-            // `fg` 是这一行的"主色"：主名、大小、修改时间都用它
             let fg = pick(ec.stem);
             let ext_fg = pick(ec.ext);
+            // 大小、时间这些次要列退到灰字（设计稿的层次：先看到名字，再看到别的）。
+            // 标记项照旧整行强调色。
+            let meta_fg = if marked { pal.accent } else { pal.text_muted };
             if p.view != ViewMode::Details {
                 let icon_px = if p.view == ViewMode::Icons {
                     crate::view::ICON_IMAGE
@@ -1878,14 +1884,14 @@ impl Widget for Body {
                             }
                             (false, None) => String::new(),
                         };
-                        draw_cell_text(canvas, cell, &s, fg, Align::End);
+                        draw_cell_text(canvas, cell, &s, meta_fg, Align::End);
                     }
                     ColumnId::Modified => {
                         let s = e
                             .modified
                             .map(|t| format_time(t, &date_fmt))
                             .unwrap_or_default();
-                        draw_cell_text(canvas, cell, &s, fg, Align::Start);
+                        draw_cell_text(canvas, cell, &s, meta_fg, Align::Start);
                     }
                 }
             }

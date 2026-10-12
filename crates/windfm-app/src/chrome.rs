@@ -145,6 +145,29 @@ fn cmd_tip(app: &AppCtx, cmd: Command, label: &str) -> String {
     }
 }
 
+/// 地址行两侧的导航按钮（← → ↑ 与刷新）：作用于**这一栏**，而不是工具栏那样
+/// 作用于活动栏——它们就长在这一栏的卡片里，点哪一栏的就该动哪一栏。
+pub fn pane_nav_button(app: &Rc<AppCtx>, pane: usize, cmd: Command) -> Element {
+    let th = windui::theme::current();
+    let icon = svg_icons::default_icon_for(cmd.id()).unwrap_or("circle-help");
+    let Some(content) = svg_icons::content(icon, th.palette.text_muted) else {
+        return Element::leaf().width(0).height(0);
+    };
+    let app_run = app.clone();
+    let app_en = app.clone();
+    Element::icon_button_content(content)
+        .size(28, 26)
+        .corner(6.0)
+        .focusable(false)
+        .tooltip(cmd_tip(app, cmd, ""))
+        .on_click(move |ctx| {
+            app_run.active.set(pane);
+            commands::dispatch(&app_run, ctx, cmd, pane);
+            app_run.refocus_panel();
+        })
+        .enabled_when(move || commands::is_enabled(&app_en, cmd, pane))
+}
+
 /// 开关类命令当前是否"开着"（图标用强调色）。
 fn toggle_state(app: &AppCtx, cmd: Command) -> Option<bool> {
     Some(match cmd {
@@ -262,7 +285,19 @@ fn toolbar_item(app: &Rc<AppCtx>, it: &windfm_core::config::ToolbarItem) -> Elem
                 // 置灰。用 enabled_when 而不是重建工具栏，导航一次就不必重搭整条栏。
                 let app_en = app.clone();
                 let enabled = move || commands::is_enabled(&app_en, cmd, app_en.active_pane());
-                match icon_name(&it.icon, Some(&it.id)) {
+                let icon = icon_name(&it.icon, Some(&it.id));
+                let want_label = it.show_label && app.config.borrow().toolbar_labels;
+                if let (Some(icon), true) = (icon, want_label) {
+                    let label = if it.label.is_empty() {
+                        cmd.label()
+                    } else {
+                        it.label.as_str()
+                    };
+                    if let Some(b) = LabeledButton::element(icon, label, on, run.clone()) {
+                        return b.tooltip(tip).enabled_when(enabled);
+                    }
+                }
+                match icon {
                     Some(icon) => match icon_button(icon, &tip, on) {
                         Some(b) => b.on_click(run).enabled_when(enabled),
                         None => text_button(&it.label, &tip)
@@ -281,6 +316,152 @@ fn toolbar_item(app: &Rc<AppCtx>, it: &windfm_core::config::ToolbarItem) -> Elem
             }
             None => text_button(&format!("?{}", it.id), "toolbar.toml 里无法识别的命令"),
         },
+    }
+}
+
+/// 图标 + 文字的工具栏按钮（设计稿里"新建 / 剪切 / 复制…"那一排）。
+///
+/// 自绘而不是拿 `row().clickable()` 拼：置灰时图标与文字要一起变淡，而拼出来的
+/// 图片子节点不认父节点的禁用态；hover / 按下 / 开关态的底色也要与旁边的纯图标
+/// 按钮是同一套。
+pub struct LabeledButton {
+    label: String,
+    /// 三种状态的图标：正常 / 开着（强调色）/ 置灰。构造时各光栅一次。
+    icons: [Option<Rc<windui::render::image::Image>>; 3],
+    on: Option<bool>,
+    run: Box<dyn FnMut(&mut EventCtx)>,
+    hover: bool,
+    pressed: bool,
+}
+
+const LB_ICON: i32 = 18;
+const LB_PAD: i32 = 8;
+const LB_GAP: i32 = 5;
+const LB_FONT: f32 = 13.0;
+
+impl LabeledButton {
+    fn element(
+        icon: &str,
+        label: &str,
+        on: Option<bool>,
+        run: impl FnMut(&mut EventCtx) + 'static,
+    ) -> Option<Element> {
+        let th = windui::theme::current();
+        let pal = &th.palette;
+        let px = LB_ICON as u32;
+        let normal = svg_icons::image_once(icon, pal.text, px)?;
+        let b = LabeledButton {
+            label: label.to_string(),
+            icons: [
+                Some(normal),
+                svg_icons::image_once(icon, pal.accent, px),
+                svg_icons::image_once(icon, pal.text_disabled, px),
+            ],
+            on,
+            run: Box::new(run),
+            hover: false,
+            pressed: false,
+        };
+        Some(Element::leaf().widget(b).height(30).margin_xy(1, 0))
+    }
+}
+
+impl Widget for LabeledButton {
+    fn measure(&self, _avail: Size, _style: &Style, text: &mut dyn TextEngine) -> Size {
+        let tw = text.measure(&self.label, &TextStyle::new(LB_FONT), None).w;
+        Size::new(LB_PAD + LB_ICON + LB_GAP + tw + LB_PAD + 2, 30)
+    }
+
+    fn paint(
+        &self,
+        bounds: Rect,
+        _content: Rect,
+        _focused: bool,
+        enabled: bool,
+        canvas: &mut dyn Canvas,
+        _style: &Style,
+    ) {
+        let th = windui::theme::current();
+        let pal = &th.palette;
+        let on = enabled && self.on == Some(true);
+        if on {
+            chip_bg(canvas, bounds, pal.accent.scale_alpha(0.14), 6.0);
+        } else if enabled && self.pressed {
+            chip_bg(canvas, bounds, pal.text.scale_alpha(PRESS_A), 6.0);
+        } else if enabled && self.hover {
+            chip_bg(canvas, bounds, pal.text.scale_alpha(HOVER_A), 6.0);
+        }
+        let k = if !enabled {
+            2
+        } else if on {
+            1
+        } else {
+            0
+        };
+        let ix = bounds.x + LB_PAD;
+        let iy = bounds.y + (bounds.h - LB_ICON) / 2;
+        if let Some(img) = self.icons[k].as_ref().or(self.icons[0].as_ref()) {
+            canvas.draw_image(
+                img,
+                Rect::new(ix, iy, LB_ICON, LB_ICON),
+                Fit::Contain,
+                0.0,
+                1.0,
+            );
+        }
+        let fg = if !enabled {
+            pal.text_disabled
+        } else if on {
+            pal.accent
+        } else {
+            pal.text
+        };
+        let tx = ix + LB_ICON + LB_GAP;
+        canvas.draw_text(
+            &self.label,
+            Rect::new(tx, bounds.y, bounds.right() - tx, bounds.h),
+            fg,
+            Align::Start,
+            &TextStyle::new(LB_FONT),
+        );
+    }
+
+    fn on_event(&mut self, ctx: &mut EventCtx, ev: &Event) -> bool {
+        let Event::Pointer(p) = ev else {
+            return false;
+        };
+        match p.kind {
+            PointerKind::Enter | PointerKind::Move => {
+                if !self.hover {
+                    self.hover = true;
+                    ctx.mark_dirty();
+                }
+                true
+            }
+            PointerKind::Leave => {
+                self.hover = false;
+                self.pressed = false;
+                ctx.mark_dirty();
+                true
+            }
+            PointerKind::Down if p.button == MouseButton::Left => {
+                self.pressed = true;
+                ctx.mark_dirty();
+                true
+            }
+            PointerKind::Up if p.button == MouseButton::Left => {
+                if std::mem::take(&mut self.pressed) {
+                    ctx.mark_dirty();
+                    (self.run)(ctx);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn cursor(&self) -> CursorShape {
+        CursorShape::Hand
     }
 }
 
@@ -1008,10 +1189,13 @@ impl Widget for TabStrip {
         let want_close = self.app.config.borrow().tabs_show_close;
 
         // 每个标签：[锁] 文字 + 内边距 + 关闭钮位（配置开了才留）
+        //
+        // 一律按**粗体**量宽：活动标签用粗体画，要是按各自的字重量，点一下标签它就
+        // 变宽几像素，右边的标签跟着整排挪动——切换标签时整条在抖。
         let ideal: Vec<i32> = labels
             .iter()
             .map(|l| {
-                let style = if l.active { &bold } else { &ts };
+                let style = &bold;
                 let lock_w = if l.lock.is_locked() { TAB_LOCK + 4 } else { 0 };
                 let close_w = if want_close { TAB_CLOSE + 4 } else { 0 };
                 (canvas.measure_text(&l.title, style).w + TAB_PAD * 2 + close_w + lock_w)
@@ -1076,6 +1260,27 @@ impl Widget for TabStrip {
         // 活动标签的 x 区间，画完标签才知道；先记下来，最后补缝合线
         let mut gap: Option<(i32, i32)> = None;
 
+        // 缝合线以上铺一层外壳色：未选中的标签落在这层底上，活动标签是卡片本色的白，
+        // 于是它像从下面的列表里长出来的一块（设计稿里浏览器式标签的观感）。
+        // 只圆上面两个角——下面接着卡片正文；再各让出 1 像素给卡片自己的边框。
+        {
+            let band = Rect::new(
+                bounds.x + 1,
+                bounds.y + 1,
+                bounds.w - 2,
+                seam_y - bounds.y - 1,
+            );
+            canvas.save();
+            canvas.clip_rect(band);
+            chip_bg(
+                canvas,
+                Rect::new(band.x, band.y, band.w, band.h + 8),
+                pal.bg.scale_alpha(0.85),
+                5.0,
+            );
+            canvas.restore();
+        }
+
         let mut hits = Vec::with_capacity(labels.len() * 2 + 2);
         let mut x = left;
         for (i, l) in labels.iter().enumerate().skip(first) {
@@ -1117,10 +1322,6 @@ impl Widget for TabStrip {
                 chip_bg(canvas, r, pal.text.scale_alpha(PRESS_A), 6.0);
             } else if hovered {
                 chip_bg(canvas, r, pal.text.scale_alpha(HOVER_A), 6.0);
-            } else {
-                // 未选中的标签略微下沉：与活动标签（同面板底色）拉开层次，
-                // 否则一排标签在同一张卡片上会糊成一片。
-                chip_bg(canvas, r, pal.text.scale_alpha(0.04), 6.0);
             }
             // 关闭钮：配置开了才画，且只在活动 / 悬停的标签上（锁定的不给——它关不掉）
             let show_close = want_close && (l.active || hovered) && !l.lock.is_locked();

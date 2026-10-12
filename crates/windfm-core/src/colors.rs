@@ -75,10 +75,10 @@ impl Default for AgeColors {
         Self {
             enabled: true,
             tiers: vec![
-                tier(1, "#C2410C", "#FB923C"),
-                tier(3, "#B45309", "#E8A33D"),
-                tier(7, "#8A6320", "#C8933C"),
-                tier(30, "#6B5A3E", "#9A8A6B"),
+                tier(1, "#B5532A", "#F09A6A"),
+                tier(3, "#A0652B", "#DDA35C"),
+                tier(7, "#8A6A3A", "#C3A170"),
+                tier(30, "#6F6250", "#A0927C"),
             ],
         }
     }
@@ -163,16 +163,16 @@ impl ColorsConfig {
                 rule(
                     "可执行",
                     &["exe", "com", "bat", "cmd", "ps1", "msi", "sh", "app"],
-                    "#1F7A3F",
-                    "#5CCB84",
+                    "#2F7D4F",
+                    "#6FC08F",
                 ),
                 rule(
                     "压缩包",
                     &[
                         "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "zst", "jar", "apk",
                     ],
-                    "#7C3AED",
-                    "#B794F6",
+                    "#7353BA",
+                    "#B49BE8",
                 ),
                 rule(
                     "图片",
@@ -180,24 +180,24 @@ impl ColorsConfig {
                         "png", "jpg", "jpeg", "gif", "bmp", "webp", "svg", "ico", "heic", "tif",
                         "tiff",
                     ],
-                    "#B45309",
-                    "#F2B450",
+                    "#A6632A",
+                    "#E0A868",
                 ),
                 rule(
                     "音视频",
                     &[
                         "mp3", "flac", "wav", "aac", "ogg", "mp4", "mkv", "avi", "mov", "webm",
                     ],
-                    "#0E7490",
-                    "#5BC8E0",
+                    "#267A8C",
+                    "#6CC0D4",
                 ),
                 rule(
                     "文档",
                     &[
                         "doc", "docx", "xls", "xlsx", "ppt", "pptx", "pdf", "md", "txt",
                     ],
-                    "#1D4ED8",
-                    "#8AB4F8",
+                    "#2F5FB3",
+                    "#8DB0EE",
                 ),
             ],
             // "今天新增"不再作为一条规则：它现在是 `age` 的第一档，
@@ -303,11 +303,11 @@ mod tests {
         // exe 命中"可执行"（排在"今天新增"之前）
         assert_eq!(
             c.color_for(&file("a.EXE"), false, now),
-            Some((0x1F, 0x7A, 0x3F))
+            Some((0x2F, 0x7D, 0x4F))
         );
         assert_eq!(
             c.color_for(&file("a.exe"), true, now),
-            Some((0x5C, 0xCB, 0x84))
+            Some((0x6F, 0xC0, 0x8F))
         );
         // "今天新增"已从规则表里退场（改由 age 管），无扩展名的新文件不再命中任何类型规则
         assert_eq!(c.color_for(&file("notes"), false, now), None);
@@ -396,8 +396,8 @@ mod tests {
         let mut fresh = file("setup.exe");
         fresh.modified = Some(now);
         let got = c.colors_for(&fresh, false, now);
-        assert_eq!(got.stem, Some((0xC2, 0x41, 0x0C)), "主名用第一档年龄色");
-        assert_eq!(got.ext, Some((0x1F, 0x7A, 0x3F)), "后缀仍是可执行的绿");
+        assert_eq!(got.stem, Some((0xB5, 0x53, 0x2A)), "主名用第一档年龄色");
+        assert_eq!(got.ext, Some((0x2F, 0x7D, 0x4F)), "后缀仍是可执行的绿");
         assert!(!got.is_uniform());
 
         // 没有类型规则命中的新文件：两段同色，绘制侧据此走单段快路
@@ -411,7 +411,7 @@ mod tests {
         let mut old = file("setup.exe");
         old.modified = Some(std::time::SystemTime::UNIX_EPOCH);
         let got = c.colors_for(&old, false, now);
-        assert_eq!(got.stem, Some((0x1F, 0x7A, 0x3F)));
+        assert_eq!(got.stem, Some((0x2F, 0x7D, 0x4F)));
         assert!(got.is_uniform());
     }
 }
