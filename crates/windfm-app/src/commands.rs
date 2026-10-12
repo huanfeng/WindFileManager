@@ -359,11 +359,11 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
                 .target_paths()
                 .into_iter()
                 .filter(|p| {
-                    // 压缩包文件本身拆出来是 (自己, "")；包中包（rel 非空）暂不支持
+                    // 包中包（包内的压缩包）暂不支持
                     p.file_name()
                         .and_then(|n| n.to_str())
                         .is_some_and(windfm_vfs::is_archive_name)
-                        && windfm_vfs::split_archive_path(p).is_none_or(|(_, rel)| rel.is_empty())
+                        && !windfm_vfs::inside_archive(p)
                 })
                 .collect();
             if archives.is_empty() {
@@ -1278,10 +1278,11 @@ pub fn submit_transfer(
         }
     }
     if !copy {
+        // 只看包**内**的源：移动一个 .7z 文件本身是普通的文件移动，与包可不可写无关
         let read_only_src = sources
             .iter()
             .filter_map(|s| windfm_vfs::split_archive_path(s))
-            .any(|(a, _)| !archive_writable(&a));
+            .any(|(a, rel)| !rel.is_empty() && !archive_writable(&a));
         if read_only_src {
             app.toast_err("该格式的压缩包只读，不能从中移出，请改用复制");
             return;

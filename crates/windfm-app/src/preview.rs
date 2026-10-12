@@ -201,7 +201,7 @@ fn make_preview(vfs: &dyn windfm_vfs::Vfs, show_hidden: bool, path: &Path) -> Pr
         name: &name,
         size: md.size,
         is_dir: md.is_dir,
-        in_archive: windfm_vfs::split_archive_path(path).is_some(),
+        in_archive: windfm_vfs::inside_archive(path),
         archive_format: fmt,
         read_head: &read_head,
         list: &list,
