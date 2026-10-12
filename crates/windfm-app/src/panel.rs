@@ -1016,7 +1016,8 @@ impl Body {
     /// 拖动**照常开始**，交出去的是临时目录里预定的路径（先占位）；真正解压推迟到松手
     /// 落在肯接收的目标上那一刻（`drag_files_with` 的 `before_drop`）：量大先弹系统确认框，
     /// 再在系统进度框下解压，解完目标才拿到文件。取消 = 这次没放下。落空、按 Esc
-    /// 什么都不解。只许复制：对方"移动"走的只会是临时副本。
+    /// 什么都不解；落回 WindFM 自己也不解（见 `AppCtx::archive_drag`）。
+    /// 只许复制：对方"移动"走的只会是临时副本。
     fn drag_out_of_archive(&mut self, ctx: &mut EventCtx, sources: Vec<PathBuf>) {
         let app = self.app.clone();
         let prepared = crate::temp_extract::estimate(&*app.vfs, &sources).and_then(|est| {
@@ -1032,10 +1033,15 @@ impl Body {
             }
         };
         let limit = app.config.borrow().extract_confirm_mb;
+        *app.archive_drag.borrow_mut() = Some((out.clone(), sources.clone()));
         ctx.defer_blocking(move || {
             let owner = windui::platform::native_window_handle();
             let app2 = app.clone();
             let before_drop = move || -> bool {
+                // 落回 WindFM 自己：不解压，落下后由 drop_external 换回包内路径
+                if windfm_shell::cursor_over_own_window() {
+                    return true;
+                }
                 if est.needs_confirm(limit)
                     && !windfm_shell::confirm_box(
                         owner,

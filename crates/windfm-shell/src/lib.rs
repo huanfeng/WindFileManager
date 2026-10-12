@@ -20,7 +20,7 @@ pub use ctxmenu::{show_shell_menu, MenuChoice};
 pub use drives::{list_drives, Drive, DriveKind};
 pub use icons::{file_icon_rgba, IconKey, RgbaIcon};
 pub use open::{open_default, open_terminal, run_tool, show_properties};
-pub use progress::{confirm_box, run_with_progress};
+pub use progress::{confirm_box, cursor_over_own_window, run_with_progress};
 pub use recycle::recycle_available;
 pub use thumb::{big_icon_rgba, has_thumbnail, thumbnail_rgba};
 

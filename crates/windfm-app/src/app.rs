@@ -1220,6 +1220,12 @@ pub struct AppCtx {
     pub dialogs: Dialogs,
     pub job: JobUi,
     pub clipboard: RefCell<Clipboard>,
+    /// 最近一次从压缩包拖出：(临时目录里的占位路径, 对应的包内路径)。拖了一圈又落回
+    /// WindFM 自己时，落下的是占位路径，据此换回包内路径直接从包里复制，不必先解压。
+    ///
+    /// 拖放结束后不清：落回自己时 WM_DROPFILES 可能在 `DoDragDrop` 返回之后才到。
+    /// 占位路径每次都在新目录里，旧的这份不会被误认。
+    pub archive_drag: RefCell<Option<(Vec<PathBuf>, Vec<PathBuf>)>>,
     pub addr: [Signal<String>; 2],
     pub status: [Signal<String>; 2],
     pub ratio: Signal<f32>,
@@ -1407,6 +1413,7 @@ impl AppCtx {
                 clip_extract: RefCell::new(None),
             },
             clipboard: RefCell::new(Clipboard::default()),
+            archive_drag: RefCell::new(None),
             addr: [signal(String::new()), signal(String::new())],
             status: [signal(String::new()), signal(String::new())],
             ratio: signal(session.ratio.clamp(0.1, 0.9)),

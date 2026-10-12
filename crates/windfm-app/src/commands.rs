@@ -1298,7 +1298,18 @@ pub fn drop_external(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize, paths: &
         );
     }
     app.active.set(pane);
-    start_drop(app, ctx, paths.to_vec(), dest, !windfm_shell::shift_held());
+    // 从压缩包拖出又落回自己：换回包内路径，直接从包里复制（见 AppCtx::archive_drag）
+    let paths = match &*app.archive_drag.borrow() {
+        Some((placeholders, sources)) if paths.iter().all(|p| placeholders.contains(p)) => paths
+            .iter()
+            .filter_map(|p| {
+                let i = placeholders.iter().position(|x| x == p)?;
+                sources.get(i).cloned()
+            })
+            .collect(),
+        _ => paths.to_vec(),
+    };
+    start_drop(app, ctx, paths, dest, !windfm_shell::shift_held());
 }
 
 fn start_drop(
