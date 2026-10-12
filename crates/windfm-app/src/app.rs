@@ -983,6 +983,8 @@ pub enum ConfirmKind {
     CancelJob(Option<JobId>),
     /// 退出时还有任务在跑，问一次要不要连任务一起放弃。
     QuitWithJobs,
+    /// 压缩包内的条目要交给别的程序，解出来的量较大，问一次再解到临时目录。
+    ExtractToClipboard(Vec<PathBuf>),
 }
 
 impl ConfirmKind {
@@ -992,7 +994,13 @@ impl ConfirmKind {
             ConfirmKind::DeleteTrash(_) | ConfirmKind::DeletePermanent(_) => ("删除", "取消"),
             ConfirmKind::CancelJob(_) => ("取消任务", "返回"),
             ConfirmKind::QuitWithJobs => ("仍然退出", "留下"),
+            ConfirmKind::ExtractToClipboard(_) => ("解压", "取消"),
         }
+    }
+
+    /// 确定按钮要不要标成危险色（红）。解压只是多占点临时空间，不算。
+    pub fn destructive(&self) -> bool {
+        !matches!(self, ConfirmKind::ExtractToClipboard(_))
     }
 }
 
@@ -1111,13 +1119,36 @@ pub struct JobUi {
     pub rows: Signal<Vec<JobRow>>,
     /// 容量计算任务 → (面板, 目录路径, 条目名)，结果回来写进列表。
     pub size_jobs: RefCell<Vec<(JobId, usize, PathBuf, String)>>,
+    /// 正在把压缩包内的条目解到临时目录、解完要放上系统剪贴板的那个任务。
+    /// 只记最近一个：再复制一次，前一次的结果就不该再去占剪贴板了。
+    pub clip_extract: RefCell<Option<ClipExtract>>,
 }
 
-/// 内部剪贴板：Ctrl+C/X 记下的路径，Ctrl+V 粘贴时生成复制 / 移动任务。
+/// 见 [`JobUi::clip_extract`]。
+pub struct ClipExtract {
+    pub id: JobId,
+    /// 解完之后顶层各项的路径，放上剪贴板的就是它们。
+    pub outputs: Vec<PathBuf>,
+    /// 提交时系统剪贴板的版本号。解完时变了，说明用户已经复制了别的，不去覆盖。
+    pub seq: u32,
+}
+
+/// 内部剪贴板：只装系统剪贴板装不下的东西——压缩包里的路径，别的程序不认，只能记在这儿。
+/// 普通文件走系统剪贴板（`CF_HDROP`），与资源管理器互通。
+///
+/// `seq` 是记下时系统剪贴板的版本号。之后谁动过剪贴板（用户又复制了别的），这份就作废，
+/// 免得 Ctrl+V 粘出一份早被"覆盖"掉的旧内容。
 #[derive(Clone, Debug, Default)]
 pub struct Clipboard {
     pub paths: Vec<PathBuf>,
     pub cut: bool,
+    pub seq: u32,
+}
+
+impl Clipboard {
+    pub fn valid(&self) -> bool {
+        !self.paths.is_empty() && self.seq == windfm_shell::clipboard_sequence()
+    }
 }
 
 /// `close_tab` 的结果：用于给出准确的提示，而不是静默什么都不做。
@@ -1267,6 +1298,8 @@ impl AppCtx {
         tx: Sender<UiMsg>,
     ) -> Rc<AppCtx> {
         let vfs = windfm_vfs::composite();
+        // 上几次拖出 / 复制留下的临时解压目录，放一天就清掉
+        std::thread::spawn(crate::temp_extract::sweep_old);
         let tx_engine = tx.clone();
         let size = std::sync::Arc::new(windfm_size::SizeService::new(
             config.size_everything,
@@ -1371,6 +1404,7 @@ impl AppCtx {
                 running: RefCell::new(Vec::new()),
                 rows: signal(Vec::new()),
                 size_jobs: RefCell::new(Vec::new()),
+                clip_extract: RefCell::new(None),
             },
             clipboard: RefCell::new(Clipboard::default()),
             addr: [signal(String::new()), signal(String::new())],
@@ -2395,6 +2429,14 @@ impl AppCtx {
                     self.finish_size_job(ctx, id, stats);
                     return;
                 }
+                let clip = {
+                    let mut c = self.job.clip_extract.borrow_mut();
+                    if c.as_ref().is_some_and(|c| c.id == id) {
+                        c.take()
+                    } else {
+                        None
+                    }
+                };
                 if let Some(r) = self.job_row(id) {
                     r.state.set(if cancelled {
                         JobState::Cancelled
@@ -2414,6 +2456,11 @@ impl AppCtx {
                 if !still && self.engine.pending() <= 1 {
                     self.job.scanning.set(false);
                     self.job.visible.set(false);
+                }
+                // 解到临时目录是复制的手段而非用户要的操作：不进操作历史、不刷面板
+                if let Some(c) = clip {
+                    self.finish_clip_extract(ctx, c, cancelled, errors);
+                    return;
                 }
                 crate::history::append(
                     &self.config_dir,
@@ -2455,6 +2502,28 @@ impl AppCtx {
                 }
                 self.refresh_showing(&dirs);
             }
+        }
+    }
+
+    /// 压缩包内条目解到临时目录完成：放上系统剪贴板，别的程序就能粘贴了。
+    fn finish_clip_extract(
+        &self,
+        ctx: &mut EventCtx,
+        c: ClipExtract,
+        cancelled: bool,
+        errors: usize,
+    ) {
+        if cancelled {
+            ctx.toast("已取消解压");
+        } else if errors > 0 {
+            ctx.toast_err(format!("解压到临时目录时 {errors} 项出错，没有放到剪贴板"));
+        } else if windfm_shell::clipboard_sequence() != c.seq {
+            ctx.toast("已解压到临时目录，但剪贴板已换成别的内容，没有覆盖它");
+        } else if windfm_shell::set_clipboard_files(&c.outputs, false) {
+            *self.clipboard.borrow_mut() = Clipboard::default();
+            ctx.toast_ok("已解压到临时目录，可以粘贴到其他程序了");
+        } else {
+            ctx.toast_err("系统剪贴板被占用，没能放上去");
         }
     }
 

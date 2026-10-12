@@ -985,6 +985,10 @@ impl Body {
                 ctx.release_capture();
                 ctx.mark_dirty_all();
                 let sources = d.sources;
+                if sources.iter().any(|p| windfm_vfs::inside_archive(p)) {
+                    self.drag_out_of_archive(ctx, sources);
+                    return;
+                }
                 let app = self.app.clone();
                 ctx.defer_blocking(move || {
                     // 接收方自己完成复制 / 移动。对方说是移动就立刻刷源目录，不等目录监视
@@ -1005,6 +1009,68 @@ impl Body {
             return;
         }
         self.update_target(ctx, pos);
+    }
+
+    /// 从压缩包里拖出窗口：包内路径别的程序不认，得解到临时目录再交出去。
+    ///
+    /// 拖动**照常开始**，交出去的是临时目录里预定的路径（先占位）；真正解压推迟到松手
+    /// 落在肯接收的目标上那一刻（`drag_files_with` 的 `before_drop`）：量大先弹系统确认框，
+    /// 再在系统进度框下解压，解完目标才拿到文件。取消 = 这次没放下。落空、按 Esc
+    /// 什么都不解。只许复制：对方"移动"走的只会是临时副本。
+    fn drag_out_of_archive(&mut self, ctx: &mut EventCtx, sources: Vec<PathBuf>) {
+        let app = self.app.clone();
+        let prepared = crate::temp_extract::estimate(&*app.vfs, &sources).and_then(|est| {
+            let dir = crate::temp_extract::fresh_dir()?;
+            let out = crate::temp_extract::placeholders(&*app.vfs, &sources, &dir)?;
+            Ok((est, dir, out))
+        });
+        let (est, dir, out) = match prepared {
+            Ok(p) => p,
+            Err(e) => {
+                app.toast_err(format!("准备从压缩包拖出失败: {e}"));
+                return;
+            }
+        };
+        let limit = app.config.borrow().extract_confirm_mb;
+        ctx.defer_blocking(move || {
+            let owner = windui::platform::native_window_handle();
+            let app2 = app.clone();
+            let before_drop = move || -> bool {
+                if est.needs_confirm(limit)
+                    && !windfm_shell::confirm_box(
+                        owner,
+                        "从压缩包拖出",
+                        &format!(
+                            "要先把拖出的内容解压到临时目录：共 {}。\n继续吗？",
+                            est.describe()
+                        ),
+                    )
+                {
+                    return false;
+                }
+                let vfs = app2.vfs.clone();
+                let r = windfm_shell::run_with_progress(
+                    owner,
+                    "正在从压缩包解压",
+                    est.bytes,
+                    |cancel, done| {
+                        crate::temp_extract::extract_sync(&*vfs, &sources, &dir, cancel, done)
+                    },
+                );
+                match r {
+                    Ok(_) => true,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                        app2.toast("已取消拖出");
+                        false
+                    }
+                    Err(e) => {
+                        app2.toast_err(format!("从压缩包解压失败: {e}"));
+                        false
+                    }
+                }
+            };
+            windui::platform::drag_files_with(&out, false, Some(Box::new(before_drop)));
+        });
     }
 
     /// 拖放中：按指针位置更新落点（哪一栏、哪一行）与视口，落点变了才两栏都重绘。

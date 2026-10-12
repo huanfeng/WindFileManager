@@ -34,7 +34,7 @@ pub fn is_enabled(app: &Rc<AppCtx>, cmd: Command, pane: usize) -> bool {
         | Command::Pack
         | Command::Unpack
         | Command::CompareContent => !app.pane(pane).borrow().target_paths().is_empty(),
-        Command::ClipboardPaste => !app.clipboard.borrow().paths.is_empty(),
+        Command::ClipboardPaste => clipboard_has_files(app),
         Command::Back => app.pane(pane).borrow().history.can_back(),
         Command::Forward => app.pane(pane).borrow().history.can_forward(),
         Command::Up | Command::Root => app.pane(pane).borrow().path.parent().is_some(),
@@ -517,32 +517,55 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
             if targets.is_empty() {
                 return true;
             }
+            let n = targets.len();
+            let cut = cmd == Command::ClipboardCut;
+            let verb = if cut { "剪切" } else { "复制" };
+            // 包文件本身（x.zip）对外就是个普通文件，照样放系统剪贴板；只有包**内**的条目不行
+            let in_archive = targets.iter().any(|p| windfm_vfs::inside_archive(p));
+            if !in_archive && windfm_shell::set_clipboard_files(&targets, cut) {
+                // 系统剪贴板就是唯一的来源，内部那份清掉，免得两份打架
+                *app.clipboard.borrow_mut() = crate::app::Clipboard::default();
+                ctx.toast(format!("已{verb} {n} 项到剪贴板"));
+                return true;
+            }
+            // 先记在内部，WindFM 里马上就能粘贴（从包里直接复制 / 移出，不必经临时目录）；
+            // 系统剪贴板先放路径文本，别处至少看得到是什么
             let text = targets
                 .iter()
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
                 .join("\n");
             ctx.clipboard_set(&text);
-            let n = targets.len();
-            let cut = cmd == Command::ClipboardCut;
             *app.clipboard.borrow_mut() = crate::app::Clipboard {
-                paths: targets,
+                paths: targets.clone(),
                 cut,
+                seq: windfm_shell::clipboard_sequence(),
             };
-            ctx.toast(format!(
-                "已{} {n} 项到剪贴板",
-                if cut { "剪切" } else { "复制" }
-            ));
+            if !in_archive {
+                ctx.toast(format!(
+                    "已{verb} {n} 项（系统剪贴板被占用，只能在 WindFM 里粘贴）"
+                ));
+            } else if cut {
+                // 别的程序"移动"走的只会是临时副本，包里的东西还在——语义不对，不给
+                ctx.toast(format!(
+                    "已剪切 {n} 项（压缩包内的条目剪切后只能在 WindFM 里粘贴；要给别的程序请用复制）"
+                ));
+            } else {
+                export_archive_items(app, ctx, targets);
+            }
         }
         Command::ClipboardPaste => {
-            let cb = app.clipboard.borrow().clone();
-            if cb.paths.is_empty() {
+            let Some(cb) = clipboard_files(app) else {
                 ctx.toast("剪贴板里没有文件");
                 return true;
-            }
+            };
             let dest = app.pane(pane).borrow().path.clone();
             submit_transfer(app, ctx, !cb.cut, cb.paths, dest);
             if cb.cut {
+                // 与资源管理器一致：剪切的东西粘一次就没了，不能再粘第二次（源已不在）
+                if cb.from_system {
+                    windfm_shell::clear_clipboard();
+                }
                 app.clipboard.borrow_mut().paths.clear();
             }
         }
@@ -857,6 +880,68 @@ fn temp_extract_target(path: &Path) -> Option<PathBuf> {
             .join(pkg)
             .join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)),
     )
+}
+
+/// 把压缩包内的条目交给别的程序：后台解到临时目录，解完放上系统剪贴板。量大先问
+/// （`extract_confirm_mb`）。拖出窗口走另一条路（松手时才解，见 panel 的
+/// `drag_out_of_archive`）。
+fn export_archive_items(app: &Rc<AppCtx>, ctx: &mut EventCtx, sources: Vec<PathBuf>) {
+    let est = match crate::temp_extract::estimate(&*app.vfs, &sources) {
+        Ok(e) => e,
+        Err(e) => {
+            ctx.toast_err(format!("读取压缩包失败: {e}"));
+            return;
+        }
+    };
+    let limit = app.config.borrow().extract_confirm_mb;
+    if est.needs_confirm(limit) {
+        let text = format!(
+            "要粘贴到其他程序，得先把它们解压到临时目录：共 {}。\n\
+             只在 WindFM 里粘贴的话不必解压，直接 Ctrl+V 即可。",
+            est.describe()
+        );
+        crate::ui::open_confirm(
+            app,
+            ctx,
+            ConfirmKind::ExtractToClipboard(sources),
+            "解压到临时目录",
+            &text,
+        );
+        return;
+    }
+    let n = sources.len();
+    if start_clip_extract(app, sources) {
+        ctx.toast(format!(
+            "已复制 {n} 项；正在解压到临时目录，完成后可粘贴到其他程序（WindFM 里现在就能粘贴）"
+        ));
+    }
+}
+
+/// 提交"解到临时目录"的后台任务，完成时（[`AppCtx`] 的 Finished 处理）放上剪贴板。
+fn start_clip_extract(app: &Rc<AppCtx>, sources: Vec<PathBuf>) -> bool {
+    let dir = match crate::temp_extract::fresh_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            app.toast_err(format!("建临时目录失败: {e}"));
+            return false;
+        }
+    };
+    let outputs = crate::temp_extract::outputs(&sources, &dir);
+    let title = format!("解压 {} 项到临时目录（供粘贴到其他程序）", sources.len());
+    let id = app.submit_job(
+        JobSpec {
+            kind: JobKind::Copy,
+            sources,
+            dest_dir: Some(dir),
+        },
+        title,
+    );
+    *app.job.clip_extract.borrow_mut() = Some(crate::app::ClipExtract {
+        id,
+        outputs,
+        seq: windfm_shell::clipboard_sequence(),
+    });
+    true
 }
 
 /// 系统菜单里附加的 WindFM 项的 id。
@@ -1250,6 +1335,37 @@ fn start_drop(
     }
 }
 
+/// Ctrl+V 要粘的文件。
+struct PasteSource {
+    paths: Vec<PathBuf>,
+    cut: bool,
+    /// 来自系统剪贴板（资源管理器、别的文件管理器或我们自己放的），而非内部剪贴板。
+    from_system: bool,
+}
+
+/// 系统剪贴板上的文件优先：资源管理器复制来的、我们自己放上去的都在那儿。其次才是
+/// 仍然有效的内部剪贴板（压缩包里的路径）。
+fn clipboard_files(app: &Rc<AppCtx>) -> Option<PasteSource> {
+    if let Some(f) = windfm_shell::get_clipboard_files() {
+        return Some(PasteSource {
+            paths: f.paths,
+            cut: f.cut,
+            from_system: true,
+        });
+    }
+    let cb = app.clipboard.borrow();
+    cb.valid().then(|| PasteSource {
+        paths: cb.paths.clone(),
+        cut: cb.cut,
+        from_system: false,
+    })
+}
+
+/// 粘贴可不可用：只问格式不取数据，菜单与工具栏每次刷新都会问。
+fn clipboard_has_files(app: &Rc<AppCtx>) -> bool {
+    windfm_shell::clipboard_has_files() || app.clipboard.borrow().valid()
+}
+
 /// 提交复制 / 移动任务。
 pub fn submit_transfer(
     app: &Rc<AppCtx>,
@@ -1582,6 +1698,11 @@ pub fn confirm_ok(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
             );
         }
         Some(ConfirmKind::CancelJob(id)) => app.cancel_jobs(id),
+        Some(ConfirmKind::ExtractToClipboard(paths)) => {
+            if start_clip_extract(app, paths) {
+                ctx.toast("正在后台解压到临时目录，完成后可粘贴到其他程序");
+            }
+        }
         Some(ConfirmKind::QuitWithJobs) => {
             // 记下"问过了"，再请求一次关窗——这一次 on_close_request 会直接放行。
             // 那条路上会 cancel_all，未完成的任务就此作废，用户刚刚点的正是这个。
@@ -1884,10 +2005,7 @@ pub fn background_menu_items(app: &Rc<AppCtx>, pane: usize) -> Vec<MenuItem> {
     vec![
         item(Command::MkDir, true),
         item(Command::NewFile, true),
-        item(
-            Command::ClipboardPaste,
-            !app.clipboard.borrow().paths.is_empty(),
-        ),
+        item(Command::ClipboardPaste, clipboard_has_files(app)),
         MenuItem::separator(),
         view_submenu(app, pane),
         item(Command::MarkAll, true),
@@ -1970,10 +2088,7 @@ pub fn context_menu_items(app: &Rc<AppCtx>, pane: usize) -> Vec<MenuItem> {
         MenuItem::separator(),
         item(Command::ClipboardCopy, has_target),
         item(Command::ClipboardCut, has_target),
-        item(
-            Command::ClipboardPaste,
-            !app.clipboard.borrow().paths.is_empty(),
-        ),
+        item(Command::ClipboardPaste, clipboard_has_files(app)),
         item(Command::CopyFullPaths, has_target),
         item(Command::CopyDirPath, true),
         MenuItem::separator(),

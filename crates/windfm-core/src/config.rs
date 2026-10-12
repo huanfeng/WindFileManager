@@ -83,6 +83,9 @@ pub struct Config {
     pub dirs_first: bool,
     pub confirm_delete: bool,
     pub confirm_copy: bool,
+    /// 压缩包里的东西拖出窗口、复制给别的程序之前，得先解到临时目录。解出来超过这么多
+    /// MB（或几千个文件）先问一句，免得一次误操作解出几个 G。0 = 从不问。
+    pub extract_confirm_mb: u64,
     /// TC 模式下右键按住多久算"要菜单"而不是"要标记"（毫秒）。
     /// 只跑一个实例：再启动一次就把已有窗口唤到前台，新进程自己退掉；带了路径参数
     /// 就让已有窗口跳过去。
@@ -228,6 +231,7 @@ impl Default for Config {
             dirs_first: true,
             confirm_delete: true,
             confirm_copy: true,
+            extract_confirm_mb: 200,
             default_view: "details".into(),
             right_menu_delay_ms: 500,
             right_menu_hint_ms: 120,

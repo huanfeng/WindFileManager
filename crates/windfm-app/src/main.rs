@@ -16,6 +16,7 @@ mod preview;
 mod search;
 mod settings;
 mod svg_icons;
+mod temp_extract;
 mod theme;
 mod tree;
 mod ui;

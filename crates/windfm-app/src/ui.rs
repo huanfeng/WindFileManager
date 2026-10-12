@@ -1148,6 +1148,17 @@ pub fn open_confirm(
 fn confirm_content(app: Rc<AppCtx>) -> Element {
     let text = app.dialogs.confirm_text;
     let app_ok = app.clone();
+    let destructive = app
+        .dialogs
+        .confirm_kind
+        .borrow()
+        .as_ref()
+        .is_none_or(|k| k.destructive());
+    let ok = Element::button(app.dialogs.confirm_ok_label)
+        .small()
+        .autofocus()
+        .on_click(move |ctx| commands::confirm_ok(&app_ok, ctx));
+    let ok = if destructive { ok.danger() } else { ok };
     dialog_body(
         Element::label_signal(text).width_match(),
         Element::row()
@@ -1162,13 +1173,7 @@ fn confirm_content(app: Rc<AppCtx>) -> Element {
                     .focusable(false)
                     .on_click(|ctx| ctx.request_close()),
             )
-            .child(
-                Element::button(app.dialogs.confirm_ok_label)
-                    .small()
-                    .danger()
-                    .autofocus()
-                    .on_click(move |ctx| commands::confirm_ok(&app_ok, ctx)),
-            ),
+            .child(ok),
     )
 }
 
