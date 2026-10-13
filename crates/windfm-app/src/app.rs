@@ -45,6 +45,8 @@ pub enum UiMsg {
         preview: crate::preview::Preview,
     },
     Job(JobEvent),
+    /// 驱动器有增减（插拔 U 盘、读卡器插卡等），附新的列表。
+    Drives(Vec<Drive>),
     /// 当前目录有变化（监视器合并后的通知）。
     DirChanged {
         pane: usize,
@@ -1306,6 +1308,12 @@ impl AppCtx {
         let vfs = windfm_vfs::composite();
         // 上几次拖出 / 复制留下的临时解压目录，放一天就清掉
         std::thread::spawn(crate::temp_extract::sweep_old);
+        {
+            let tx = tx.clone();
+            windfm_shell::watch_drives(std::time::Duration::from_secs(10), move |d| {
+                tx.send(UiMsg::Drives(d)).is_ok()
+            });
+        }
         let tx_engine = tx.clone();
         let size = std::sync::Arc::new(windfm_size::SizeService::new(
             config.size_everything,
@@ -2285,6 +2293,30 @@ impl AppCtx {
                 windui::event::ToastKind::Error => ctx.toast_err(text),
                 windui::event::ToastKind::Info => ctx.toast(text),
             },
+            UiMsg::Drives(drives) => {
+                *self.drives.borrow_mut() = drives;
+                // 所在的盘没了（U 盘被拔）：留在原地只会一直报错，退到第一个本地盘
+                let fallback = self
+                    .drives
+                    .borrow()
+                    .iter()
+                    .find(|d| d.kind == windfm_shell::DriveKind::Fixed)
+                    .map(|d| d.path.clone());
+                for pane in 0..2 {
+                    let path = self.pane(pane).borrow().path.clone();
+                    let gone = !self
+                        .drives
+                        .borrow()
+                        .iter()
+                        .any(|d| path.starts_with(&d.path));
+                    if gone && !path.exists() {
+                        if let Some(f) = &fallback {
+                            self.navigate(pane, f.clone(), None, true);
+                        }
+                    }
+                }
+                ctx.mark_dirty_all();
+            }
             UiMsg::DirChanged { pane } => {
                 // 正在读的话，读完的结果本就是新的；否则静默刷新（光标与标记按名字保留）。
                 if !self.pane(pane).borrow().loading {

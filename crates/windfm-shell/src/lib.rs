@@ -17,7 +17,7 @@ pub use clipboard::{
     set_clipboard_files, ClipboardFiles,
 };
 pub use ctxmenu::{show_shell_menu, MenuChoice};
-pub use drives::{list_drives, Drive, DriveKind};
+pub use drives::{list_drives, watch_drives, Drive, DriveKind};
 pub use icons::{file_icon_rgba, IconKey, RgbaIcon};
 pub use open::{open_default, open_terminal, run_tool, show_properties};
 pub use progress::{confirm_box, cursor_over_own_window, run_with_progress};

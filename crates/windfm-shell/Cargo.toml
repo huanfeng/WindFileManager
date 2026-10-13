@@ -28,4 +28,8 @@ windows = { workspace = true, features = [
     # 文件剪贴板（CF_HDROP）：剪贴板开关与全局内存。
     "Win32_System_DataExchange",
     "Win32_System_Memory",
+    # 枚举驱动器时关掉"请将磁盘插入驱动器"的系统错误框。
+    "Win32_System_Diagnostics_Debug",
+    # 盘符监视的隐藏窗口要模块句柄。
+    "Win32_System_LibraryLoader",
 ] }
