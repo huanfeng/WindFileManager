@@ -659,7 +659,7 @@ fn queue_row(app: &Rc<AppCtx>, r: crate::app::JobRow) -> Element {
 // 默认按钮处理。结果经 `AppCtx::dialogs` 里的信号与 `*_kind` 传回，提示发往主窗
 // （`app.toast_*`）——对话框自己的提示层随窗口一起关掉，落不到用户眼前。
 
-fn dialog_window(title: &str, w: i32, h: i32, single: &str) -> Window {
+pub(crate) fn dialog_window(title: &str, w: i32, h: i32, single: &str) -> Window {
     Window::new(title, w, h)
         .icon(crate::svg_icons::window_icon())
         .modal(true)
@@ -669,7 +669,7 @@ fn dialog_window(title: &str, w: i32, h: i32, single: &str) -> Window {
 }
 
 /// 正文 + 底部按钮行，按钮靠底。
-fn dialog_body(body: Element, footer: Element) -> Element {
+pub(crate) fn dialog_body(body: Element, footer: Element) -> Element {
     Element::col()
         .fill()
         .padding(20)
@@ -679,7 +679,7 @@ fn dialog_body(body: Element, footer: Element) -> Element {
         .child(footer)
 }
 
-fn dialog_footer(ok_label: &str, ok: impl FnMut(&mut EventCtx) + 'static) -> Element {
+pub(crate) fn dialog_footer(ok_label: &str, ok: impl FnMut(&mut EventCtx) + 'static) -> Element {
     Element::row()
         .width_match()
         .spacing(8)

@@ -12,6 +12,7 @@ mod logging;
 mod menubar;
 mod palette;
 mod panel;
+mod paste_file;
 mod preview;
 mod search;
 mod settings;

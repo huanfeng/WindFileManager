@@ -57,6 +57,107 @@ pub fn clipboard_has_files() -> bool {
     }
 }
 
+/// 剪贴板上有没有能"粘贴成文件"的东西：文件、文本或图像。同样只问格式。
+pub fn clipboard_has_pasteable() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+        // SAFETY: 只查询格式，无前提。
+        unsafe {
+            [
+                imp::CF_HDROP,
+                imp::CF_UNICODETEXT,
+                imp::CF_DIB,
+                imp::png_format(),
+            ]
+            .iter()
+            .any(|&f| IsClipboardFormatAvailable(f).is_ok())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// 剪贴板上的文本（`CF_UNICODETEXT`）。没有或为空返回 `None`。
+pub fn get_clipboard_text() -> Option<String> {
+    #[cfg(windows)]
+    {
+        // SAFETY: 见 imp::get_text。
+        unsafe { imp::get_text() }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// 剪贴板上的图像，整理成一份**内存里的图像文件**（PNG 或 BMP），交给解码器即可。
+///
+/// 优先取浏览器、Office 放的 `PNG` 格式——它带透明通道；没有再取 `CF_DIB`（截图工具、
+/// 画图等只放位图；系统会从 `CF_BITMAP` / `CF_DIBV5` 自动合成它），补上文件头成 BMP。
+pub fn get_clipboard_image() -> Option<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        // SAFETY: 见 imp::get_image。
+        unsafe { imp::get_image() }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// 给 `CF_DIB` 的数据（`BITMAPINFOHEADER` + 可选的颜色掩码 / 调色板 + 像素）补一个
+/// 14 字节的 `BITMAPFILEHEADER`，成为一个完整的 .bmp 文件。
+///
+/// 文件头里最要紧的是像素偏移 `bfOffBits`：它得跳过信息头、掩码与调色板，各自的
+/// 长度都要从信息头里推。数据来自别的进程，长度不对就放弃而不是越界。
+fn dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
+    let u16_at = |o: usize| dib.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u32_at = |o: usize| {
+        dib.get(o..o + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let header = u32_at(0)? as usize;
+    let (bit_count, compression, clr_used, entry) = if header == 12 {
+        // BITMAPCOREHEADER：早年 OS/2 的格式，调色板每项 3 字节
+        (u16_at(10)?, 0, 0, 3)
+    } else if header >= 40 {
+        (u16_at(14)?, u32_at(16)?, u32_at(32)?, 4)
+    } else {
+        return None;
+    };
+    const BI_BITFIELDS: u32 = 3;
+    const BI_ALPHABITFIELDS: u32 = 6;
+    // 只有 40 字节的老信息头把颜色掩码放在头**后面**；V4 / V5 头里本身就有
+    let masks = match (header, compression) {
+        (40, BI_BITFIELDS) => 12,
+        (40, BI_ALPHABITFIELDS) => 16,
+        _ => 0,
+    };
+    let colors = if clr_used != 0 {
+        clr_used as usize
+    } else if bit_count <= 8 {
+        1usize << bit_count
+    } else {
+        0
+    };
+    let off = 14 + header + masks + colors * entry;
+    if off - 14 > dib.len() {
+        return None;
+    }
+    let total = 14 + dib.len();
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&(off as u32).to_le_bytes());
+    out.extend_from_slice(dib);
+    Some(out)
+}
+
 /// 剪贴板内容的版本号：任何程序每改一次剪贴板它就变。用来判断"我们上次放进去的
 /// 东西"是否已被别人覆盖。没有该概念的平台恒为 0。
 pub fn clipboard_sequence() -> u32 {
@@ -125,6 +226,63 @@ mod imp {
 
     /// 标准格式号（winuser.h），免得为一个常量去开 Ole feature。
     pub(super) const CF_HDROP: u32 = 15;
+    pub(super) const CF_UNICODETEXT: u32 = 13;
+    pub(super) const CF_DIB: u32 = 8;
+
+    /// 浏览器、Office 等放的 PNG 图像格式（注册格式，名字就叫 "PNG"）。
+    pub(super) fn png_format() -> u32 {
+        // SAFETY: 同 drop_effect_format。
+        unsafe { RegisterClipboardFormatW(w!("PNG")) }
+    }
+
+    /// 把剪贴板上某格式的全局内存块整块拷出来（须在剪贴板已打开时调用）。
+    unsafe fn read_block(format: u32) -> Option<Vec<u8>> {
+        let h = GetClipboardData(format).ok()?;
+        if h.0.is_null() {
+            return None;
+        }
+        let hg = HGLOBAL(h.0);
+        let size = GlobalSize(hg);
+        let ptr = GlobalLock(hg) as *const u8;
+        if ptr.is_null() {
+            return None;
+        }
+        let v = std::slice::from_raw_parts(ptr, size).to_vec();
+        let _ = GlobalUnlock(hg);
+        Some(v)
+    }
+
+    /// 打开剪贴板做 `f`，无论结果都关上。
+    unsafe fn with_open<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
+        OpenClipboard(None).ok()?;
+        let r = f();
+        let _ = CloseClipboard();
+        r
+    }
+
+    pub(super) unsafe fn get_text() -> Option<String> {
+        let bytes = with_open(|| read_block(CF_UNICODETEXT))?;
+        // 块大小常按分配粒度向上取整，以第一个 NUL 为准
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .take_while(|&u| u != 0)
+            .collect();
+        let s = String::from_utf16_lossy(&units);
+        (!s.is_empty()).then_some(s)
+    }
+
+    pub(super) unsafe fn get_image() -> Option<Vec<u8>> {
+        with_open(|| {
+            const PNG_SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
+            if let Some(png) = read_block(png_format()).filter(|b| b.starts_with(PNG_SIG)) {
+                return Some(png);
+            }
+            super::dib_to_bmp(&read_block(CF_DIB)?)
+        })
+    }
 
     fn drop_effect_format() -> u32 {
         // SAFETY: 常量宽字符串；同名格式全系统共用一个编号，重复注册返回同一个。
@@ -257,6 +415,40 @@ mod tests {
         assert!(!effect_is_cut(5)); // 资源管理器的复制
         assert!(!effect_is_cut(1));
         assert!(!effect_is_cut(3)); // 让粘贴方挑：按复制
+    }
+
+    /// 32 位 BI_BITFIELDS 的 40 字节信息头：掩码 12 字节紧跟其后，像素偏移要算进去。
+    #[test]
+    fn dib_补文件头且像素偏移跳过掩码() {
+        let mut dib = vec![0u8; 40 + 12 + 4];
+        dib[0] = 40;
+        dib[4] = 1; // 宽 1
+        dib[8] = 1; // 高 1
+        dib[12] = 1; // planes
+        dib[14] = 32; // bitcount
+        dib[16] = 3; // BI_BITFIELDS
+        let bmp = dib_to_bmp(&dib).unwrap();
+        assert_eq!(&bmp[..2], b"BM");
+        assert_eq!(u32::from_le_bytes(bmp[2..6].try_into().unwrap()), 14 + 56);
+        assert_eq!(
+            u32::from_le_bytes(bmp[10..14].try_into().unwrap()),
+            14 + 40 + 12
+        );
+    }
+
+    #[test]
+    fn dib_八位带调色板与坏数据() {
+        let mut dib = vec![0u8; 40 + 256 * 4 + 4];
+        dib[0] = 40;
+        dib[14] = 8;
+        let bmp = dib_to_bmp(&dib).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(bmp[10..14].try_into().unwrap()),
+            14 + 40 + 1024
+        );
+        // 调色板说有 256 项，数据却不够：放弃
+        assert!(dib_to_bmp(&dib[..100]).is_none());
+        assert!(dib_to_bmp(&[1, 2]).is_none());
     }
 
     /// 真去动系统剪贴板：会覆盖开发机上的剪贴板内容，默认不跑。

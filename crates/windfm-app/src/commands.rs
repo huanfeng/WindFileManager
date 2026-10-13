@@ -34,7 +34,7 @@ pub fn is_enabled(app: &Rc<AppCtx>, cmd: Command, pane: usize) -> bool {
         | Command::Pack
         | Command::Unpack
         | Command::CompareContent => !app.pane(pane).borrow().target_paths().is_empty(),
-        Command::ClipboardPaste => clipboard_has_files(app),
+        Command::ClipboardPaste => clipboard_can_paste(app),
         Command::Back => app.pane(pane).borrow().history.can_back(),
         Command::Forward => app.pane(pane).borrow().history.can_forward(),
         Command::Up | Command::Root => app.pane(pane).borrow().path.parent().is_some(),
@@ -556,7 +556,10 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
         }
         Command::ClipboardPaste => {
             let Some(cb) = clipboard_files(app) else {
-                ctx.toast("剪贴板里没有文件");
+                // 没有文件就看有没有文本 / 图像，有就弹框存成文件
+                if !crate::paste_file::open(app, ctx, pane) {
+                    ctx.toast("剪贴板里没有可粘贴的内容");
+                }
                 return true;
             };
             let dest = app.pane(pane).borrow().path.clone();
@@ -1372,9 +1375,10 @@ fn clipboard_files(app: &Rc<AppCtx>) -> Option<PasteSource> {
     })
 }
 
-/// 粘贴可不可用：只问格式不取数据，菜单与工具栏每次刷新都会问。
-fn clipboard_has_files(app: &Rc<AppCtx>) -> bool {
-    windfm_shell::clipboard_has_files() || app.clipboard.borrow().valid()
+/// 粘贴可不可用（文件，或能存成文件的文本 / 图像）：只问格式不取数据，菜单与工具栏
+/// 每次刷新都会问。
+fn clipboard_can_paste(app: &Rc<AppCtx>) -> bool {
+    windfm_shell::clipboard_has_pasteable() || app.clipboard.borrow().valid()
 }
 
 /// 提交复制 / 移动任务。
@@ -2016,7 +2020,7 @@ pub fn background_menu_items(app: &Rc<AppCtx>, pane: usize) -> Vec<MenuItem> {
     vec![
         item(Command::MkDir, true),
         item(Command::NewFile, true),
-        item(Command::ClipboardPaste, clipboard_has_files(app)),
+        item(Command::ClipboardPaste, clipboard_can_paste(app)),
         MenuItem::separator(),
         view_submenu(app, pane),
         item(Command::MarkAll, true),
@@ -2099,7 +2103,7 @@ pub fn context_menu_items(app: &Rc<AppCtx>, pane: usize) -> Vec<MenuItem> {
         MenuItem::separator(),
         item(Command::ClipboardCopy, has_target),
         item(Command::ClipboardCut, has_target),
-        item(Command::ClipboardPaste, clipboard_has_files(app)),
+        item(Command::ClipboardPaste, clipboard_can_paste(app)),
         item(Command::CopyFullPaths, has_target),
         item(Command::CopyDirPath, true),
         MenuItem::separator(),

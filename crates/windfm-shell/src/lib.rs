@@ -13,8 +13,9 @@ pub mod recycle;
 pub mod thumb;
 
 pub use clipboard::{
-    clear_clipboard, clipboard_has_files, clipboard_sequence, get_clipboard_files,
-    set_clipboard_files, ClipboardFiles,
+    clear_clipboard, clipboard_has_files, clipboard_has_pasteable, clipboard_sequence,
+    get_clipboard_files, get_clipboard_image, get_clipboard_text, set_clipboard_files,
+    ClipboardFiles,
 };
 pub use ctxmenu::{show_shell_menu, MenuChoice};
 pub use drives::{list_drives, watch_drives, Drive, DriveKind};

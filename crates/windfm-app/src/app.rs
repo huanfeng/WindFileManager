@@ -57,6 +57,12 @@ pub enum UiMsg {
         text: String,
         kind: windui::event::ToastKind,
     },
+    /// 后台写好了一个文件：那一栏还停在 `dir` 就刷新并把光标放到 `name` 上。
+    Reveal {
+        pane: usize,
+        dir: PathBuf,
+        name: String,
+    },
 }
 
 /// 单个面板的全部状态。被面板控件（表头、正文）与命令分发共享。
@@ -1079,6 +1085,8 @@ pub struct Dialogs {
     pub tab_dir_name: Signal<String>,
     /// [`TabLock::index`]。
     pub tab_lock: Signal<usize>,
+    /// 「粘贴为文件」对话框（剪贴板上是文本 / 图像时的 Ctrl+V）。
+    pub paste: crate::paste_file::PasteState,
 }
 
 impl Dialogs {
@@ -1101,6 +1109,7 @@ impl Dialogs {
             tab_name: signal(String::new()),
             tab_dir_name: signal(String::new()),
             tab_lock: signal(0),
+            paste: crate::paste_file::PasteState::new(),
         }
     }
 }
@@ -2038,6 +2047,13 @@ impl AppCtx {
         self.vfs.metadata(p).map(|m| m.is_dir).unwrap_or(false)
     }
 
+    /// `pane` 还停在 `dir` 就重读目录、光标落到 `name` 上；已经去了别处就不打扰。
+    pub fn reveal(&self, pane: usize, dir: &Path, name: String) {
+        if self.pane(pane).borrow().path == dir {
+            self.navigate(pane, dir.to_path_buf(), Some(name), false);
+        }
+    }
+
     /// 往主窗发轻提示（见 [`UiMsg::Toast`]）。对话框窗口里、以及拿不到 ctx 的地方用它。
     pub fn toast(&self, text: impl Into<String>) {
         self.send_toast(text.into(), windui::event::ToastKind::Info);
@@ -2293,6 +2309,7 @@ impl AppCtx {
                 windui::event::ToastKind::Error => ctx.toast_err(text),
                 windui::event::ToastKind::Info => ctx.toast(text),
             },
+            UiMsg::Reveal { pane, dir, name } => self.reveal(pane, &dir, name),
             UiMsg::Drives(drives) => {
                 *self.drives.borrow_mut() = drives;
                 // 所在的盘没了（U 盘被拔）：留在原地只会一直报错，退到第一个本地盘
