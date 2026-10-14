@@ -509,10 +509,16 @@ impl Widget for DirTree {
             canvas.fill_round_rect(ix + 1.0, iy + 3.0, 14.0, 11.0, 2.0, &Paint::fill(c));
             canvas.fill_round_rect(ix + 1.0, iy + 2.0, 7.0, 4.0, 1.5, &Paint::fill(c));
             let tx = x0 + INDENT + 22;
-            let cell = Rect::new(tx, y, (bounds.right() - tx - 4).max(0), ROW_H);
-            if cell.w > 0 {
-                canvas.draw_text(&r.name, cell, pal.text, Align::Start, &ts);
-            }
+            // 单行、放不下截断加省略号：直接交给文字引擎的话长名字会按宽度折行，
+            // 第二行压到下一行的名字上。单元格自带左右缩进，往左让出来对齐图标
+            let pad = crate::panel::CELL_PAD;
+            let cell = Rect::new(
+                tx - pad,
+                y,
+                (bounds.right() - tx - 4 + pad * 2).max(0),
+                ROW_H,
+            );
+            crate::panel::draw_cell_text_styled(canvas, cell, &r.name, pal.text, Align::Start, &ts);
         }
     }
 

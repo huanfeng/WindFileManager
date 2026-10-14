@@ -31,6 +31,8 @@ use crate::view::{Grid, ViewMode};
 pub const HEADER_H: i32 = 26;
 const ICON: i32 = 16;
 const PAD: i32 = 6;
+/// 单元格文字的左右缩进（给借用 [`draw_cell_text_styled`] 的地方对齐用）。
+pub(crate) const CELL_PAD: i32 = PAD;
 const FONT: f32 = 13.0;
 /// 表头列边界的可抓取半宽。
 const BORDER_GRAB: i32 = 4;
@@ -173,7 +175,9 @@ fn draw_cell_text(canvas: &mut dyn Canvas, cell: Rect, text: &str, color: Color,
 }
 
 /// 同 [`draw_cell_text`]，字体样式由调用方给（表头用小半号字）。
-fn draw_cell_text_styled(
+///
+/// 文字在 `cell` 里左右各缩进 [`CELL_PAD`]。目录树也借它画单行截断的名字。
+pub(crate) fn draw_cell_text_styled(
     canvas: &mut dyn Canvas,
     cell: Rect,
     text: &str,
