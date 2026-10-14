@@ -412,19 +412,32 @@ impl windui::core::Widget for Breadcrumb {
         use windui::text::TextStyle;
         let th = windui::theme::current();
         let pal = &th.palette;
-        // 平时不画框：面包屑直接落在白色内容区上，比标签和表头都轻。指针停在空白处
-        // （点一下就变输入框的地方）才铺一层淡底，提示这一整条是可以点的。
-        // 活动栏由面板顶上的强调色细线与标签下划线标出，这里不再描边。
-        if self.inside && self.hover.is_none() {
-            canvas.fill_round_rect(
-                bounds.x as f32,
-                bounds.y as f32,
-                bounds.w as f32,
-                bounds.h as f32,
-                th.metrics.corner_md,
-                &Paint::fill(pal.text.scale_alpha(BC_HOVER_A * 0.6)),
-            );
-        }
+        // 地址栏是一块淡灰底 + 细边框的输入区：落在白色内容区上，一眼认得出"这一条
+        // 可以点、可以输入"。不带框时它和表头、列表混成一片（试过，分不清）。
+        // 活动栏已由面板顶上的强调色细线与标签下划线标出，这里的边框不再跟着变色。
+        // 指针停在空白处（点一下就变输入框的地方）时底色再深一点。
+        let fill = if self.inside && self.hover.is_none() {
+            pal.text.scale_alpha(BC_HOVER_A * 0.6)
+        } else {
+            pal.surface_alt
+        };
+        canvas.fill_round_rect(
+            bounds.x as f32,
+            bounds.y as f32,
+            bounds.w as f32,
+            bounds.h as f32,
+            th.metrics.corner_md,
+            &Paint::fill(fill),
+        );
+        canvas.stroke_round_rect(
+            bounds.x as f32 + 0.5,
+            bounds.y as f32 + 0.5,
+            bounds.w as f32 - 1.0,
+            bounds.h as f32 - 1.0,
+            th.metrics.corner_md,
+            1.0,
+            &Paint::fill(pal.border),
+        );
         let path = self.app.pane(self.idx).borrow().path.clone();
         let crumbs = crumbs_of(&path);
         let ts = TextStyle::new(BC_FONT);
