@@ -1276,6 +1276,13 @@ fn compare_content(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize) {
 
 /// 面板内拖放落下：算出目标目录，同目录 / 拖到自己身上视为取消，其余走复制 / 移动。
 pub fn drop_internal(app: &Rc<AppCtx>, ctx: &mut EventCtx, d: crate::app::DragState, shift: bool) {
+    // 落在标签上：放进那个标签的目录（不必先切过去）
+    if let Some((pane, k)) = d.tab {
+        if let Some(dest) = app.tab_paths(pane).get(k).cloned() {
+            start_drop(app, ctx, d.sources, dest, !shift);
+        }
+        return;
+    }
     let Some((pane, row)) = d.target else { return };
     let dest = {
         let ps = app.pane(pane).borrow();

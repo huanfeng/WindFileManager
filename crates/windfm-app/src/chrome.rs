@@ -1372,6 +1372,8 @@ pub struct TabStrip {
     follow: Cell<(usize, usize)>,
     /// 滚轮余量（1/120 格），触控板的小步进攒满一格才翻一个标签。
     wheel_acc: i32,
+    /// 上一帧的绘制边界（拖放角标要知道右边界在哪）。
+    last_bounds: Cell<Rect>,
     hits: RefCell<Vec<(Rect, TabHit)>>,
 }
 
@@ -1388,6 +1390,7 @@ impl TabStrip {
             max_scroll: Cell::new(0),
             follow: Cell::new((usize::MAX, 0)),
             wheel_acc: 0,
+            last_bounds: Cell::new(Rect::new(0, 0, 0, 0)),
             hits: RefCell::new(Vec::new()),
         }
     }
@@ -1428,6 +1431,71 @@ impl TabStrip {
                 self.dragging = Some(to);
             }
         }
+    }
+
+    /// 文件拖放瞄准本栏某个标签时的反馈：强调色描边 +「复制 N 项 → 标签名」角标；
+    /// 是别栏、且不是当前标签时，底边再画一条停留进度（满了就切过去）。
+    fn paint_drop_target(
+        &self,
+        canvas: &mut dyn Canvas,
+        hits: &[(Rect, TabHit)],
+        labels: &[crate::app::TabLabel],
+        pal: &windui::theme::Palette,
+    ) {
+        let drag = self.app.drag.borrow();
+        let Some(d) = drag.as_ref() else { return };
+        let Some((pane, k)) = d.tab else { return };
+        if pane != self.pane {
+            return;
+        }
+        let Some(r) = hits
+            .iter()
+            .find_map(|(r, h)| (*h == TabHit::Tab(k)).then_some(*r))
+        else {
+            return;
+        };
+        let accent = Paint::fill(pal.accent);
+        canvas.stroke_round_rect(
+            r.x as f32 + 1.0,
+            r.y as f32 + 1.0,
+            r.w as f32 - 2.0,
+            r.h as f32 - 2.0,
+            6.0,
+            2.0,
+            &accent,
+        );
+        let switching = pane != d.from_pane && labels.get(k).is_some_and(|l| !l.active);
+        if switching {
+            let held = windui::anim::clock_ms().saturating_sub(d.tab_since_ms);
+            let frac = (held as f32 / crate::app::DRAG_TAB_SWITCH_MS as f32).clamp(0.0, 1.0);
+            canvas.fill_rect(
+                r.x as f32 + 4.0,
+                (r.bottom() - 4) as f32,
+                (r.w as f32 - 8.0) * frac,
+                2.0,
+                &accent,
+            );
+        }
+        let name = labels.get(k).map(|l| l.title.as_str()).unwrap_or("");
+        let text = format!("复制 {} 项 → {name}（按住 Shift 移动）", d.sources.len());
+        let ts = TextStyle::new(12.0);
+        let sz = canvas.measure_text(&text, &ts);
+        let (bw, bh) = (sz.w + 12, sz.h + 6);
+        // 放在指针右边、与标签同一行：标签条就这么高，往下画会压到地址栏
+        let bounds = self.last_bounds.get();
+        let mut bx = d.pos.x + 16;
+        if bx + bw > bounds.right() {
+            bx = (d.pos.x - 16 - bw).max(bounds.x);
+        }
+        let by = r.y + (r.h - bh) / 2;
+        canvas.fill_round_rect(bx as f32, by as f32, bw as f32, bh as f32, 4.0, &accent);
+        canvas.draw_text(
+            &text,
+            Rect::new(bx + 6, by + 3, sz.w, sz.h),
+            pal.on_accent,
+            Align::Start,
+            &ts,
+        );
     }
 
     /// 横向翻 `delta` 个标签（负 = 往前），钳在 `[0, max_scroll]`。
@@ -1557,6 +1625,7 @@ impl Widget for TabStrip {
         canvas: &mut dyn Canvas,
         _style: &Style,
     ) {
+        self.last_bounds.set(bounds);
         let th = windui::theme::current();
         let pal = &th.palette;
         let labels: Vec<crate::app::TabLabel> =
@@ -1880,7 +1949,25 @@ impl Widget for TabStrip {
             // 活动标签被滚动到视野之外：整条封口，别留一道无来由的缺口
             None => seam(canvas, bounds.x, bounds.right()),
         }
+        // 拖文件经过标签：描边被瞄准的那个，别栏未激活的标签底下再画一条停留进度
+        self.paint_drop_target(canvas, &hits, &labels, pal);
+        // 交给拖放判定：只要标签本体（关闭钮、新建、箭头这些不算落点）
+        *self.app.tab_rects[self.pane].borrow_mut() = hits
+            .iter()
+            .filter_map(|(r, h)| match h {
+                TabHit::Tab(k) => Some((*r, *k)),
+                _ => None,
+            })
+            .collect();
         *self.hits.borrow_mut() = hits;
+    }
+
+    /// 标签条藏起来（单栏模式、只剩一个标签时自动隐藏）：清掉留给拖放判定的矩形，
+    /// 否则拖到它原来那块地方会被当成落在一个看不见的标签上。
+    fn reset_interaction(&mut self) {
+        self.hover = None;
+        self.pressed = None;
+        self.app.tab_rects[self.pane].borrow_mut().clear();
     }
 
     fn on_event(&mut self, ctx: &mut EventCtx, ev: &Event) -> bool {
@@ -2138,5 +2225,33 @@ mod tab_scroll_tests {
         assert_eq!(ts.scroll.get(), 2);
         ts.scroll_by(5);
         assert_eq!(ts.scroll.get(), 3, "到尾不再往后");
+    }
+}
+
+#[cfg(test)]
+mod tab_drop_tests {
+    use windui::geometry::{Point, Rect};
+
+    /// 拖放命中标签：按标签条记下的矩形找；单栏模式下藏起来的那一栏不算。
+    #[test]
+    fn 拖放按标签矩形命中且跳过隐藏的栏() {
+        let (_root, _dir, app) = crate::app::test_fixture::app_in_temp("tab-drop");
+        *app.tab_rects[0].borrow_mut() =
+            vec![(Rect::new(0, 0, 50, 20), 0), (Rect::new(52, 0, 50, 20), 1)];
+        *app.tab_rects[1].borrow_mut() = vec![(Rect::new(300, 0, 50, 20), 0)];
+        assert_eq!(app.drag_tab_at(Point::new(60, 10)), Some((0, 1)));
+        assert_eq!(app.drag_tab_at(Point::new(310, 10)), Some((1, 0)));
+        assert_eq!(
+            app.drag_tab_at(Point::new(200, 10)),
+            None,
+            "标签之间的空隙不算"
+        );
+        app.active.set(0);
+        app.single_layout.set(true);
+        assert_eq!(
+            app.drag_tab_at(Point::new(310, 10)),
+            None,
+            "单栏时另一栏不可见"
+        );
     }
 }

@@ -840,6 +840,35 @@ impl Body {
         }
     }
 
+    /// 拖动悬停切标签（见 [`DRAG_TAB_SWITCH_MS`](crate::app::DRAG_TAB_SWITCH_MS)）。
+    ///
+    /// 来源那一栏的标签不切：一切过去源列表就换了，用户正拖着的东西在屏幕上没了着落；
+    /// 落在来源栏的别的标签上照样能放进去（见 `drop_internal`）。
+    fn drag_tab_tick(&mut self, ctx: &mut EventCtx) {
+        let pending = {
+            let d = self.app.drag.borrow();
+            match d.as_ref() {
+                Some(d) if d.from_pane == self.pane => d
+                    .tab
+                    .filter(|&(p, k)| p != d.from_pane && k != self.app.cur_tab[p].get())
+                    .map(|t| (t, d.tab_since_ms)),
+                _ => None,
+            }
+        };
+        let Some(((p, k), since)) = pending else {
+            return;
+        };
+        if ctx.now_ms().saturating_sub(since) >= crate::app::DRAG_TAB_SWITCH_MS {
+            self.app.switch_tab(p, k);
+            ctx.mark_layout_dirty();
+            ctx.mark_dirty_all();
+        } else {
+            // 指针不动就没有下一帧，续上；标签上那条进度也靠它走
+            windui::anim::request_repaint();
+            ctx.mark_dirty_all();
+        }
+    }
+
     /// 左键拖过阈值：按下的那行若已标记则拖整个标记集，否则只拖它自己。
     fn begin_drag(&mut self, ctx: &mut EventCtx, row: usize, pos: Point) {
         let sources = {
@@ -861,6 +890,8 @@ impl Body {
             pos,
             target: hit.map(|(p, r, _)| (p, r)),
             viewport: hit.map(|(_, _, v)| v).unwrap_or_default(),
+            tab: None,
+            tab_since_ms: 0,
         });
         ctx.capture();
         ctx.mark_dirty_all();
@@ -1083,10 +1114,18 @@ impl Body {
     fn update_target(&mut self, ctx: &mut EventCtx, pos: Point) {
         let hit = self.app.drag_target_at(ctx, pos);
         let target = hit.map(|(p, r, _)| (p, r));
+        let tab = self.app.drag_tab_at(pos);
+        let now = ctx.now_ms();
         let changed = {
             let mut d = self.app.drag.borrow_mut();
             let Some(d) = d.as_mut() else { return };
-            let changed = d.target != target;
+            let mut changed = d.target != target;
+            if d.tab != tab {
+                // 换了标签就从头计时：路过的标签不该攒着上一个标签的停留时间
+                d.tab = tab;
+                d.tab_since_ms = now;
+                changed = true;
+            }
             d.pos = pos;
             d.target = target;
             if let Some((_, _, v)) = hit {
@@ -1636,6 +1675,11 @@ impl Widget for Body {
             self.app.focus_pane.set(None);
             ctx.request_focus();
         }
+
+        // 拖动中停在别栏的某个标签上够久：切到那个标签，接着可以拖进它的子目录。
+        // 理由同下面的右键长按——指针不动就没有事件，只有每帧这一趟能发现时间到了。
+        // 只由来源那一栏的正文做（它持有指针捕获），免得两栏各切一次。
+        self.drag_tab_tick(ctx);
 
         // 右键按住够时长就**当场**弹菜单，不等松手。
         //
@@ -2654,6 +2698,8 @@ mod key_tests {
             pos: windui::geometry::Point::new(10, 10),
             target: None,
             viewport: Default::default(),
+            tab: None,
+            tab_since_ms: 0,
         });
         assert!(fx.app.drag.borrow().is_some());
 

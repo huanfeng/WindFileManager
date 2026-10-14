@@ -972,7 +972,6 @@ pub enum PendingUi {
 /// 都读它来画落点高亮与角标。
 #[derive(Clone, Debug)]
 pub struct DragState {
-    #[allow(dead_code)]
     pub from_pane: usize,
     pub sources: Vec<PathBuf>,
     pub pos: Point,
@@ -980,7 +979,15 @@ pub struct DragState {
     pub target: Option<(usize, Option<usize>)>,
     /// 落点面板正文的可见视口（画整栏高亮用）。
     pub viewport: Rect,
+    /// 指针正停在某个标签上：(面板, 标签下标)。此时松手放进该标签的目录；
+    /// 停够 [`DRAG_TAB_SWITCH_MS`] 还会切到它（来源那一栏除外）。
+    pub tab: Option<(usize, usize)>,
+    /// 开始停在 `tab` 上的时刻（帧时钟 ms）。
+    pub tab_since_ms: u64,
 }
+
+/// 拖动中在别栏的标签上停留多久切过去。太短了路过就切，太长了要干等。
+pub const DRAG_TAB_SWITCH_MS: u64 = 600;
 
 /// 确认对话框确定后要做的事。
 #[derive(Clone, Debug)]
@@ -1263,6 +1270,9 @@ pub struct AppCtx {
     pub preview_worker: crate::preview::PreviewWorker,
     /// 面板内拖放进行中的状态。
     pub drag: RefCell<Option<DragState>>,
+    /// 每栏标签条上各标签的窗口矩形（标签条绘制时写入、隐藏时清空），拖放时据此
+    /// 判断指针是不是停在某个标签上。
+    pub tab_rects: [RefCell<Vec<(Rect, usize)>>; 2],
     /// 每栏正文控件的节点 id：拖放时据此从节点树读当前几何算落点。
     pub pane_nodes: [Cell<Option<windui::core::NodeId>>; 2],
     /// 系统菜单关掉之后待执行的动作。
@@ -1446,6 +1456,7 @@ impl AppCtx {
             preview_cursor: Cell::new(0),
             preview_worker,
             drag: RefCell::new(None),
+            tab_rects: Default::default(),
             pane_nodes: [Cell::new(None), Cell::new(None)],
             pending_ui: RefCell::new(Vec::new()),
             settings: crate::settings::SettingsUi::new(),
@@ -2887,6 +2898,19 @@ pub(crate) fn tab_title(p: &Path) -> String {
 impl AppCtx {
     /// 指针位置对应的拖放落点：哪一栏、哪一行、该栏正文的可见视口。单栏布局只认活动栏。
     /// 几何直接从节点树读（上次布局的结果），不依赖某一帧记下来的缓存。
+    /// 拖动时指针下的标签：(面板, 标签下标)。单栏模式下藏起来的那一栏不算。
+    pub fn drag_tab_at(&self, pos: Point) -> Option<(usize, usize)> {
+        (0..2)
+            .filter(|&i| !self.single_layout.get() || i == self.active.get())
+            .find_map(|i| {
+                self.tab_rects[i]
+                    .borrow()
+                    .iter()
+                    .find(|(r, _)| r.contains(pos))
+                    .map(|&(_, k)| (i, k))
+            })
+    }
+
     pub fn drag_target_at(
         &self,
         ctx: &mut EventCtx,
