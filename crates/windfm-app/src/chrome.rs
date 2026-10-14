@@ -253,8 +253,21 @@ fn overflow_button(
     })
 }
 
+/// 菜单行前的图标：与工具栏按钮同一个，按菜单项文字色着色（模板色无所谓）。
+fn menu_icon(name: &str) -> Option<Rc<windui::render::image::Image>> {
+    svg_icons::image_once(name, Color::BLACK, 16)
+}
+
+/// 给菜单项挂上图标（取不到就原样返回）。
+fn with_icon(mi: MenuItem, name: Option<&str>) -> MenuItem {
+    match name.and_then(menu_icon) {
+        Some(img) => mi.icon_image(img),
+        None => mi,
+    }
+}
+
 /// 收起的项 → 菜单项。分隔线保留（连续的、打头的去掉），弹性空白丢掉，
-/// 视图切换展开成三个单选项。
+/// 视图切换展开成三个单选项。每项带上它在工具栏上的图标，两边对得上号。
 fn overflow_menu(app: &Rc<AppCtx>, items: &[windfm_core::config::ToolbarItem]) -> Vec<MenuItem> {
     let mut out: Vec<MenuItem> = Vec::new();
     let mut pending_sep = false;
@@ -277,13 +290,16 @@ fn overflow_menu(app: &Rc<AppCtx>, items: &[windfm_core::config::ToolbarItem]) -
                     push(
                         &mut out,
                         &mut pending_sep,
-                        MenuItem::run(
-                            format!("视图：{}", v.label()),
-                            move |ctx| {
-                                commands::dispatch(&app2, ctx, cmd, app2.active_pane());
-                                app2.refocus_panel();
-                            },
-                            v == cur,
+                        with_icon(
+                            MenuItem::run(
+                                format!("视图：{}", v.label()),
+                                move |ctx| {
+                                    commands::dispatch(&app2, ctx, cmd, app2.active_pane());
+                                    app2.refocus_panel();
+                                },
+                                v == cur,
+                            ),
+                            Some(view_icon(v)),
                         ),
                     );
                 }
@@ -294,13 +310,16 @@ fn overflow_menu(app: &Rc<AppCtx>, items: &[windfm_core::config::ToolbarItem]) -
                 push(
                     &mut out,
                     &mut pending_sep,
-                    MenuItem::run(
-                        tool_title(app, it),
-                        move |ctx| {
-                            commands::run_tool_by_id(&app2, ctx, &id, app2.active_pane());
-                            app2.refocus_panel();
-                        },
-                        false,
+                    with_icon(
+                        MenuItem::run(
+                            tool_title(app, it),
+                            move |ctx| {
+                                commands::run_tool_by_id(&app2, ctx, &id, app2.active_pane());
+                                app2.refocus_panel();
+                            },
+                            false,
+                        ),
+                        icon_name(&it.icon, None),
                     ),
                 );
             }
@@ -322,6 +341,7 @@ fn overflow_menu(app: &Rc<AppCtx>, items: &[windfm_core::config::ToolbarItem]) -
                 if let Some(k) = app.keymap.borrow().chords_of(cmd).first() {
                     mi = mi.shortcut(k.clone());
                 }
+                let mi = with_icon(mi, icon_name(&it.icon, Some(&it.id)));
                 push(&mut out, &mut pending_sep, mi);
             }
         }
