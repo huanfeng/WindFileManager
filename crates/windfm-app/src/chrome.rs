@@ -87,6 +87,8 @@ pub struct ToolbarFit {
     pub keep: usize,
 }
 
+/// 工具栏按钮的高（图标按钮、带字按钮、视图切换都是这个高）。
+pub const TB_BUTTON_H: i32 = 30;
 /// 按钮之间的间距（工具栏行的 `spacing`）。
 const TB_SPACING: i32 = 2;
 /// 纯图标按钮宽。

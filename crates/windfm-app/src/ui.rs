@@ -225,9 +225,12 @@ fn compact_title_bar(app: Rc<AppCtx>) -> Element {
         .window_drag()
         .child(hamburger)
         .child(Element::divider().width(1).height(18).margin_xy(2, 0))
+        // 高度钉成按钮高：这一排里面是"叠层 + 行"，不给定高就被拉成整行高、按钮
+        // 贴着顶排，比两侧的 ☰ 与窗口按钮高出一截。定高后由本行 `cross(Center)` 居中
         .child(
             chrome::toolbar_strip(app.clone())
                 .weight(1.0)
+                .height(chrome::TB_BUTTON_H)
                 .visible_when(move || app_tb.config.borrow().show_toolbar),
         )
         .visible_when(move || !active.get());
