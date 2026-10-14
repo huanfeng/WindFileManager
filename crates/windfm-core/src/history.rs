@@ -3,7 +3,9 @@
 //! 每一站除了目录还记着**离开时光标停在哪个名字上**：后退 / 前进回到那个目录时把
 //! 光标放回去，和进子目录再 Backspace 回来光标落在那个子目录上是同一种体验。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 
 /// 历史里的一站：目录 + 离开时的光标名（列表为空或还没读完时为 `None`）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,5 +124,79 @@ mod tests {
             Some(stop("a", Some("2")))
         );
         assert!(!h.can_back());
+    }
+}
+
+/// 全局「最近去过的目录」：两栏、所有标签共用一份，最近的在前，同一目录只留最新一次。
+///
+/// 与上面按标签的 [`History`] 是两回事：那份是后退 / 前进栈，跟着标签走、关标签就没了；
+/// 这份回答的是"我刚才在哪儿干过活"，不管当时在哪一栏哪个标签，存盘跨重启保留。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecentDirs {
+    pub dirs: Vec<PathBuf>,
+}
+
+/// 全局历史最多记多少个目录。
+pub const RECENT_DIRS_MAX: usize = 200;
+
+impl RecentDirs {
+    /// 进了某个目录：挪到（或插到）最前；已有的同一目录（大小写、末尾分隔符不同也算）去掉。
+    pub fn touch(&mut self, path: &Path) {
+        self.dirs.retain(|d| !same_dir(d, path));
+        self.dirs.insert(0, path.to_path_buf());
+        self.dirs.truncate(RECENT_DIRS_MAX);
+    }
+}
+
+/// 同一个目录：分隔符统一、去掉末尾分隔符，Windows 下不分大小写。
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        let s = p.to_string_lossy().replace('/', "\\");
+        let s = s.trim_end_matches('\\').to_string();
+        if cfg!(windows) {
+            s.to_lowercase()
+        } else {
+            s
+        }
+    };
+    norm(a) == norm(b)
+}
+
+#[cfg(test)]
+mod recent_tests {
+    use super::*;
+
+    #[test]
+    fn 最近的在前且去重() {
+        let mut r = RecentDirs::default();
+        r.touch(Path::new(r"C:\a"));
+        r.touch(Path::new(r"C:\b"));
+        r.touch(Path::new(r"C:\A\"));
+        let got: Vec<_> = r
+            .dirs
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        if cfg!(windows) {
+            assert_eq!(
+                got,
+                vec![r"C:\A\", r"C:\b"],
+                "再进一次挪到最前，旧的那条去掉"
+            );
+        }
+    }
+
+    #[test]
+    fn 有上限() {
+        let mut r = RecentDirs::default();
+        for i in 0..RECENT_DIRS_MAX + 10 {
+            r.touch(&PathBuf::from(format!("/d{i}")));
+        }
+        assert_eq!(r.dirs.len(), RECENT_DIRS_MAX);
+        assert_eq!(
+            r.dirs[0],
+            PathBuf::from(format!("/d{}", RECENT_DIRS_MAX + 9))
+        );
     }
 }

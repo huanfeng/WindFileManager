@@ -1285,6 +1285,8 @@ pub struct AppCtx {
     /// 最近用过的复制 / 移动目标（新的在前，去重，上限 [`DEST_HISTORY`]）。
     /// 搬东西常常是"再往同一个地方搬一次"，这份表比重新翻目录快得多。
     pub dest_history: RefCell<Vec<PathBuf>>,
+    /// 全局最近去过的目录（两栏、所有标签共用，存 `state/recent_dirs.toml`），供历史菜单。
+    pub recent_dirs: RefCell<windfm_core::history::RecentDirs>,
     /// 就地重命名（F2）：见 [`InlineRename`]。同一时刻只可能有一处。
     pub inline_rename: Signal<Vec<InlineRename>>,
     /// 下一帧把键盘焦点交给这一栏。面板的 `on_update` 认领它。
@@ -1324,6 +1326,9 @@ impl AppCtx {
         session: &Session,
         tx: Sender<UiMsg>,
     ) -> Rc<AppCtx> {
+        // 存档坏了 / 没有都当空表：历史丢了不碍事，别为它启动失败
+        let recent_dirs =
+            windfm_core::config::load_toml(&recent_dirs_path(&config_dir)).unwrap_or_default();
         let vfs = windfm_vfs::composite();
         // 上几次拖出 / 复制留下的临时解压目录，放一天就清掉
         std::thread::spawn(crate::temp_extract::sweep_old);
@@ -1463,6 +1468,7 @@ impl AppCtx {
             theme: RefCell::new(None),
             closed_tabs: [RefCell::new(Vec::new()), RefCell::new(Vec::new())],
             dest_history: RefCell::new(Vec::new()),
+            recent_dirs: RefCell::new(recent_dirs),
             inline_rename: signal(Vec::new()),
             // 一启动就把焦点放到活动栏上，不用先点一下才能打字
             focus_pane: Cell::new(Some(session.active.min(1))),
@@ -2265,6 +2271,9 @@ impl AppCtx {
                             // 换了目录，上一个目录的过滤词 / 搜索前缀不带过去
                             if changed {
                                 p.clear_quick_search();
+                                // 记进全局历史：在读成功之后记，打不开的路径不会混进去；
+                                // 切标签、同目录刷新路径没变，也不会被误记
+                                self.recent_dirs.borrow_mut().touch(&path);
                             }
                             p.set_listing(entries, &opts);
                             let pending = p.pending_cursor.take();
@@ -2952,6 +2961,11 @@ impl AppCtx {
         }
         None
     }
+}
+
+/// 全局历史目录的存档位置。
+pub fn recent_dirs_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("state").join("recent_dirs.toml")
 }
 
 pub fn same_dir(a: &Path, b: &Path) -> bool {

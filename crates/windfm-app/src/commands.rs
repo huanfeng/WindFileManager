@@ -2004,26 +2004,49 @@ pub fn history_dropdown(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize) {
     ctx.show_dropdown_menu(b, items);
 }
 
-/// 本栏最近去过的目录（最多 20 个）；一个都没有时提示并返回 `None`。
+/// 历史菜单直接列出的条数；更早的收进「更早的目录」子菜单。
+const HISTORY_MENU_TOP: usize = 25;
+
+/// 全局最近去过的目录（两栏、所有标签共用），跳过本栏此刻所在的目录；最近的
+/// [`HISTORY_MENU_TOP`] 个直接列出，其余收进子菜单。一个都没有时提示并返回 `None`。
 fn history_menu_items(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize) -> Option<Vec<MenuItem>> {
-    let recent = app.pane(pane).borrow().history.recent();
+    let here = app.pane(pane).borrow().path.clone();
+    let recent: Vec<PathBuf> = app
+        .recent_dirs
+        .borrow()
+        .dirs
+        .iter()
+        .filter(|p| !crate::app::same_dir(p, &here))
+        .cloned()
+        .collect();
     if recent.is_empty() {
         ctx.toast("还没有历史目录");
         return None;
     }
-    let items: Vec<MenuItem> = recent
-        .into_iter()
-        .take(20)
-        .map(|p| {
-            let app2 = app.clone();
-            let label = p.to_string_lossy().into_owned();
-            MenuItem::run(
-                label,
-                move |_| app2.navigate(pane, p.clone(), None, true),
-                false,
-            )
-        })
-        .collect();
+    let item = |p: PathBuf| {
+        let app2 = app.clone();
+        MenuItem::run(
+            p.to_string_lossy().into_owned(),
+            move |_| app2.navigate(pane, p.clone(), None, true),
+            false,
+        )
+    };
+    let mut items: Vec<MenuItem> = Vec::new();
+    let mut older: Vec<MenuItem> = Vec::new();
+    for (i, p) in recent.into_iter().enumerate() {
+        if i < HISTORY_MENU_TOP {
+            items.push(item(p));
+        } else {
+            older.push(item(p));
+        }
+    }
+    if !older.is_empty() {
+        items.push(MenuItem::separator());
+        items.push(MenuItem::submenu(
+            format!("更早的目录（{}）", older.len()),
+            older,
+        ));
+    }
     Some(items)
 }
 

@@ -258,6 +258,10 @@ fn main() {
         if let Err(e) = save_toml(&session_path, &s) {
             eprintln!("[windfm] 保存会话失败: {e}");
         }
+        let recent = crate::app::recent_dirs_path(&app_close.config_dir);
+        if let Err(e) = save_toml(&recent, &*app_close.recent_dirs.borrow()) {
+            eprintln!("[windfm] 保存历史目录失败: {e}");
+        }
         app_close.engine.cancel_all();
         true
     })
