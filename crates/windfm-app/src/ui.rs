@@ -55,9 +55,13 @@ pub fn build(app: Rc<AppCtx>) -> Element {
             //
             // 包一层还有个硬理由：SplitHandle 按"两个加权子 + 一条拖柄"反算比例，
             // 同一行里再插一个固定宽的节点会让拖柄跟不上指针（最多偏 31 px）。
+            //
+            // 单栏且显示左栏时，整个包装要跟着右栏一起收起：只藏里面的右栏的话，
+            // 这层空壳仍按权重 1.0 分走一半宽度，左栏就只剩一半多一点。
             Element::row()
                 .cross(Align::Stretch)
                 .weight_when(move || if single.get() { 1.0 } else { 1.0 - ratio.get() })
+                .visible_when(move || !single.get() || app_h.active.get() == 1)
                 .child(chrome::vbar(app.clone()))
                 .child(
                     pane_area(app.clone(), 1)
@@ -65,7 +69,6 @@ pub fn build(app: Rc<AppCtx>) -> Element {
                         .visible_when(move || !single.get() || app_r.active.get() == 1),
                 ),
         );
-    let _ = app_h;
 
     // 目录树侧栏：最左一列，可拖宽，随会话记忆
     let show_tree = app.show_tree;
