@@ -195,6 +195,9 @@ pub fn svg(name: &str) -> Option<&'static str> {
              <rect width=\"7\" height=\"7\" x=\"14\" y=\"14\" rx=\"1\"/>"
         ),
         "moon" => icon!("<path d=\"M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z\"/>"),
+        "ellipsis" => icon!(
+            "<circle cx=\"12\" cy=\"12\" r=\"1\"/><circle cx=\"19\" cy=\"12\" r=\"1\"/><circle cx=\"5\" cy=\"12\" r=\"1\"/>"
+        ),
         // 设置窗左栏目录
         "mouse-pointer" => icon!(
             "<path d=\"M4.037 4.688a.495.495 0 0 1 .651-.651l16 6.5a.5.5 0 0 1-.063.947l-6.124 1.58a2 2 0 0 0-1.438 1.435l-1.579 6.126a.5.5 0 0 1-.947.063z\"/>"

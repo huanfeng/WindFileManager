@@ -408,10 +408,10 @@ impl ToolbarConfig {
 impl Default for ToolbarConfig {
     fn default() -> Self {
         Self {
+            // 不放后退 / 前进 / 上级：每栏地址行左侧已有这三个，而且它们作用于**那一栏**；
+            // 工具栏上的只认活动栏，放两套反而让人分不清点的是哪边。刷新留在这里——
+            // 地址行右侧那个位置让给了历史目录
             items: vec![
-                ToolbarItem::command("back", "后退"),
-                ToolbarItem::command("forward", "前进"),
-                ToolbarItem::command("up", "上级目录"),
                 ToolbarItem::command("refresh", "刷新"),
                 ToolbarItem::separator(),
                 // 对文件动手的操作带文字（设计稿的布局）：图标再直观，"剪切"和"移动"、
@@ -703,7 +703,14 @@ id = \"extra\"
                 .unwrap_or_else(|| panic!("默认工具栏里应有 {id}"))
         };
         assert!(labeled("clipboard.copy") && labeled("delete") && labeled("mkdir"));
-        assert!(!labeled("back") && !labeled("refresh") && !labeled("settings"));
+        assert!(!labeled("goto") && !labeled("refresh") && !labeled("settings"));
+        // 后退 / 前进 / 上级在每栏地址行里已有，顶部工具栏默认不再重复
+        for id in ["back", "forward", "up"] {
+            assert!(
+                tb.items.iter().all(|it| it.id != id),
+                "默认工具栏不该有 {id}"
+            );
+        }
 
         let old: ToolbarConfig =
             toml::from_str("[[items]]\nkind = \"command\"\nid = \"copy\"\n").unwrap();

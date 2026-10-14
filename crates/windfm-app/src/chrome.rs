@@ -9,7 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use windui::core::{EventCtx, Widget};
-use windui::event::{CursorShape, Event, MouseButton, PointerKind};
+use windui::event::{CursorShape, Event, MenuItem, MouseButton, PointerKind};
 use windui::geometry::{Color, Insets, Point, Rect, Size};
 use windui::prelude::*;
 use windui::render::image::Fit;
@@ -34,6 +34,14 @@ const PRESS_A: f32 = 0.12;
 
 /// 工具栏：内容来自 `toolbar.toml`（缺省内置一套）。重新加载配置、切主题、按开关类
 /// 命令时整条重建（`AppCtx::refresh_chrome`）——按钮的着色随主题、开关态随状态。
+///
+/// 宽度不够时分两步退让，所有命令始终点得到：
+/// 1. 带文字的按钮先收成纯图标；
+/// 2. 还放不下，就从末尾起把按钮收进最右侧的「…」菜单。
+///
+/// 放得下多少由一个看不见的探针（[`ToolbarProbe`]）在测量时算：测量阶段既有可用宽度、
+/// 又有文字引擎，能逐个量准按钮文字，不必按字数估。算出的方案（[`ToolbarFit`]）只在
+/// 真正变了时才写回信号，于是只有窗口宽度跨过某个按钮的边界时才重建这条栏。
 pub fn toolbar(app: Rc<AppCtx>) -> Element {
     let items_sig = app.toolbar;
     let app_v = app.clone();
@@ -48,15 +56,341 @@ pub fn toolbar(app: Rc<AppCtx>) -> Element {
             Element::host_signal(
                 items_sig,
                 move |items: Vec<windfm_core::config::ToolbarItem>| {
-                    let mut row = Element::row().width_match().spacing(2).cross(Align::Center);
-                    for it in items {
-                        row = row.child(toolbar_item(&app, &it));
-                    }
-                    row
+                    let fit = signal(vec![ToolbarFit {
+                        labels: true,
+                        keep: items.len(),
+                    }]);
+                    let items = Rc::new(items);
+                    let app_row = app.clone();
+                    let items_row = items.clone();
+                    Element::stack()
+                        .width_match()
+                        .child(ToolbarProbe::element(app.clone(), items, fit))
+                        .child(
+                            Element::host_signal(fit, move |f: ToolbarFit| {
+                                toolbar_row(&app_row, &items_row, f)
+                            })
+                            .width_match(),
+                        )
                 },
             )
             .weight(1.0),
         )
+}
+
+/// 工具栏这一刻怎么摆：带不带文字、前几项留在栏上（其余进「…」）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToolbarFit {
+    pub labels: bool,
+    pub keep: usize,
+}
+
+/// 按钮之间的间距（工具栏行的 `spacing`）。
+const TB_SPACING: i32 = 2;
+/// 纯图标按钮宽。
+const TB_ICON_W: i32 = 32;
+/// 分隔线连同两侧外边距的宽。
+const TB_SEP_W: i32 = 1 + 4 * 2;
+/// 收进「…」时额外留出的余量，见 [`plan_toolbar`]。
+const TB_SLACK: i32 = 16;
+/// 文字小按钮（没有图标的命令 / 工具）在文字宽度之外的内边距。
+const TB_TEXT_PAD: i32 = 24;
+
+/// 一项在栏上占多宽。`text_w` 量文字宽（字号 [`LB_FONT`]）。
+fn toolbar_item_w(
+    app: &AppCtx,
+    it: &windfm_core::config::ToolbarItem,
+    labels: bool,
+    text_w: &mut dyn FnMut(&str) -> i32,
+) -> i32 {
+    match it.kind.as_str() {
+        "separator" => TB_SEP_W,
+        "spacer" => 0,
+        "view_switch" => VS_SEG * crate::view::ViewMode::ALL.len() as i32,
+        "tool" => match icon_name(&it.icon, None) {
+            Some(_) => TB_ICON_W,
+            None => text_w(&tool_title(app, it)) + TB_TEXT_PAD,
+        },
+        _ => {
+            let label = item_label(it);
+            match icon_name(&it.icon, Some(&it.id)) {
+                Some(_) if labels && it.show_label && app.config.borrow().toolbar_labels => {
+                    LB_PAD + LB_ICON + LB_GAP + text_w(&label) + LB_PAD + 2
+                }
+                Some(_) => TB_ICON_W,
+                None => text_w(&label) + TB_TEXT_PAD,
+            }
+        }
+    }
+}
+
+/// 命令项的显示名：配置里写了就用配置的，否则用命令自己的名字。
+pub fn item_label(it: &windfm_core::config::ToolbarItem) -> String {
+    if !it.label.is_empty() {
+        return it.label.clone();
+    }
+    match it.kind.as_str() {
+        "view_switch" => "视图切换".into(),
+        "separator" => "分隔线".into(),
+        "spacer" => "弹性空白".into(),
+        _ => Command::from_id(&it.id)
+            .map(|c| c.label().to_string())
+            .unwrap_or_else(|| it.id.clone()),
+    }
+}
+
+/// 工具项的显示名：配置里写了 `label` 用它，否则用工具标题，再否则用 id。
+pub fn tool_title(app: &AppCtx, it: &windfm_core::config::ToolbarItem) -> String {
+    if !it.label.is_empty() {
+        return it.label.clone();
+    }
+    app.config
+        .borrow()
+        .tools
+        .iter()
+        .find(|t| t.id == it.id)
+        .map(|t| {
+            if t.title.is_empty() {
+                t.id.clone()
+            } else {
+                t.title.clone()
+            }
+        })
+        .unwrap_or_else(|| it.id.clone())
+}
+
+/// 给定可用宽度，算出工具栏怎么摆（纯计算，便于单测）。
+///
+/// `widths(labels)` 给出每项在带 / 不带文字时的宽度。先试带文字全放；不行就全收
+/// 成图标再试；还不行，就留出「…」的位置，从头往后能放几项放几项。
+pub fn plan_toolbar(avail: i32, widths: impl Fn(bool) -> Vec<i32>) -> ToolbarFit {
+    let total = |ws: &[i32]| -> i32 {
+        let n = ws.len() as i32;
+        ws.iter().sum::<i32>() + TB_SPACING * (n - 1).max(0)
+    };
+    let full = widths(true);
+    let n = full.len();
+    if total(&full) <= avail {
+        return ToolbarFit {
+            labels: true,
+            keep: n,
+        };
+    }
+    let compact = widths(false);
+    if total(&compact) <= avail {
+        return ToolbarFit {
+            labels: false,
+            keep: n,
+        };
+    }
+    // 留一点余量：图标按钮、视图切换各自的内边距与描边在估算里没算全，
+    // 宁可多收一个进「…」，也别让最后一个按钮只露半截
+    let budget = avail - TB_ICON_W - TB_SPACING - TB_SLACK;
+    let mut used = 0;
+    let mut keep = 0;
+    for (i, w) in compact.iter().enumerate() {
+        let add = w + if i > 0 { TB_SPACING } else { 0 };
+        if used + add > budget {
+            break;
+        }
+        used += add;
+        keep = i + 1;
+    }
+    ToolbarFit {
+        labels: false,
+        keep,
+    }
+}
+
+/// 按方案摆出工具栏这一行；有项收起时最右侧挂「…」。
+///
+/// 「…」不排在按钮后面，而是单独放在行尾、先占好自己的宽度，按钮区 `weight(1)` 吃
+/// 剩下的：宽度估算哪怕差几像素，挤掉的也只是按钮区末尾，「…」永远看得见。
+fn toolbar_row(
+    app: &Rc<AppCtx>,
+    items: &Rc<Vec<windfm_core::config::ToolbarItem>>,
+    f: ToolbarFit,
+) -> Element {
+    let mut row = Element::row().spacing(TB_SPACING).cross(Align::Center);
+    let keep = f.keep.min(items.len());
+    let folded = keep < items.len();
+    // 收起一部分时，留在栏上的末尾若是分隔线 / 弹性空白就不画：分隔线后面紧跟「…」
+    // 没有意义，弹性空白会把「…」推到最右、和前面的按钮隔开一大段
+    let mut shown = keep;
+    if folded {
+        while shown > 0 && matches!(items[shown - 1].kind.as_str(), "separator" | "spacer") {
+            shown -= 1;
+        }
+    }
+    for it in &items[..shown] {
+        row = row.child(toolbar_item(app, it, f.labels));
+    }
+    if !folded {
+        return row.width_match();
+    }
+    Element::row()
+        .width_match()
+        .spacing(TB_SPACING)
+        .cross(Align::Center)
+        .child(row.weight(1.0))
+        .child(overflow_button(app, items.clone(), keep))
+}
+
+/// 「…」按钮：点开列出收起的那些项。
+fn overflow_button(
+    app: &Rc<AppCtx>,
+    items: Rc<Vec<windfm_core::config::ToolbarItem>>,
+    from: usize,
+) -> Element {
+    let app = app.clone();
+    let Some(b) = icon_button("ellipsis", "更多", None) else {
+        return Element::leaf().width(0).height(0);
+    };
+    b.on_click(move |ctx| {
+        let menu = overflow_menu(&app, &items[from..]);
+        let bounds = ctx.bounds();
+        ctx.show_dropdown_menu(bounds, menu);
+    })
+}
+
+/// 收起的项 → 菜单项。分隔线保留（连续的、打头的去掉），弹性空白丢掉，
+/// 视图切换展开成三个单选项。
+fn overflow_menu(app: &Rc<AppCtx>, items: &[windfm_core::config::ToolbarItem]) -> Vec<MenuItem> {
+    let mut out: Vec<MenuItem> = Vec::new();
+    let mut pending_sep = false;
+    let push = |out: &mut Vec<MenuItem>, pending: &mut bool, it: MenuItem| {
+        if *pending && !out.is_empty() {
+            out.push(MenuItem::separator());
+        }
+        *pending = false;
+        out.push(it);
+    };
+    for it in items {
+        match it.kind.as_str() {
+            "separator" => pending_sep = true,
+            "spacer" => {}
+            "view_switch" => {
+                let cur = app.pane(app.active_pane()).borrow().view;
+                for v in crate::view::ViewMode::ALL {
+                    let app2 = app.clone();
+                    let cmd = commands::view_command(v);
+                    push(
+                        &mut out,
+                        &mut pending_sep,
+                        MenuItem::run(
+                            format!("视图：{}", v.label()),
+                            move |ctx| {
+                                commands::dispatch(&app2, ctx, cmd, app2.active_pane());
+                                app2.refocus_panel();
+                            },
+                            v == cur,
+                        ),
+                    );
+                }
+            }
+            "tool" => {
+                let app2 = app.clone();
+                let id = it.id.clone();
+                push(
+                    &mut out,
+                    &mut pending_sep,
+                    MenuItem::run(
+                        tool_title(app, it),
+                        move |ctx| {
+                            commands::run_tool_by_id(&app2, ctx, &id, app2.active_pane());
+                            app2.refocus_panel();
+                        },
+                        false,
+                    ),
+                );
+            }
+            _ => {
+                let Some(cmd) = Command::from_id(&it.id) else {
+                    continue;
+                };
+                let app2 = app.clone();
+                let pane = app.active_pane();
+                let mut mi = MenuItem::run(
+                    item_label(it),
+                    move |ctx| {
+                        commands::dispatch(&app2, ctx, cmd, app2.active_pane());
+                        app2.refocus_panel();
+                    },
+                    toggle_state(app, cmd) == Some(true),
+                )
+                .enabled(commands::is_enabled(app, cmd, pane));
+                if let Some(k) = app.keymap.borrow().chords_of(cmd).first() {
+                    mi = mi.shortcut(k.clone());
+                }
+                push(&mut out, &mut pending_sep, mi);
+            }
+        }
+    }
+    out
+}
+
+/// 工具栏的测宽探针：铺满工具栏、高 0、什么也不画。测量时拿可用宽度与文字引擎算出
+/// [`ToolbarFit`]，变了才写回信号（于是只在跨过某个按钮的边界时重建工具栏）。
+struct ToolbarProbe {
+    app: Rc<AppCtx>,
+    items: Rc<Vec<windfm_core::config::ToolbarItem>>,
+    fit: Signal<Vec<ToolbarFit>>,
+}
+
+impl ToolbarProbe {
+    fn element(
+        app: Rc<AppCtx>,
+        items: Rc<Vec<windfm_core::config::ToolbarItem>>,
+        fit: Signal<Vec<ToolbarFit>>,
+    ) -> Element {
+        Element::leaf()
+            .widget(ToolbarProbe { app, items, fit })
+            .width_match()
+            .height(0)
+    }
+}
+
+impl Widget for ToolbarProbe {
+    fn measure(&self, avail: Size, _style: &Style, text: &mut dyn TextEngine) -> Size {
+        // 还没拿到确定宽度（首轮测量的无限宽）时不动方案
+        if avail.w <= 0 || avail.w >= i32::MAX / 2 {
+            return Size::new(0, 0);
+        }
+        let ts = TextStyle::new(LB_FONT);
+        let mut tw = |s: &str| text.measure(s, &ts, None).w;
+        let full: Vec<i32> = self
+            .items
+            .iter()
+            .map(|it| toolbar_item_w(&self.app, it, true, &mut tw))
+            .collect();
+        let compact: Vec<i32> = self
+            .items
+            .iter()
+            .map(|it| toolbar_item_w(&self.app, it, false, &mut tw))
+            .collect();
+        let plan = plan_toolbar(avail.w, |labels| {
+            if labels {
+                full.clone()
+            } else {
+                compact.clone()
+            }
+        });
+        if self.fit.get().first() != Some(&plan) {
+            self.fit.set(vec![plan]);
+        }
+        Size::new(0, 0)
+    }
+
+    fn paint(
+        &self,
+        _bounds: Rect,
+        _content: Rect,
+        _focused: bool,
+        _enabled: bool,
+        _canvas: &mut dyn Canvas,
+        _style: &Style,
+    ) {
+    }
 }
 
 /// 双栏之间的竖向快捷栏：与顶部工具栏同一套项定义（`toolbar.toml` 的 `[[vertical]]`），
@@ -108,7 +442,7 @@ pub fn vbar(app: Rc<AppCtx>) -> Element {
                                         Element::divider().height(1).width(16).margin_xy(0, 3)
                                     }
                                     "spacer" => Element::flex_spacer(),
-                                    _ => toolbar_item(&app, &it),
+                                    _ => toolbar_item(&app, &it, true),
                                 });
                             }
                             col
@@ -216,7 +550,8 @@ fn icon_button_impl(icon: &str, tip: &str, on: Option<bool>) -> Option<Element> 
     Some(b)
 }
 
-fn toolbar_item(app: &Rc<AppCtx>, it: &windfm_core::config::ToolbarItem) -> Element {
+/// 工具栏的一项。`labels` 为假时带文字的按钮也只画图标（宽度不够时整条栏先收文字）。
+fn toolbar_item(app: &Rc<AppCtx>, it: &windfm_core::config::ToolbarItem, labels: bool) -> Element {
     match it.kind.as_str() {
         "separator" => Element::divider().width(1).height(18).margin_xy(4, 0),
         "spacer" => Element::flex_spacer(),
@@ -286,7 +621,7 @@ fn toolbar_item(app: &Rc<AppCtx>, it: &windfm_core::config::ToolbarItem) -> Elem
                 let app_en = app.clone();
                 let enabled = move || commands::is_enabled(&app_en, cmd, app_en.active_pane());
                 let icon = icon_name(&it.icon, Some(&it.id));
-                let want_label = it.show_label && app.config.borrow().toolbar_labels;
+                let want_label = labels && it.show_label && app.config.borrow().toolbar_labels;
                 if let (Some(icon), true) = (icon, want_label) {
                     let label = if it.label.is_empty() {
                         cmd.label()
@@ -1599,4 +1934,54 @@ pub fn fkey_bar(app: Rc<AppCtx>) -> Element {
         );
     }
     row
+}
+
+#[cfg(test)]
+mod toolbar_fit_tests {
+    use super::*;
+
+    /// 三个带文字时各 60、不带时各 32 的按钮。
+    fn ws(labels: bool) -> Vec<i32> {
+        vec![if labels { 60 } else { 32 }; 3]
+    }
+
+    #[test]
+    fn 放得下就带文字全放() {
+        let f = plan_toolbar(60 * 3 + TB_SPACING * 2, ws);
+        assert_eq!(
+            f,
+            ToolbarFit {
+                labels: true,
+                keep: 3
+            }
+        );
+    }
+
+    #[test]
+    fn 先收文字() {
+        let f = plan_toolbar(32 * 3 + TB_SPACING * 2, ws);
+        assert_eq!(
+            f,
+            ToolbarFit {
+                labels: false,
+                keep: 3
+            }
+        );
+    }
+
+    #[test]
+    fn 再收进省略菜单且给它留位() {
+        // 只够两个图标：留出「…」与余量后只剩一个
+        let avail = 32 * 2 + TB_SPACING;
+        let f = plan_toolbar(avail, ws);
+        assert!(!f.labels);
+        assert!(f.keep < 3);
+        let used = 32 * f.keep as i32 + TB_SPACING * (f.keep as i32 - 1).max(0);
+        assert!(used + TB_SPACING + TB_ICON_W + TB_SLACK <= avail || f.keep == 0);
+    }
+
+    #[test]
+    fn 极窄时一个不留() {
+        assert_eq!(plan_toolbar(10, ws).keep, 0);
+    }
 }
