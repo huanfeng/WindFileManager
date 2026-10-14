@@ -484,6 +484,9 @@ const VBAR_HANDLE_GAP: i32 = 3;
 /// 补在竖栏右边线之外的留白：等于拖柄线左侧那半条的宽度（拖柄 6px，线占中间 1px，
 /// 左半 2px），使「左卡片—左线」与「右线—右卡片」两段留白等宽。
 const VBAR_GAP_FIX: i32 = 2;
+/// 活动栏活动标签的下划线：粗细与两端内缩。
+const TAB_UNDERLINE_H: i32 = 2;
+const TAB_UNDERLINE_INSET: i32 = 6;
 /// 竖栏图标左边的留白。右边的留白是 `VBAR_W - VBAR_PAD_L - VBAR_ICON`，
 /// 两者相差 `VBAR_HANDLE_GAP`——差出来的那几像素由拖柄那条线补上，图标于是在
 /// 左右**两条看得见的线**之间居中。
@@ -1746,26 +1749,15 @@ impl Widget for TabStrip {
         // 活动标签的 x 区间，画完标签才知道；先记下来，最后补缝合线
         let mut gap: Option<(i32, i32)> = None;
 
-        // 缝合线以上铺一层外壳色：未选中的标签落在这层底上，活动标签是卡片本色的白，
-        // 于是它像从下面的列表里长出来的一块（设计稿里浏览器式标签的观感）。
-        // 只圆上面两个角——下面接着卡片正文；再各让出 1 像素给卡片自己的边框。
-        {
-            let band = Rect::new(
-                bounds.x + 1,
-                bounds.y + 1,
-                bounds.w - 2,
-                seam_y - bounds.y - 1,
-            );
-            canvas.save();
-            canvas.clip_rect(band);
-            chip_bg(
-                canvas,
-                Rect::new(band.x, band.y, band.w, band.h + 8),
-                pal.bg.scale_alpha(0.85),
-                5.0,
-            );
-            canvas.restore();
-        }
+        // 缝合线以上是外壳的灰底：未选中的标签落在灰底上，活动标签是内容区的白，
+        // 向下接上地址行与列表——它像从下面的内容里长出来的一块。
+        canvas.fill_rect(
+            bounds.x as f32,
+            bounds.y as f32,
+            bounds.w as f32,
+            (seam_y - bounds.y) as f32,
+            &Paint::fill(pal.bg),
+        );
 
         let mut hits = Vec::with_capacity(labels.len() * 2 + 2);
         let mut x = tabs_x;
@@ -1783,27 +1775,36 @@ impl Widget for TabStrip {
                 // 只有上面两个角是圆的、底边不封口：把矩形向下多画 6 像素，
                 // 让下方的圆角落到裁剪区之外。比起"画圆角再拿方块补底"，这样
                 // 描边也一并被切干净，不会在缝隙处留下两小截竖线头。
+                //
+                // 白底、不描边。活动栏的活动标签底边一条强调色下划线、缝合线在它下面断开，
+                // 与内容区连成一片；非活动栏的活动标签只是白底，缝合线照常横过去——
+                // 两栏哪个是活动栏，看标签就能分出来。
                 let tall = Rect::new(r.x, r.y, r.w, r.h + 6);
                 canvas.save();
                 canvas.clip_rect(Rect::new(r.x - 1, r.y, r.w + 2, r.h));
                 chip_bg(canvas, tall, pal.surface, 6.0);
-                canvas.stroke_round_rect(
-                    tall.x as f32 + 0.5,
-                    tall.y as f32 + 0.5,
-                    tall.w as f32 - 1.0,
-                    tall.h as f32 - 1.0,
-                    6.0,
-                    1.0,
-                    &Paint::fill(if dragging {
-                        pal.accent
-                    } else if active_pane {
-                        pal.accent.scale_alpha(0.55)
-                    } else {
-                        pal.divider
-                    }),
-                );
+                if dragging {
+                    canvas.stroke_round_rect(
+                        tall.x as f32 + 0.5,
+                        tall.y as f32 + 0.5,
+                        tall.w as f32 - 1.0,
+                        tall.h as f32 - 1.0,
+                        6.0,
+                        1.0,
+                        &Paint::fill(pal.accent),
+                    );
+                }
                 canvas.restore();
-                gap = Some((r.x, r.right()));
+                if active_pane {
+                    canvas.fill_rect(
+                        (r.x + TAB_UNDERLINE_INSET) as f32,
+                        (seam_y + 1 - TAB_UNDERLINE_H) as f32,
+                        (r.w - 2 * TAB_UNDERLINE_INSET).max(0) as f32,
+                        TAB_UNDERLINE_H as f32,
+                        &Paint::fill(pal.accent),
+                    );
+                    gap = Some((r.x, r.right()));
+                }
             } else if self.pressed == Some(hit) {
                 chip_bg(canvas, r, pal.text.scale_alpha(PRESS_A), 6.0);
             } else if hovered {

@@ -346,6 +346,8 @@ const BC_H: i32 = 26;
 const BC_PAD: i32 = 8;
 const BC_ARROW_W: i32 = 16;
 const BC_FONT: f32 = 13.0;
+/// 段悬停底的不透明度（文字色按此淡化）；空白处的悬停底再淡一些。
+const BC_HOVER_A: f32 = 0.07;
 
 /// 命中区：段本体或段旁的箭头。
 #[derive(Clone, Debug)]
@@ -361,6 +363,8 @@ pub struct Breadcrumb {
     /// 上一次 paint 算出的命中区（paint 是 &self，故用 RefCell）。
     hits: std::cell::RefCell<Vec<Hit>>,
     hover: Option<usize>,
+    /// 指针在地址栏里（不论是否在某一段上）。
+    inside: bool,
 }
 
 impl Breadcrumb {
@@ -370,6 +374,7 @@ impl Breadcrumb {
             idx,
             hits: std::cell::RefCell::new(Vec::new()),
             hover: None,
+            inside: false,
         }
     }
 
@@ -407,29 +412,19 @@ impl windui::core::Widget for Breadcrumb {
         use windui::text::TextStyle;
         let th = windui::theme::current();
         let pal = &th.palette;
-        // 地址栏是一块圆角淡底；活动栏描一圈强调色细边——一眼看出命令落到哪一栏。
-        let is_active = self.app.active.get() == self.idx;
-        canvas.fill_round_rect(
-            bounds.x as f32,
-            bounds.y as f32,
-            bounds.w as f32,
-            bounds.h as f32,
-            th.metrics.corner_md,
-            &Paint::fill(pal.surface),
-        );
-        canvas.stroke_round_rect(
-            bounds.x as f32 + 0.5,
-            bounds.y as f32 + 0.5,
-            bounds.w as f32 - 1.0,
-            bounds.h as f32 - 1.0,
-            th.metrics.corner_md,
-            1.0,
-            &Paint::fill(if is_active {
-                pal.accent.scale_alpha(0.75)
-            } else {
-                pal.divider
-            }),
-        );
+        // 平时不画框：面包屑直接落在白色内容区上，比标签和表头都轻。指针停在空白处
+        // （点一下就变输入框的地方）才铺一层淡底，提示这一整条是可以点的。
+        // 活动栏由面板顶上的强调色细线与标签下划线标出，这里不再描边。
+        if self.inside && self.hover.is_none() {
+            canvas.fill_round_rect(
+                bounds.x as f32,
+                bounds.y as f32,
+                bounds.w as f32,
+                bounds.h as f32,
+                th.metrics.corner_md,
+                &Paint::fill(pal.text.scale_alpha(BC_HOVER_A * 0.6)),
+            );
+        }
         let path = self.app.pane(self.idx).borrow().path.clone();
         let crumbs = crumbs_of(&path);
         let ts = TextStyle::new(BC_FONT);
@@ -483,7 +478,7 @@ impl windui::core::Widget for Breadcrumb {
                         r.w as f32,
                         r.h as f32,
                         th.metrics.corner_sm,
-                        &Paint::fill(pal.surface_alt),
+                        &Paint::fill(pal.text.scale_alpha(BC_HOVER_A)),
                     );
                 }
             }
@@ -519,14 +514,16 @@ impl windui::core::Widget for Breadcrumb {
         match p.kind {
             PointerKind::Move | PointerKind::Enter => {
                 let h = self.hit_at(p.pos);
-                if h != self.hover {
+                if h != self.hover || !self.inside {
                     self.hover = h;
+                    self.inside = true;
                     ctx.mark_dirty();
                 }
                 true
             }
             PointerKind::Leave => {
                 self.hover = None;
+                self.inside = false;
                 ctx.mark_dirty();
                 true
             }

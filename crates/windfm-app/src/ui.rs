@@ -84,9 +84,7 @@ pub fn build(app: Rc<AppCtx>) -> Element {
         .visible_when(move || show_tree.get());
     let tree_col = Element::col()
         .fill()
-        .margin_xy(4, 0)
         .bg_role(Role::Surface)
-        .border_role(Role::Border, 1)
         .child(
             Element::scroll().fill().child(
                 Element::leaf()
@@ -121,7 +119,14 @@ pub fn build(app: Rc<AppCtx>) -> Element {
     if mode != TitlebarMode::Compact {
         main = main.child(chrome::toolbar(app.clone()));
     }
+    // 外框（标题栏 / 工具栏）与下面的工作区之间一条通栏细线：灰底的外框到这里为止
     let main = main
+        .child(
+            Element::leaf()
+                .width_match()
+                .height(1)
+                .bg_role(Role::Divider),
+        )
         .child(workspace.weight(1.0))
         .child(job_bar(app.clone()))
         .child(chrome::fkey_bar(app.clone()));
@@ -404,18 +409,17 @@ fn inline_rename_layer(app: Rc<AppCtx>, idx: usize) -> Element {
 
 fn preview_column(app: Rc<AppCtx>) -> Element {
     let app_prev = app.clone();
-    Element::col()
-        .fill()
-        .bg_role(Role::Surface)
-        .border_role(Role::Border, 1)
-        .child(
-            // host_signal 是普通列容器：`list_signal` 是滚动容器，按无限高测子元素，
-            // 预览正文的 `fill` 会塌成 0 高（只剩标题一行）。
-            Element::host_signal(app.preview, move |p| preview::build(&app_prev, p))
-                .fill()
-                .weight(1.0),
-        )
+    Element::col().fill().bg_role(Role::Surface).child(
+        // host_signal 是普通列容器：`list_signal` 是滚动容器，按无限高测子元素，
+        // 预览正文的 `fill` 会塌成 0 高（只剩标题一行）。
+        Element::host_signal(app.preview, move |p| preview::build(&app_prev, p))
+            .fill()
+            .weight(1.0),
+    )
 }
+
+/// 活动栏顶上那条强调色细线的高度。
+const ACTIVE_RULE_H: i32 = 2;
 
 fn pane_column(app: Rc<AppCtx>, idx: usize) -> Element {
     let status = app.status[idx];
@@ -443,28 +447,32 @@ fn pane_column(app: Rc<AppCtx>, idx: usize) -> Element {
         );
 
     let app_drop = app.clone();
+    let app_act = app.clone();
+    // 层级：盘符条、标签条、状态行是灰底外框；地址行、表头、列表是一整块白底内容。
+    // 两栏不再是浮起的圆角卡片，贴边铺满，靠中间的分隔线分开。
     Element::col()
         .fill()
-        .spacing(2)
         .on_drop_files(move |ctx, paths| commands::drop_external(&app_drop, ctx, idx, paths))
-        .child(chrome::DriveBar::element(app.clone(), idx))
+        // 活动栏标识：顶上一条强调色细线。非活动栏这里是同高的空位，切栏时布局不跳
         .child(
-            // 面板本体：一块圆角的表面卡片，边线用最淡的分隔色——两栏之间靠留白与卡片
-            // 边界区分，不再画深色框线。
-            //
-            // 标签条是卡片的**第一个孩子**，不是卡片外面独立的一条。这是"标签长在
-            // 面板上"这句话在布局上的唯一说法：在外面的话，中间隔着列间距、还各有
-            // 一条自己的边框，活动标签与它所代表的那块内容就被两条线断开了。
+            Element::stack().width_match().height(ACTIVE_RULE_H).child(
+                Element::leaf()
+                    .width_match()
+                    .height(ACTIVE_RULE_H)
+                    .bg_role(Role::Accent)
+                    .visible_when(move || app_act.active.get() == idx),
+            ),
+        )
+        .child(chrome::DriveBar::element(app.clone(), idx))
+        // 标签条坐在灰底上；活动标签是白底，向下接上白色内容区（见 TabStrip::paint）
+        .child(chrome::TabStrip::element(app.clone(), idx))
+        .child(
             Element::col()
                 .fill()
                 .weight(1.0)
-                .margin_xy(4, 0)
                 .bg_role(Role::Surface)
-                .border_role(Role::Divider, 1)
-                .corner(6.0)
-                .child(chrome::TabStrip::element(app.clone(), idx))
                 // 地址行属于标签：它说的正是"这个标签此刻在哪"，所以放在活动标签
-                // 咬开的那个口子下面，而不是标签条外面——切标签时它跟着一起换。
+                // 下面的白色区域里，切标签时它跟着一起换。
                 .child(
                     Element::row()
                         .width_match()
@@ -486,7 +494,7 @@ fn pane_column(app: Rc<AppCtx>, idx: usize) -> Element {
         .child(
             Element::label_signal(status)
                 .width_match()
-                .height(22)
+                .height(24)
                 .padding_xy(10, 0)
                 .font_size(12.0)
                 .fg_role(Role::TextMuted),
