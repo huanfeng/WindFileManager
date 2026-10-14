@@ -32,7 +32,7 @@ pub const SECTION_GAP: i32 = 26;
 /// 设置项上下的内边距（项与项之间那道细线的两侧各这么多）。
 pub const ITEM_PAD_Y: i32 = 9;
 /// 目录项行高。
-pub const NAV_ROW_H: i32 = 32;
+pub const NAV_ROW_H: i32 = 30;
 /// 数值框宽度：够放五位数，再宽就又成了「整行输入框」。
 pub const NUMBER_W: i32 = 112;
 
@@ -239,9 +239,9 @@ pub fn nav_group(label: &str) -> Element {
         .width_match()
         .padding_edges(Insets {
             left: 14,
-            top: 16,
+            top: 12,
             right: 12,
-            bottom: 6,
+            bottom: 4,
         })
         .child(
             Element::label(label.to_string())

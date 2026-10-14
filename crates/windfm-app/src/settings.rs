@@ -11,7 +11,7 @@ use windui::prelude::*;
 
 use windfm_core::config::{
     load_toml, save_toml, Config, KeymapConfig, SelectionMode, SizeFormat, ThemeMode, TitlebarMode,
-    ACCENT_PRESETS,
+    ToolbarConfig, ToolbarItem, ACCENT_PRESETS,
 };
 use windfm_core::keymap::Profile;
 
@@ -38,10 +38,30 @@ fn num(value: Signal<f64>, r: (f64, f64, f64), unit: &str) -> Element {
     form::number(value, r.0, r.1, r.2, unit)
 }
 
+/// 填表的来源：打开时是当前配置，「恢复本页默认」时是出厂值。
+struct FormSource<'a> {
+    cfg: &'a Config,
+    profile: Profile,
+    age: bool,
+    toolbar: &'a ToolbarConfig,
+}
+
 /// 对话框绑定的信号，全是 `Copy` 句柄。
 pub struct SettingsUi {
     /// 左栏选中的页（`PAGES` 下标）。
     page: Signal<usize>,
+    /// 工具栏页：正在编辑哪一条（0 顶部 / 1 竖向）。
+    tb_bar: Signal<usize>,
+    /// 顶部工具栏 / 竖向快捷栏的项。
+    tb_top: Signal<Vec<ToolbarItem>>,
+    tb_vert: Signal<Vec<ToolbarItem>>,
+    /// 右侧「当前项」里选中的下标（`usize::MAX` = 没选）。
+    tb_sel: Signal<usize>,
+    /// 左侧「可添加的项」里选中的下标。
+    tb_pick: Signal<usize>,
+    tb_filter: Signal<String>,
+    /// 选中项的「显示文字」开关（跟着选中项同步）。
+    tb_label: Signal<bool>,
     /// 打开 / 上次应用时的表单快照，和当前比对得出「有未应用的更改」。
     baseline: std::cell::RefCell<String>,
     sel_mode: Signal<usize>,
@@ -96,6 +116,13 @@ impl SettingsUi {
         Self {
             page: signal(0),
             baseline: Default::default(),
+            tb_bar: signal(0),
+            tb_top: signal(Vec::new()),
+            tb_vert: signal(Vec::new()),
+            tb_sel: signal(usize::MAX),
+            tb_pick: signal(0),
+            tb_filter: signal(String::new()),
+            tb_label: signal(false),
             sel_mode: signal(0),
             ctx_menu: signal(0),
             show_hidden: signal(false),
@@ -146,7 +173,8 @@ impl SettingsUi {
     /// 打开窗口时对每页各调一次（填当前配置），「恢复本页默认」时只对当前页调一次
     /// （填 `Config::default()`）——两条路共用这一处，新增设置项只需在这里挂到所属页，
     /// 不会出现"打开时填了、恢复默认却漏了"。
-    fn fill_page(&self, page: usize, c: &Config, profile: Profile, age: bool) {
+    fn fill_page(&self, page: usize, src: &FormSource) {
+        let (c, profile, age) = (src.cfg, src.profile, src.age);
         match page {
             PAGE_MOUSE => {
                 self.sel_mode
@@ -248,6 +276,12 @@ impl SettingsUi {
                 self.profile
                     .set(PROFILES.iter().position(|p| *p == profile).unwrap_or(0));
             }
+            PAGE_TOOLBAR => {
+                self.tb_top.set(src.toolbar.items.clone());
+                self.tb_vert.set(src.toolbar.vertical.clone());
+                self.tb_sel.set(usize::MAX);
+                self.tb_label.set(false);
+            }
             PAGE_ADVANCED => {
                 self.renderer.set(
                     RENDERERS
@@ -265,9 +299,12 @@ impl SettingsUi {
     pub fn reset_page(&self, page: usize) {
         self.fill_page(
             page,
-            &Config::default(),
-            Profile::default(),
-            windfm_core::colors::AgeColors::default().enabled,
+            &FormSource {
+                cfg: &Config::default(),
+                profile: Profile::default(),
+                age: windfm_core::colors::AgeColors::default().enabled,
+                toolbar: &ToolbarConfig::default(),
+            },
         );
     }
 
@@ -275,10 +312,21 @@ impl SettingsUi {
     pub fn open(&self, app: &Rc<AppCtx>, ctx: &mut EventCtx) {
         let kc: KeymapConfig = load_toml(&app.config_dir.join("keymap.toml")).unwrap_or_default();
         let age = app.colors.borrow().age.enabled;
+        // 工具栏取此刻生效的那份（已经过「空表回退默认」），而不是重读文件
+        let toolbar = ToolbarConfig {
+            items: app.toolbar.get().into_iter().next().unwrap_or_default(),
+            vertical: app.vbar.get().into_iter().next().unwrap_or_default(),
+        };
         let integrated = {
             let c = app.config.borrow();
+            let src = FormSource {
+                cfg: &c,
+                profile: kc.profile,
+                age,
+                toolbar: &toolbar,
+            };
             for page in 0..PAGE_COUNT {
-                self.fill_page(page, &c, kc.profile, age);
+                self.fill_page(page, &src);
             }
             c.titlebar == TitlebarMode::Integrated
         };
@@ -352,7 +400,8 @@ impl SettingsUi {
             self.compare_tool.get(),
             self.accent_custom.get(),
         ];
-        format!("{usizes:?}{bools:?}{nums:?}{texts:?}")
+        let bars = (self.tb_top.get(), self.tb_vert.get());
+        format!("{usizes:?}{bools:?}{nums:?}{texts:?}{bars:?}")
     }
 
     /// 把当前表单记为「已应用」。
@@ -468,6 +517,25 @@ impl SettingsUi {
                 return false;
             }
         }
+        // 工具栏：空表在载入时会被当成"没写"而回退默认，存进去等于没存——直接拦下
+        let tb = ToolbarConfig {
+            items: self.tb_top.get(),
+            vertical: self.tb_vert.get(),
+        };
+        if tb.items.is_empty() || tb.vertical.is_empty() {
+            ctx.toast_err("工具栏至少要保留一项；不想显示可以在「界面元素」里关掉");
+            return false;
+        }
+        let live = ToolbarConfig {
+            items: app.toolbar.get().into_iter().next().unwrap_or_default(),
+            vertical: app.vbar.get().into_iter().next().unwrap_or_default(),
+        };
+        if tb != live {
+            if let Err(e) = save_toml(&app.config_dir.join("toolbar.toml"), &tb) {
+                ctx.toast_err(format!("保存 toolbar.toml 失败: {e}"));
+                return false;
+            }
+        }
         // 运行期状态先跟上配置：reload_config 会重建工具栏，开关类按钮的开关态读的是
         // 这些信号，后同步会让"显示隐藏文件"那颗图标慢一拍
         app.show_hidden.set(cfg.show_hidden);
@@ -515,6 +583,7 @@ const NAV: &[(&str, &str, Option<usize>)] = &[
     ("列表", "list", Some(PAGE_LIST)),
     ("格式", "file-text", Some(PAGE_FORMAT)),
     ("界面元素", "panel-top", Some(PAGE_CHROME)),
+    ("工具栏", "wrench", Some(PAGE_TOOLBAR)),
     ("外观", "palette", Some(PAGE_THEME)),
     ("操作", "", None),
     ("复制与解压", "copy", Some(PAGE_OPS)),
@@ -537,7 +606,8 @@ const PAGE_SIZE: usize = 8;
 const PAGE_PROGRAMS: usize = 9;
 const PAGE_KEYS: usize = 10;
 const PAGE_ADVANCED: usize = 11;
-const PAGE_COUNT: usize = 13;
+const PAGE_TOOLBAR: usize = 13;
+const PAGE_COUNT: usize = 14;
 
 /// 左栏宽度。
 const NAV_W: i32 = 220;
@@ -684,6 +754,356 @@ fn accent_swatches(sel: Signal<usize>, dark: bool) -> Element {
         );
     }
     row
+}
+
+/// 工具栏编辑区两个列表的高度。
+const TB_LIST_H: i32 = 300;
+/// 工具栏列表行高。
+const TB_ROW_H: i32 = 28;
+
+/// 正在编辑的那一条栏（顶部 / 竖向）的项列表。
+fn tb_list(s: &SettingsUi) -> Signal<Vec<ToolbarItem>> {
+    if s.tb_bar.get() == 1 {
+        s.tb_vert
+    } else {
+        s.tb_top
+    }
+}
+
+/// 一项在列表里显示的图标名。
+fn tb_icon(it: &ToolbarItem) -> String {
+    match it.kind.as_str() {
+        "separator" => "minus".into(),
+        "spacer" => "move-horizontal".into(),
+        "view_switch" => "table".into(),
+        "tool" if it.icon.is_empty() => "terminal".into(),
+        _ if !it.icon.is_empty() && crate::svg_icons::svg(&it.icon).is_some() => it.icon.clone(),
+        _ => crate::svg_icons::default_icon_for(&it.id)
+            .unwrap_or("circle-help")
+            .into(),
+    }
+}
+
+/// 一项在列表里显示的名字。
+fn tb_name(app: &AppCtx, it: &ToolbarItem) -> String {
+    match it.kind.as_str() {
+        "tool" => format!("工具：{}", crate::chrome::tool_title(app, it)),
+        _ => crate::chrome::item_label(it),
+    }
+}
+
+/// 列表里的一行：图标 + 名字（+ 右侧淡色附注）；选中时淡强调色底。点一下选中。
+fn tb_row(
+    icon: &str,
+    name: String,
+    note: String,
+    i: usize,
+    sel: Signal<usize>,
+    on_pick: impl Fn(usize) + 'static,
+) -> Element {
+    Element::stack()
+        .width_match()
+        .child(
+            Element::row()
+                .width_match()
+                .height(TB_ROW_H)
+                .bg_role_alpha(Role::Accent, 0.14)
+                .corner(4.0)
+                .visible_when(move || sel.get() == i),
+        )
+        .child(
+            Element::row()
+                .width_match()
+                .height(TB_ROW_H)
+                .padding_xy(8, 0)
+                .spacing(8)
+                .cross(Align::Center)
+                .child(form::icon(icon, 16, Role::TextMuted))
+                .child(Element::label(name).weight(1.0).max_lines(1))
+                .child(
+                    Element::label(note)
+                        .font_size(form::HELPER)
+                        .fg_role(Role::TextSubtle)
+                        .max_lines(1),
+                ),
+        )
+        .clickable()
+        .on_click(move |ctx| {
+            sel.set(i);
+            on_pick(i);
+            ctx.mark_dirty();
+        })
+}
+
+/// 列表外框的标题行高：两侧标题行同高，下面的两个列表框上沿才对得齐。
+const TB_HEAD_H: i32 = 32;
+
+/// 列表外框：标题行（右侧可挂搜索框等）+ 白底细边圆角、固定高度、内部可滚的列表。
+fn tb_box(title: &str, extra: Option<Element>, list: Element) -> Element {
+    let mut head = Element::row()
+        .width_match()
+        .height(TB_HEAD_H)
+        .spacing(8)
+        .cross(Align::Center)
+        .child(Element::label(title.to_string()).font_size(form::CONTROL_FONT));
+    if let Some(e) = extra {
+        head = head.child(e.weight(1.0));
+    }
+    Element::col().weight(1.0).spacing(6).child(head).child(
+        Element::scroll()
+            .width_match()
+            .height(TB_LIST_H)
+            .bg_role(Role::Surface)
+            .border_role(Role::Divider, 1)
+            .corner(6.0)
+            .child(list.padding(4)),
+    )
+}
+
+/// 可添加的项：分隔线、弹性空白、视图切换，加全部命令与外部工具，按搜索词过滤。
+fn tb_candidates(app: &AppCtx, filter: &str) -> Vec<ToolbarItem> {
+    let f = filter.trim().to_lowercase();
+    let hit = |label: &str, id: &str| {
+        f.is_empty() || label.to_lowercase().contains(&f) || id.to_lowercase().contains(&f)
+    };
+    let mut out = Vec::new();
+    for it in [
+        ToolbarItem::separator(),
+        ToolbarItem::spacer(),
+        ToolbarItem::view_switch(),
+    ] {
+        if hit(&crate::chrome::item_label(&it), &it.kind) {
+            out.push(it);
+        }
+    }
+    for cmd in windfm_core::Command::ALL {
+        if hit(cmd.label(), cmd.id()) {
+            out.push(ToolbarItem::command(cmd.id(), ""));
+        }
+    }
+    for t in &app.config.borrow().tools {
+        let title = if t.title.is_empty() { &t.id } else { &t.title };
+        if hit(title, &t.id) {
+            out.push(ToolbarItem {
+                kind: "tool".into(),
+                id: t.id.clone(),
+                ..Default::default()
+            });
+        }
+    }
+    out
+}
+
+/// 「工具栏」页：左边可添加的项（可搜），中间一列操作按钮，右边当前栏的项。
+fn toolbar_page(app: &Rc<AppCtx>) -> Element {
+    use form::{item, section};
+    let s = &app.settings;
+    let (bar, sel, pick, filter, label) = (s.tb_bar, s.tb_sel, s.tb_pick, s.tb_filter, s.tb_label);
+
+    // 左：候选。随搜索词重建；选中位置在重建后归零，免得指向别的项
+    let app_c = app.clone();
+    let cands = filter.map(move |f| {
+        tb_candidates(&app_c, f)
+            .into_iter()
+            .enumerate()
+            .collect::<Vec<_>>()
+    });
+    let app_l = app.clone();
+    let left_list = Element::host_signal(cands, move |(i, it): (usize, ToolbarItem)| {
+        let note = match it.kind.as_str() {
+            "command" => it.id.clone(),
+            _ => String::new(),
+        };
+        tb_row(&tb_icon(&it), tb_name(&app_l, &it), note, i, pick, |_| {})
+    })
+    .width_match();
+
+    // 右：当前栏。两条栏各一个列表，按切换显隐；行里点选时同步「显示文字」开关
+    let right_list = |list: Signal<Vec<ToolbarItem>>, which: usize| {
+        let rows = list.map(|v| v.iter().cloned().enumerate().collect::<Vec<_>>());
+        let app_r = app.clone();
+        Element::host_signal(rows, move |(i, it): (usize, ToolbarItem)| {
+            let note = if it.show_label && which == 0 {
+                "带文字".to_string()
+            } else {
+                String::new()
+            };
+            tb_row(
+                &tb_icon(&it),
+                tb_name(&app_r, &it),
+                note,
+                i,
+                sel,
+                move |i| {
+                    let on = list.get().get(i).map(|it| it.show_label).unwrap_or(false);
+                    label.set(on);
+                },
+            )
+        })
+        .width_match()
+        .visible_when(move || bar.get() == which)
+    };
+    let right = Element::col()
+        .width_match()
+        .child(right_list(s.tb_top, 0))
+        .child(right_list(s.tb_vert, 1));
+
+    // 中间的操作
+    let app_add = app.clone();
+    let add = move |ctx: &mut EventCtx| {
+        let s = &app_add.settings;
+        let cands = tb_candidates(&app_add, &s.tb_filter.get());
+        let Some(it) = cands.get(s.tb_pick.get()).cloned() else {
+            return;
+        };
+        let list = tb_list(s);
+        let mut v = list.get();
+        // 插在当前选中项后面；没选中就放末尾
+        let at = (s.tb_sel.get().saturating_add(1)).min(v.len());
+        v.insert(at, it);
+        list.set(v);
+        s.tb_sel.set(at);
+        s.tb_label.set(false);
+        ctx.mark_dirty();
+    };
+    let app_rm = app.clone();
+    let remove = move |ctx: &mut EventCtx| {
+        let s = &app_rm.settings;
+        let list = tb_list(s);
+        let mut v = list.get();
+        let i = s.tb_sel.get();
+        if i < v.len() {
+            v.remove(i);
+            list.set(v.clone());
+            let next = i.min(v.len().saturating_sub(1));
+            s.tb_sel.set(if v.is_empty() { usize::MAX } else { next });
+            s.tb_label
+                .set(v.get(next).map(|it| it.show_label).unwrap_or(false));
+            ctx.mark_dirty();
+        }
+    };
+    let mover = |app: &Rc<AppCtx>, down: bool| {
+        let app = app.clone();
+        move |ctx: &mut EventCtx| {
+            let s = &app.settings;
+            let list = tb_list(s);
+            let mut v = list.get();
+            let i = s.tb_sel.get();
+            let j = if down {
+                i.wrapping_add(1)
+            } else {
+                i.wrapping_sub(1)
+            };
+            if i < v.len() && j < v.len() {
+                v.swap(i, j);
+                list.set(v);
+                s.tb_sel.set(j);
+                ctx.mark_dirty();
+            }
+        }
+    };
+    let ops = Element::col()
+        .spacing(8)
+        .padding_edges(Insets {
+            left: 0,
+            top: TB_HEAD_H + 6 + 40,
+            right: 0,
+            bottom: 0,
+        })
+        .child(Element::button("添加 →").small().width(84).on_click(add))
+        .child(
+            Element::button("← 移除")
+                .small()
+                .outline()
+                .neutral()
+                .width(84)
+                .on_click(remove),
+        )
+        .child(
+            Element::button("上移")
+                .small()
+                .outline()
+                .neutral()
+                .width(84)
+                .on_click(mover(app, false)),
+        )
+        .child(
+            Element::button("下移")
+                .small()
+                .outline()
+                .neutral()
+                .width(84)
+                .on_click(mover(app, true)),
+        );
+
+    let editor = Element::row()
+        .width_match()
+        .spacing(12)
+        .child(tb_box(
+            "可添加的项",
+            Some(Element::text_input(filter, "搜索命令…")),
+            left_list,
+        ))
+        .child(ops)
+        .child(tb_box("当前项", None, right));
+
+    // 选中项「显示文字」：只对顶部栏、且是带图标的命令有意义
+    let app_lbl = app.clone();
+    let label_ok = move || {
+        let s = &app_lbl.settings;
+        if s.tb_bar.get() != 0 {
+            return false;
+        }
+        s.tb_top
+            .get()
+            .get(s.tb_sel.get())
+            .is_some_and(|it| it.kind == "command")
+    };
+    let app_sw = app.clone();
+    let label_switch = Element::switch(label)
+        .small()
+        .on_switch_change(move |ctx, on| {
+            let s = &app_sw.settings;
+            let mut v = s.tb_top.get();
+            if let Some(it) = v.get_mut(s.tb_sel.get()) {
+                it.show_label = on;
+                s.tb_top.set(v);
+                ctx.mark_dirty();
+            }
+        })
+        .enabled_when(label_ok);
+
+    form::page_with_action(
+        "工具栏",
+        "自定义顶部工具栏与双栏之间的竖向快捷栏。宽度不够时会先收起文字，再把末尾的按钮收进「…」。",
+        reset_button(app, PAGE_TOOLBAR),
+        vec![
+            section(
+                "",
+                vec![
+                    item(
+                        "编辑",
+                        "",
+                        form::choice(vec!["顶部工具栏", "竖向快捷栏"], bar),
+                    ),
+                    form::switch_item(
+                        "工具栏按钮显示文字",
+                        "总开关；关闭后所有按钮都只显示图标。",
+                        s.toolbar_labels,
+                    ),
+                ],
+            ),
+            Element::col()
+                .width_match()
+                .spacing(12)
+                .child(editor)
+                .child(item(
+                    "选中项显示文字",
+                    "只对顶部工具栏里的命令生效；文字取命令名。",
+                    label_switch,
+                )),
+        ],
+    )
 }
 
 /// 页头右侧的「恢复本页默认」。
@@ -1019,6 +1439,7 @@ fn page_body(app: &Rc<AppCtx>, id: usize) -> Element {
             ],
         ),
         PAGE_KEYS => keymap_page(app),
+        PAGE_TOOLBAR => toolbar_page(app),
         PAGE_ADVANCED => page(
             "高级",
             "一般不需要改动的选项。",
@@ -1171,5 +1592,34 @@ mod nav_tests {
         assert_eq!(ui.size_threads.get(), d.size_threads as f64);
         assert_eq!(ui.size_everything.get(), d.size_everything);
         assert_eq!(ui.viewer.get(), "notepad", "程序页不该被动到");
+    }
+
+    #[test]
+    fn 工具栏页恢复默认与快照() {
+        let ui = SettingsUi::new();
+        ui.mark_clean();
+        ui.tb_top.set(vec![ToolbarItem::command("settings", "")]);
+        assert!(ui.is_dirty(), "改了工具栏要亮「未应用的更改」");
+        ui.reset_page(PAGE_TOOLBAR);
+        assert_eq!(ui.tb_top.get(), ToolbarConfig::default().items);
+        assert_eq!(ui.tb_vert.get(), ToolbarConfig::default_vertical());
+    }
+
+    #[test]
+    fn 工具栏候选按名字或_id_过滤() {
+        let (_root, _dir, app) = crate::app::test_fixture::app_in_temp("tb-cands");
+        let all = tb_candidates(&app, "");
+        assert!(
+            all.len() > windfm_core::Command::ALL.len(),
+            "还应有分隔线等特殊项"
+        );
+        let hits = tb_candidates(&app, "刷新");
+        assert!(hits.iter().any(|it| it.id == "refresh"));
+        let hits = tb_candidates(&app, "REFRESH");
+        assert!(
+            hits.iter().any(|it| it.id == "refresh"),
+            "id 匹配不分大小写"
+        );
+        assert!(tb_candidates(&app, "完全不存在的东西").is_empty());
     }
 }
