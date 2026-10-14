@@ -1978,10 +1978,31 @@ fn hotdirs_menu(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize) {
 }
 
 fn history_menu(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize) {
+    let Some(items) = history_menu_items(app, ctx, pane) else {
+        return;
+    };
+    let b = ctx.bounds();
+    ctx.show_menu(Point::new(b.x + 8, b.y + 8), items, 260);
+}
+
+/// 地址行右侧的「历史目录」按钮：菜单作为下拉出现在按钮正下方。
+///
+/// 与键盘唤起（[`history_menu`]）分开：键盘唤起时 `ctx.bounds()` 是整个面板，
+/// 贴着它下沿弹会落到窗口底部；按钮点开时它就是按钮本身，下拉才对得上。
+pub fn history_dropdown(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize) {
+    let Some(items) = history_menu_items(app, ctx, pane) else {
+        return;
+    };
+    let b = ctx.bounds();
+    ctx.show_dropdown_menu(b, items);
+}
+
+/// 本栏最近去过的目录（最多 20 个）；一个都没有时提示并返回 `None`。
+fn history_menu_items(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize) -> Option<Vec<MenuItem>> {
     let recent = app.pane(pane).borrow().history.recent();
     if recent.is_empty() {
         ctx.toast("还没有历史目录");
-        return;
+        return None;
     }
     let items: Vec<MenuItem> = recent
         .into_iter()
@@ -1996,8 +2017,7 @@ fn history_menu(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize) {
             )
         })
         .collect();
-    let b = ctx.bounds();
-    ctx.show_menu(Point::new(b.x + 8, b.y + 8), items, 260);
+    Some(items)
 }
 
 /// 面板空白区右键：针对当前目录的菜单。

@@ -214,6 +214,7 @@ fn path_input(app: Rc<AppCtx>, idx: usize) -> Element {
     let text = app.path_text[idx];
     let app_ok = app.clone();
     let app_esc = app.clone();
+    let edit = app.edit_path[idx];
     Element::text_input(text, "输入路径，Enter 跳转，Esc 取消")
         .width_match()
         .height(26)
@@ -236,6 +237,15 @@ fn path_input(app: Rc<AppCtx>, idx: usize) -> Element {
                 return true;
             }
             false
+        })
+        // 点了别处 / Tab 离开：不跳转，直接回到面包屑。只收本栏这一个编辑态，且不把
+        // 焦点抢回面板（`end_inline_edit` 会）——焦点此刻正落在用户刚点的那个控件上
+        .on_blur(move |ctx| {
+            if edit.with(|v| !v.is_empty()) {
+                edit.set(Vec::new());
+                ctx.mark_layout_dirty();
+                ctx.mark_dirty_all();
+            }
         })
 }
 
@@ -368,7 +378,9 @@ fn pane_column(app: Rc<AppCtx>, idx: usize) -> Element {
                         .child(chrome::pane_nav_button(&app, idx, Command::Forward))
                         .child(chrome::pane_nav_button(&app, idx, Command::Up))
                         .child(address.weight(1.0))
-                        .child(chrome::pane_nav_button(&app, idx, Command::Refresh)),
+                        // 右侧放历史目录而不是刷新：刷新在工具栏上已有（还有 Ctrl+R），
+                        // 而"这一栏刚才去过哪"放在这里点起来最顺手
+                        .child(chrome::pane_nav_button(&app, idx, Command::HistoryMenu)),
                 )
                 .child(header)
                 .child(body),

@@ -499,7 +499,7 @@ fn cmd_tip(app: &AppCtx, cmd: Command, label: &str) -> String {
     }
 }
 
-/// 地址行两侧的导航按钮（← → ↑ 与刷新）：作用于**这一栏**，而不是工具栏那样
+/// 地址行两侧的导航按钮（← → ↑ 与历史目录）：作用于**这一栏**，而不是工具栏那样
 /// 作用于活动栏——它们就长在这一栏的卡片里，点哪一栏的就该动哪一栏。
 pub fn pane_nav_button(app: &Rc<AppCtx>, pane: usize, cmd: Command) -> Element {
     let th = windui::theme::current();
@@ -516,7 +516,11 @@ pub fn pane_nav_button(app: &Rc<AppCtx>, pane: usize, cmd: Command) -> Element {
         .tooltip(cmd_tip(app, cmd, ""))
         .on_click(move |ctx| {
             app_run.active.set(pane);
-            commands::dispatch(&app_run, ctx, cmd, pane);
+            if cmd == Command::HistoryMenu {
+                commands::history_dropdown(&app_run, ctx, pane);
+            } else {
+                commands::dispatch(&app_run, ctx, cmd, pane);
+            }
             app_run.refocus_panel();
         })
         .enabled_when(move || commands::is_enabled(&app_en, cmd, pane))
