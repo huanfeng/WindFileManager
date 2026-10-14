@@ -1342,7 +1342,13 @@ enum TabHit {
     New,
     /// 右侧的"全部标签"下拉：标签多到放不下时才出现。
     List,
+    /// 标签区两端的 ‹ ›：压到最窄仍放不下时才出现，滚到头的那一侧不可点。
+    ScrollPrev,
+    ScrollNext,
 }
+
+/// 标签区两端滚动箭头的宽。
+const TS_ARROW_W: i32 = 20;
 
 pub struct TabStrip {
     app: Rc<AppCtx>,
@@ -1353,8 +1359,15 @@ pub struct TabStrip {
     press_x: i32,
     /// 正在拖拽换序的标签下标（随换序更新）。
     dragging: Option<usize>,
-    /// 首个可见标签的下标（标签多到放不下时才非 0）。paint 里按活动标签调整。
+    /// 首个可见标签的下标（标签多到放不下时才非 0）。
     scroll: Cell<usize>,
+    /// 当前能滚到的最大 `scroll`（paint 时算，事件里用来判断还能不能往后翻）。
+    max_scroll: Cell<usize>,
+    /// 上次跟随时的（活动标签下标, 标签数）。只有它变了才把活动标签滚进视野——
+    /// 每帧都跟的话，用户用箭头 / 滚轮翻开的位置下一帧就被拽回去。
+    follow: Cell<(usize, usize)>,
+    /// 滚轮余量（1/120 格），触控板的小步进攒满一格才翻一个标签。
+    wheel_acc: i32,
     hits: RefCell<Vec<(Rect, TabHit)>>,
 }
 
@@ -1368,6 +1381,9 @@ impl TabStrip {
             press_x: 0,
             dragging: None,
             scroll: Cell::new(0),
+            max_scroll: Cell::new(0),
+            follow: Cell::new((usize::MAX, 0)),
+            wheel_acc: 0,
             hits: RefCell::new(Vec::new()),
         }
     }
@@ -1408,6 +1424,13 @@ impl TabStrip {
                 self.dragging = Some(to);
             }
         }
+    }
+
+    /// 横向翻 `delta` 个标签（负 = 往前），钳在 `[0, max_scroll]`。
+    fn scroll_by(&mut self, delta: isize) {
+        let cur = self.scroll.get() as isize;
+        let max = self.max_scroll.get() as isize;
+        self.scroll.set((cur + delta).clamp(0, max) as usize);
     }
 
     /// 关闭当前标签并在拒绝时说明原因——静默不动会让人以为点漏了。
@@ -1582,24 +1605,55 @@ impl Widget for TabStrip {
             .map(|w| (((*w as f32) * scale) as i32).clamp(TAB_MIN_W.min(*w), *w))
             .collect();
 
-        // 压到下限仍放不下 → 横向滚动，并保证活动标签始终露出来
+        // 压到下限仍放不下 → 横向滚动：两端各让出一个箭头位，可用箭头 / 滚轮翻
         let need: i32 = widths.iter().map(|w| w + TAB_GAP).sum();
+        let scrolling = need > avail;
+        let (tabs_x, tabs_avail) = if scrolling {
+            (
+                left + TS_ARROW_W + TAB_GAP,
+                (avail - 2 * (TS_ARROW_W + TAB_GAP)).max(0),
+            )
+        } else {
+            (left, avail)
+        };
         let mut first = 0usize;
-        if need > avail {
-            first = self.scroll.get().min(labels.len().saturating_sub(1));
-            if let Some(act) = labels.iter().position(|l| l.active) {
-                if act < first {
-                    first = act;
+        let mut max_first = 0usize;
+        if scrolling {
+            // 最大滚动位：从末尾往前数，能一排放下的最靠前那个——再往后滚右侧就空了
+            max_first = labels.len().saturating_sub(1);
+            let mut used = 0;
+            for i in (0..labels.len()).rev() {
+                used += widths[i] + TAB_GAP;
+                if used > tabs_avail {
+                    break;
                 }
-                while first < act {
-                    let used: i32 = widths[first..=act].iter().map(|w| w + TAB_GAP).sum();
-                    if used <= avail {
-                        break;
-                    }
-                    first += 1;
-                }
+                max_first = i;
             }
+            first = self.scroll.get().min(max_first);
+            let act = labels.iter().position(|l| l.active);
+            let key = (act.unwrap_or(usize::MAX), labels.len());
+            if self.follow.get() != key {
+                self.follow.set(key);
+                // 活动标签换了（或开 / 关了标签）：把它滚进视野
+                if let Some(act) = act {
+                    if act < first {
+                        first = act;
+                    }
+                    while first < act {
+                        let used: i32 = widths[first..=act].iter().map(|w| w + TAB_GAP).sum();
+                        if used <= tabs_avail {
+                            break;
+                        }
+                        first += 1;
+                    }
+                }
+                first = first.min(max_first);
+            }
+        } else {
+            // 放得下时忘掉跟随记录：下次变得放不下时重新把活动标签滚进来
+            self.follow.set((usize::MAX, 0));
         }
+        self.max_scroll.set(max_first);
         self.scroll.set(first);
 
         // 缝合线：横贯整条，活动标签那一段留空——面板的顶边在那里被咬开，
@@ -1641,11 +1695,11 @@ impl Widget for TabStrip {
         }
 
         let mut hits = Vec::with_capacity(labels.len() * 2 + 2);
-        let mut x = left;
+        let mut x = tabs_x;
         for (i, l) in labels.iter().enumerate().skip(first) {
             let w = widths[i];
             // 放不下就停（至少画一个，否则窄窗口下标签条会整条空掉）
-            if i > first && x + w > left + avail {
+            if i > first && x + w > tabs_x + tabs_avail {
                 break;
             }
             let r = Rect::new(x, y, w, TAB_H);
@@ -1740,6 +1794,45 @@ impl Widget for TabStrip {
             }
             hits.push((r, hit));
             x += w + TAB_GAP;
+        }
+        // 两端滚动箭头：滚到头的那一侧画淡色、不进命中表（点了没反应，也不给悬停底）
+        if scrolling {
+            let arrows = [
+                (
+                    Rect::new(left, y, TS_ARROW_W, TAB_H),
+                    "chevron-left",
+                    TabHit::ScrollPrev,
+                    first > 0,
+                ),
+                (
+                    Rect::new(tabs_x + tabs_avail + TAB_GAP, y, TS_ARROW_W, TAB_H),
+                    "chevron-right",
+                    TabHit::ScrollNext,
+                    first < max_first,
+                ),
+            ];
+            for (r, icon, hit, enabled) in arrows {
+                if enabled {
+                    if self.pressed == Some(hit) {
+                        chip_bg(canvas, r, pal.text.scale_alpha(PRESS_A), 6.0);
+                    } else if self.hover == Some(hit) {
+                        chip_bg(canvas, r, pal.text.scale_alpha(HOVER_A), 6.0);
+                    }
+                    hits.push((r, hit));
+                }
+                draw_icon(
+                    canvas,
+                    icon,
+                    if enabled {
+                        pal.text_muted
+                    } else {
+                        pal.text_disabled
+                    },
+                    r.x + (TS_ARROW_W - 14) / 2,
+                    r.y + (TAB_H - 14) / 2,
+                    14,
+                );
+            }
         }
         // 全部标签下拉（放不下时才有）：标签多到一屏排不下时，这是找到某个标签的正路
         if overflow {
@@ -1878,9 +1971,25 @@ impl Widget for TabStrip {
                     }
                     Some(TabHit::New) => self.app.new_tab(idx, None),
                     Some(TabHit::List) => self.tab_list_menu(ctx, p.pos),
+                    Some(TabHit::ScrollPrev) => self.scroll_by(-1),
+                    Some(TabHit::ScrollNext) => self.scroll_by(1),
                     None => {}
                 }
                 ctx.mark_dirty_all();
+                true
+            }
+            // 滚轮翻标签：放不下时才接（放得下时让给外层），一格翻一个
+            PointerKind::Wheel(d) if self.max_scroll.get() > 0 => {
+                self.wheel_acc += d;
+                while self.wheel_acc >= 120 {
+                    self.wheel_acc -= 120;
+                    self.scroll_by(-1);
+                }
+                while self.wheel_acc <= -120 {
+                    self.wheel_acc += 120;
+                    self.scroll_by(1);
+                }
+                ctx.mark_dirty();
                 true
             }
             _ => false,
@@ -2007,5 +2116,23 @@ mod toolbar_fit_tests {
     #[test]
     fn 极窄时一个不留() {
         assert_eq!(plan_toolbar(10, ws).keep, 0);
+    }
+}
+
+#[cfg(test)]
+mod tab_scroll_tests {
+    use super::*;
+
+    #[test]
+    fn 标签滚动钳在范围内() {
+        let (_root, _dir, app) = crate::app::test_fixture::app_in_temp("tab-scroll");
+        let mut ts = TabStrip::new(app, 0);
+        ts.max_scroll.set(3);
+        ts.scroll_by(-1);
+        assert_eq!(ts.scroll.get(), 0, "到头不再往前");
+        ts.scroll_by(2);
+        assert_eq!(ts.scroll.get(), 2);
+        ts.scroll_by(5);
+        assert_eq!(ts.scroll.get(), 3, "到尾不再往后");
     }
 }

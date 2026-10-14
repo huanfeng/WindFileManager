@@ -84,6 +84,7 @@ pub fn svg(name: &str) -> Option<&'static str> {
         "plus" => icon!("<path d=\"M5 12h14\"/><path d=\"M12 5v14\"/>"),
         "x" => icon!("<path d=\"M18 6 6 18\"/><path d=\"m6 6 12 12\"/>"),
         "chevron-down" => icon!("<path d=\"m6 9 6 6 6-6\"/>"),
+        "chevron-left" => icon!("<path d=\"m15 18-6-6 6-6\"/>"),
         "chevron-right" => icon!("<path d=\"m9 18 6-6-6-6\"/>"),
         "hard-drive" => icon!(
             "<line x1=\"22\" x2=\"2\" y1=\"12\" y2=\"12\"/>\
