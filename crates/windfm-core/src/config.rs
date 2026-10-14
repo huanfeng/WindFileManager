@@ -195,9 +195,10 @@ impl ThemeMode {
 }
 
 /// 内置强调色预设：(名字, 十六进制)。第一个是主题默认蓝。
-pub const ACCENT_PRESETS: [(&str, &str); 7] = [
+pub const ACCENT_PRESETS: [(&str, &str); 8] = [
     ("蓝", ""),
     ("青", "#0E9AA7"),
+    ("青绿", "#087F8C"),
     ("绿", "#2E9E5B"),
     ("橙", "#E4772E"),
     ("紫", "#7C5CD6"),

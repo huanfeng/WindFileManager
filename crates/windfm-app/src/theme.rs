@@ -45,7 +45,26 @@ pub fn build(cfg: &Config) -> Theme {
         }
         p.on_accent = c.pick_fg(Color::hex(0x111111), Color::WHITE);
     }
+    soften_segments(&mut t, dark);
     t
+}
+
+/// 分段控件的选中段：强调色淡底 + 强调色文字、贴边铺满，不用 windui 默认的实心胶囊。
+///
+/// 设置页一屏有好几组分段，全是实心色块时选中项比页标题还抢眼，层级就乱了。
+/// 淡底仍一眼能看出选了哪个，但把视觉重心让回给标题与正文。必须在强调色覆盖
+/// 之后调用——颜色取的是最终的 `palette.accent`。
+fn soften_segments(t: &mut Theme, dark: bool) {
+    let a = t.palette.accent;
+    let (alpha, text) = if dark {
+        (0x38, a.lighten(0.22))
+    } else {
+        (0x24, a.darken(0.12))
+    };
+    t.segment.selected_bg = Some(Color::rgba(a.r, a.g, a.b, alpha));
+    t.segment.selected_text = Some(text);
+    // 选中段贴边铺满，不在框里再浮一颗留着缝的胶囊
+    t.segment.pill_inset = Some(0.0);
 }
 
 /// 浅色调色板：取自设计稿（Windows 11 文件管理器那一路的冷灰蓝）。

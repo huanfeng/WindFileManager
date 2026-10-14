@@ -5,6 +5,7 @@
 mod app;
 mod chrome;
 mod commands;
+mod form;
 mod history;
 mod icons;
 mod keys;

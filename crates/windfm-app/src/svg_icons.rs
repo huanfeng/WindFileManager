@@ -195,6 +195,43 @@ pub fn svg(name: &str) -> Option<&'static str> {
              <rect width=\"7\" height=\"7\" x=\"14\" y=\"14\" rx=\"1\"/>"
         ),
         "moon" => icon!("<path d=\"M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z\"/>"),
+        // 设置窗左栏目录
+        "mouse-pointer" => icon!(
+            "<path d=\"M4.037 4.688a.495.495 0 0 1 .651-.651l16 6.5a.5.5 0 0 1-.063.947l-6.124 1.58a2 2 0 0 0-1.438 1.435l-1.579 6.126a.5.5 0 0 1-.947.063z\"/>"
+        ),
+        "square-check" => icon!(
+            "<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"/><path d=\"m9 12 2 2 4-4\"/>"
+        ),
+        "app-window" => icon!(
+            "<rect x=\"2\" y=\"4\" width=\"20\" height=\"16\" rx=\"2\"/>\
+             <path d=\"M10 4v4\"/><path d=\"M2 8h20\"/><path d=\"M6 4v4\"/>"
+        ),
+        "file-text" => icon!(
+            "<path d=\"M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z\"/>\
+             <path d=\"M14 2v4a2 2 0 0 0 2 2h4\"/><path d=\"M10 9H8\"/><path d=\"M16 13H8\"/><path d=\"M16 17H8\"/>"
+        ),
+        "panel-top" => icon!(
+            "<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"/><path d=\"M3 9h18\"/>"
+        ),
+        "palette" => icon!(
+            "<circle cx=\"13.5\" cy=\"6.5\" r=\".5\" fill=\"#000\"/><circle cx=\"17.5\" cy=\"10.5\" r=\".5\" fill=\"#000\"/>\
+             <circle cx=\"8.5\" cy=\"7.5\" r=\".5\" fill=\"#000\"/><circle cx=\"6.5\" cy=\"12.5\" r=\".5\" fill=\"#000\"/>\
+             <path d=\"M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125\
+             -.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554\
+             C21.965 6.012 17.461 2 12 2z\"/>"
+        ),
+        "pie-chart" => icon!(
+            "<path d=\"M21.21 15.89A10 10 0 1 1 8 2.83\"/><path d=\"M22 12A10 10 0 0 0 12 2v10z\"/>"
+        ),
+        "keyboard" => icon!(
+            "<rect width=\"20\" height=\"16\" x=\"2\" y=\"4\" rx=\"2\"/>\
+             <path d=\"M6 8h.01\"/><path d=\"M10 8h.01\"/><path d=\"M14 8h.01\"/><path d=\"M18 8h.01\"/>\
+             <path d=\"M8 12h.01\"/><path d=\"M12 12h.01\"/><path d=\"M16 12h.01\"/><path d=\"M7 16h10\"/>"
+        ),
+        "sliders-horizontal" => icon!(
+            "<path d=\"M21 4h-7\"/><path d=\"M10 4H3\"/><path d=\"M21 12h-9\"/><path d=\"M8 12H3\"/>\
+             <path d=\"M21 20h-5\"/><path d=\"M12 20H3\"/><path d=\"M14 2v4\"/><path d=\"M8 10v4\"/><path d=\"M16 18v4\"/>"
+        ),
         _ => return None,
     })
 }
