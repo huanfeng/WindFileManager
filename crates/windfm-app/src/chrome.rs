@@ -728,11 +728,24 @@ impl LabeledButton {
             hover: false,
             pressed: false,
         };
-        Some(Element::leaf().widget(b).height(30).margin_xy(1, 0))
+        Some(
+            Element::leaf()
+                .widget(b)
+                .height(30)
+                .margin_xy(1, 0)
+                .focusable(false),
+        )
     }
 }
 
 impl Widget for LabeledButton {
+    /// 必须答"可聚焦"：紧凑标题栏里工具栏整层是窗口拖动区（`window_drag`），windui
+    /// 判定拖动区时沿父链找最近的裁决者，不可聚焦的控件会被判成标题栏，`WM_NCHITTEST`
+    /// 答 HTCAPTION，点击根本到不了这里。Tab 焦点环用节点上的 `.focusable(false)` 退出。
+    fn focusable(&self) -> bool {
+        true
+    }
+
     fn measure(&self, _avail: Size, _style: &Style, text: &mut dyn TextEngine) -> Size {
         let tw = text.measure(&self.label, &TextStyle::new(LB_FONT), None).w;
         Size::new(LB_PAD + LB_ICON + LB_GAP + tw + LB_PAD + 2, 30)
@@ -960,6 +973,7 @@ impl ViewSwitch {
             .width(VS_SEG * crate::view::ViewMode::ALL.len() as i32)
             .height(VS_SEG)
             .margin_xy(2, 0)
+            .focusable(false)
     }
 
     /// 当前活动栏的视图。工具栏在两栏之上，它该说的是"你正看着的那一栏是什么模式"。
@@ -982,6 +996,13 @@ fn view_icon(v: crate::view::ViewMode) -> &'static str {
 }
 
 impl Widget for ViewSwitch {
+    /// 必须答"可聚焦"：紧凑标题栏里工具栏整层是窗口拖动区（`window_drag`），windui
+    /// 判定拖动区时沿父链找最近的裁决者，不可聚焦的控件会被判成标题栏，`WM_NCHITTEST`
+    /// 答 HTCAPTION，点击根本到不了这里。Tab 焦点环用节点上的 `.focusable(false)` 退出。
+    fn focusable(&self) -> bool {
+        true
+    }
+
     fn measure(&self, _avail: Size, _style: &Style, _text: &mut dyn TextEngine) -> Size {
         Size::new(VS_SEG * crate::view::ViewMode::ALL.len() as i32, VS_SEG)
     }
@@ -2253,6 +2274,40 @@ mod tab_drop_tests {
             app.drag_tab_at(Point::new(310, 10)),
             None,
             "单栏时另一栏不可见"
+        );
+    }
+}
+
+#[cfg(test)]
+mod drag_region_tests {
+    use super::*;
+    use windui::core::Tree;
+
+    /// 紧凑标题栏里工具栏整层是拖动区：自绘的工具栏控件必须仍算可交互，
+    /// 否则 `WM_NCHITTEST` 把它们答成标题栏，点击被系统吞掉（视图切换点不动的根因）。
+    #[test]
+    fn 拖动区里的自绘按钮仍可点击() {
+        let (_root, _dir, app) = crate::app::test_fixture::app_in_temp("dragregion");
+        let labeled = LabeledButton::element("refresh-cw", "刷新", None, |_| {}).expect("图标存在");
+        let el = Element::row()
+            .width(400)
+            .height(40)
+            .window_drag()
+            .child(Element::row().width(60).height(40))
+            .child(labeled.width(80))
+            .child(ViewSwitch::element(app));
+        let mut tree = Tree::new();
+        let root = el.build(&mut tree);
+        tree.root = Some(root);
+        tree.layout_root(Size::new(400, 40), &mut windui::text::NullTextEngine);
+        assert!(tree.drag_hit_at(Point::new(30, 20)), "空白处仍可拖动窗口");
+        assert!(
+            !tree.drag_hit_at(Point::new(100, 20)),
+            "带文字按钮不能被当成标题栏"
+        );
+        assert!(
+            !tree.drag_hit_at(Point::new(160, 20)),
+            "视图切换不能被当成标题栏"
         );
     }
 }
