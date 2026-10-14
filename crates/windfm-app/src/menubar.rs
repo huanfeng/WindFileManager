@@ -149,17 +149,7 @@ const MENUS: &[MenuDef] = &[
 /// 菜单栏。`integrated` = 嵌在自绘标题栏那一行里（透明底、与标题栏同高），否则是
 /// 系统标题栏下面独立的一行。
 pub fn menu_bar(app: Rc<AppCtx>, integrated: bool) -> Element {
-    let mut entries = Vec::with_capacity(MENUS.len() + 1);
-    for (title, mnemonic, items) in MENUS {
-        if *mnemonic == 'H' {
-            // 「工具」是动态菜单（config.toml 的 [[tools]]），排在帮助之前
-            let app_t = app.clone();
-            entries.push(MenuBarEntry::new("工具(T)", move || tools_menu(&app_t)).mnemonic('T'));
-        }
-        let app2 = app.clone();
-        entries
-            .push(MenuBarEntry::new(*title, move || build_menu(&app2, items)).mnemonic(*mnemonic));
-    }
+    let entries = menu_entries(&app);
     if integrated {
         // 行布局里 Match 宽会降级成 Wrap：菜单栏只占标题的宽度，右边留给拖动区与窗口按钮
         Element::menu_bar(entries)
@@ -171,6 +161,41 @@ pub fn menu_bar(app: Rc<AppCtx>, integrated: bool) -> Element {
             .padding_xy(4, 0)
             .bg_role(Role::Surface)
     }
+}
+
+/// 紧凑标题栏用的菜单栏：被键盘激活或展开时把 `active` 置真，好让盖在上面的工具栏让开。
+pub fn menu_bar_tracked(app: Rc<AppCtx>, active: Signal<bool>, h: i32) -> Element {
+    Element::menu_bar_tracked(menu_entries(&app), active)
+        .height(h)
+        .padding_xy(2, 0)
+}
+
+/// 全部菜单收成一列，作为 ☰ 按钮的下拉：每个顶层菜单是一项子菜单。
+pub fn all_menus(app: &Rc<AppCtx>) -> Vec<MenuItem> {
+    let mut out = Vec::with_capacity(MENUS.len() + 1);
+    for (title, mnemonic, items) in MENUS {
+        if *mnemonic == 'H' {
+            out.push(MenuItem::submenu("工具(T)", tools_menu(app)).mnemonic('T'));
+        }
+        out.push(MenuItem::submenu(*title, build_menu(app, items)).mnemonic(*mnemonic));
+    }
+    out
+}
+
+/// 菜单栏的各个顶层菜单（「工具」排在「帮助」之前）。
+fn menu_entries(app: &Rc<AppCtx>) -> Vec<MenuBarEntry> {
+    let mut entries = Vec::with_capacity(MENUS.len() + 1);
+    for (title, mnemonic, items) in MENUS {
+        if *mnemonic == 'H' {
+            // 「工具」是动态菜单（config.toml 的 [[tools]]），排在帮助之前
+            let app_t = app.clone();
+            entries.push(MenuBarEntry::new("工具(T)", move || tools_menu(&app_t)).mnemonic('T'));
+        }
+        let app2 = app.clone();
+        entries
+            .push(MenuBarEntry::new(*title, move || build_menu(&app2, items)).mnemonic(*mnemonic));
+    }
+    entries
 }
 
 /// 自绘标题栏的高度（与菜单栏同高）。

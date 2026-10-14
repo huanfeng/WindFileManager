@@ -112,7 +112,7 @@ fn main() {
     .icon(svg_icons::window_icon())
     .theme(theme::build(&config));
     // 自绘标题栏：去掉系统标题栏，菜单栏与窗口按钮合成一行（ui::title_bar）。
-    if config.titlebar == windfm_core::config::TitlebarMode::Integrated {
+    if config.titlebar.frameless() {
         win = win.frameless();
     }
     let theme_handle = win.theme_handle();

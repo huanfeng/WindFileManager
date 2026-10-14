@@ -43,7 +43,6 @@ const PRESS_A: f32 = 0.12;
 /// 又有文字引擎，能逐个量准按钮文字，不必按字数估。算出的方案（[`ToolbarFit`]）只在
 /// 真正变了时才写回信号，于是只有窗口宽度跨过某个按钮的边界时才重建这条栏。
 pub fn toolbar(app: Rc<AppCtx>) -> Element {
-    let items_sig = app.toolbar;
     let app_v = app.clone();
     Element::row()
         .width_match()
@@ -52,30 +51,33 @@ pub fn toolbar(app: Rc<AppCtx>) -> Element {
         .cross(Align::Center)
         .bg_role(Role::Bg)
         .visible_when(move || app_v.config.borrow().show_toolbar)
-        .child(
-            Element::host_signal(
-                items_sig,
-                move |items: Vec<windfm_core::config::ToolbarItem>| {
-                    let fit = signal(vec![ToolbarFit {
-                        labels: true,
-                        keep: items.len(),
-                    }]);
-                    let items = Rc::new(items);
-                    let app_row = app.clone();
-                    let items_row = items.clone();
-                    Element::stack()
-                        .width_match()
-                        .child(ToolbarProbe::element(app.clone(), items, fit))
-                        .child(
-                            Element::host_signal(fit, move |f: ToolbarFit| {
-                                toolbar_row(&app_row, &items_row, f)
-                            })
-                            .width_match(),
-                        )
-                },
-            )
-            .weight(1.0),
-        )
+        .child(toolbar_strip(app).weight(1.0))
+}
+
+/// 工具栏的按钮那一排（不含外框、底色与显隐）：顶部工具栏行与紧凑标题栏共用。
+pub fn toolbar_strip(app: Rc<AppCtx>) -> Element {
+    let items_sig = app.toolbar;
+    Element::host_signal(
+        items_sig,
+        move |items: Vec<windfm_core::config::ToolbarItem>| {
+            let fit = signal(vec![ToolbarFit {
+                labels: true,
+                keep: items.len(),
+            }]);
+            let items = Rc::new(items);
+            let app_row = app.clone();
+            let items_row = items.clone();
+            Element::stack()
+                .width_match()
+                .child(ToolbarProbe::element(app.clone(), items, fit))
+                .child(
+                    Element::host_signal(fit, move |f: ToolbarFit| {
+                        toolbar_row(&app_row, &items_row, f)
+                    })
+                    .width_match(),
+                )
+        },
+    )
 }
 
 /// 工具栏这一刻怎么摆：带不带文字、前几项留在栏上（其余进「…」）。

@@ -229,8 +229,12 @@ impl SettingsUi {
                 self.show_vbar.set(c.show_vbar);
                 self.tabs_always_show.set(c.tabs_always_show);
                 self.tabs_show_close.set(c.tabs_show_close);
-                self.titlebar
-                    .set((c.titlebar == TitlebarMode::System) as usize);
+                self.titlebar.set(
+                    TitlebarMode::ALL
+                        .iter()
+                        .position(|m| *m == c.titlebar)
+                        .unwrap_or(0),
+                );
             }
             PAGE_THEME => {
                 self.theme_mode.set(
@@ -328,7 +332,7 @@ impl SettingsUi {
             for page in 0..PAGE_COUNT {
                 self.fill_page(page, &src);
             }
-            c.titlebar == TitlebarMode::Integrated
+            c.titlebar.frameless()
         };
         self.mark_clean();
         let app2 = app.clone();
@@ -496,11 +500,7 @@ impl SettingsUi {
         cfg.tabs_always_show = self.tabs_always_show.get();
         cfg.tabs_show_close = self.tabs_show_close.get();
         let old_titlebar = cfg.titlebar;
-        cfg.titlebar = if self.titlebar.get() == 1 {
-            TitlebarMode::System
-        } else {
-            TitlebarMode::Integrated
-        };
+        cfg.titlebar = TitlebarMode::ALL[self.titlebar.get().min(TitlebarMode::ALL.len() - 1)];
 
         let _ = std::fs::create_dir_all(&app.config_dir);
         if let Err(e) = windfm_core::config::save_main_config(&app.config_dir, &before, &cfg) {
@@ -1334,8 +1334,9 @@ fn page_body(app: &Rc<AppCtx>, id: usize) -> Element {
                     "标题栏",
                     vec![item(
                         "标题栏样式",
-                        "自绘把菜单栏并进标题栏，省一行高度。下次启动生效。",
-                        form::choice(vec!["自绘", "系统"], s.titlebar),
+                        "自绘：菜单栏并进标题栏。紧凑：菜单收成 ☰、工具栏也并进标题栏，再省一行；\
+                         单击 Alt 临时展开整排菜单。下次启动生效。",
+                        form::choice(vec!["自绘", "紧凑", "系统"], s.titlebar),
                     )],
                 ),
             ],

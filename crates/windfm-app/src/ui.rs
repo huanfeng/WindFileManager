@@ -110,17 +110,18 @@ pub fn build(app: Rc<AppCtx>) -> Element {
             }
         }));
 
-    let integrated = app.config.borrow().titlebar == TitlebarMode::Integrated;
-    let top = if integrated {
-        title_bar(app.clone())
-    } else {
-        menubar::menu_bar(app.clone(), false)
+    let mode = app.config.borrow().titlebar;
+    let top = match mode {
+        TitlebarMode::Integrated => title_bar(app.clone()),
+        TitlebarMode::Compact => compact_title_bar(app.clone()),
+        TitlebarMode::System => menubar::menu_bar(app.clone(), false),
     };
-    let main = Element::col()
-        .fill()
-        .bg_role(Role::Bg)
-        .child(top)
-        .child(chrome::toolbar(app.clone()))
+    let mut main = Element::col().fill().bg_role(Role::Bg).child(top);
+    // 紧凑模式下工具栏已经并进标题栏，不再单独占一行
+    if mode != TitlebarMode::Compact {
+        main = main.child(chrome::toolbar(app.clone()));
+    }
+    let main = main
         .child(workspace.weight(1.0))
         .child(job_bar(app.clone()))
         .child(chrome::fkey_bar(app.clone()));
@@ -153,6 +154,97 @@ fn title_bar(app: Rc<AppCtx>) -> Element {
         .child(Element::row().weight(1.0).height(h).window_drag())
         // 退出 Tab 焦点环：原生标题栏按钮同样不参与 Tab，而按到它们上面的后果格外
         // 难受——焦点停在"关闭"上，接着敲空格就把窗口关了
+        .child(
+            Element::window_button(WindowButtonKind::Minimize)
+                .fg_role(Role::Text)
+                .focusable(false),
+        )
+        .child(
+            Element::window_button(WindowButtonKind::Maximize)
+                .fg_role(Role::Text)
+                .focusable(false),
+        )
+        .child(
+            Element::window_button(WindowButtonKind::Close)
+                .fg_role(Role::Text)
+                .focusable(false),
+        )
+}
+
+/// 紧凑标题栏的高度：要装下工具栏按钮（30）上下各留几像素。
+const COMPACT_TITLEBAR_H: i32 = 40;
+
+/// 紧凑标题栏：应用图标 + [☰ 工具栏] + 拖动区 + 窗口按钮，单击 Alt 时整排菜单临时顶上来。
+///
+/// 中间是两层叠起来的：底层是真正的菜单栏，上层是 ☰ 与工具栏，平时盖住菜单栏。菜单栏
+/// 不能藏（`visible_when`）——宿主只认可见的菜单栏，藏了 Alt / F10 / Alt+助记键就全失效；
+/// 于是让它一直在、被盖着，激活或展开时（`menu_bar_tracked` 报告）上层让开。
+fn compact_title_bar(app: Rc<AppCtx>) -> Element {
+    let h = COMPACT_TITLEBAR_H;
+    let active = signal(false);
+    let brand = Element::row()
+        .height(h)
+        .padding_xy(10, 0)
+        .cross(Align::Center)
+        .window_drag()
+        .child(Element::image_svg(crate::svg_icons::BRAND_SVG.as_bytes(), None).size(18, 18));
+    // 底层：菜单栏 + 拖动区
+    let bar = Element::row()
+        .width_match()
+        .height(h)
+        .cross(Align::Stretch)
+        .bg_role(Role::Bg)
+        .child(menubar::menu_bar_tracked(app.clone(), active, h))
+        .child(Element::row().weight(1.0).height(h).window_drag());
+    // 上层：☰ + 工具栏；工具栏的空白处（弹性空白、按钮之间）照样能拖动窗口
+    let app_menu = app.clone();
+    let app_tb = app.clone();
+    // 着色跟主题角色走而不是此刻的颜色：这条标题栏不随换肤重建，写死颜色的话
+    // 浅色切深色后 ☰ 还是深色的
+    let mut menu_icon = windui::ui::image::ImageContent::from_svg_bytes(
+        crate::svg_icons::svg("menu").unwrap_or_default().as_bytes(),
+        None,
+    );
+    menu_icon.set_tint_role(Role::Text);
+    let hamburger = Element::icon_button_content(menu_icon)
+        .size(32, 30)
+        .corner(6.0)
+        .focusable(false)
+        .tooltip("菜单（单击 Alt 展开整排菜单）")
+        .on_click(move |ctx| {
+            let items = menubar::all_menus(&app_menu);
+            let b = ctx.bounds();
+            ctx.show_dropdown_menu(b, items);
+        });
+    let cover = Element::row()
+        .width_match()
+        .height(h)
+        .spacing(4)
+        .cross(Align::Center)
+        .bg_role(Role::Bg)
+        .window_drag()
+        .child(hamburger)
+        .child(Element::divider().width(1).height(18).margin_xy(2, 0))
+        .child(
+            chrome::toolbar_strip(app.clone())
+                .weight(1.0)
+                .visible_when(move || app_tb.config.borrow().show_toolbar),
+        )
+        .visible_when(move || !active.get());
+    Element::row()
+        .width_match()
+        .height(h)
+        .cross(Align::Stretch)
+        .bg_role(Role::Bg)
+        .on_context_menu(windui::event::system_menu_items)
+        .child(brand)
+        .child(
+            Element::stack()
+                .weight(1.0)
+                .height(h)
+                .child(bar)
+                .child(cover),
+        )
         .child(
             Element::window_button(WindowButtonKind::Minimize)
                 .fg_role(Role::Text)

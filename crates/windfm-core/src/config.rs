@@ -175,9 +175,27 @@ pub struct Config {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TitlebarMode {
+    /// 自绘：菜单栏并进标题栏，工具栏单独一行。
     #[default]
     Integrated,
+    /// 紧凑：菜单收成 ☰，工具栏并进标题栏（省掉工具栏那一整行）；单击 Alt 临时展开整排菜单。
+    Compact,
+    /// 系统标题栏，菜单栏与工具栏各占一行。
     System,
+}
+
+impl TitlebarMode {
+    /// 设置页分段控件的顺序。
+    pub const ALL: [TitlebarMode; 3] = [
+        TitlebarMode::Integrated,
+        TitlebarMode::Compact,
+        TitlebarMode::System,
+    ];
+
+    /// 去掉系统标题栏、自己画（自绘与紧凑都是）。
+    pub fn frameless(self) -> bool {
+        self != TitlebarMode::System
+    }
 }
 
 /// 明暗模式（`config.toml` 的 `theme`）。
@@ -715,6 +733,18 @@ id = \"extra\"
         let old: ToolbarConfig =
             toml::from_str("[[items]]\nkind = \"command\"\nid = \"copy\"\n").unwrap();
         assert!(!old.items[0].show_label);
+    }
+
+    /// 标题栏三档按 snake_case 读写；紧凑与自绘都去掉系统标题栏。
+    #[test]
+    fn 标题栏样式读写() {
+        let c: Config = toml::from_str("titlebar = \"compact\"").unwrap();
+        assert_eq!(c.titlebar, TitlebarMode::Compact);
+        assert!(c.titlebar.frameless());
+        assert!(TitlebarMode::Integrated.frameless());
+        assert!(!TitlebarMode::System.frameless());
+        let s = toml::to_string(&c).unwrap();
+        assert!(s.contains("titlebar = \"compact\""));
     }
 
     #[test]
