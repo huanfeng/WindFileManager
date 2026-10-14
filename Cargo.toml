@@ -38,6 +38,8 @@ ruzstd = { version = "0.9", default-features = false, features = ["std", "hash"]
 sevenz-rust2 = { version = "0.22", default-features = false, features = ["bzip2", "ppmd", "deflate"] }
 # rar 是 C++ 库（unrar_sys 现编 unrar 源码）绑定，所以单独放在可选 feature 后面。
 unrar = "0.5"
+# 搜索窗的正则匹配。
+regex = "1"
 
 [profile.dev]
 # 文件面板逐行自绘，debug 构建也要能流畅滚动（参照 wind-setting）。

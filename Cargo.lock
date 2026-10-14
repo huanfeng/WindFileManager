@@ -2481,6 +2481,7 @@ dependencies = [
 name = "windfm-size"
 version = "0.1.0"
 dependencies = [
+ "regex",
  "windfm-ops",
  "windfm-vfs",
  "windows",

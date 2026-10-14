@@ -63,6 +63,11 @@ pub enum UiMsg {
         dir: PathBuf,
         name: String,
     },
+    /// 搜索线程送回的一条消息（见 `search.rs`）。`gen` 对不上就是已被取代的旧搜索。
+    Search {
+        gen: u64,
+        ev: windfm_size::search::Event,
+    },
 }
 
 /// 单个面板的全部状态。被面板控件（表头、正文）与命令分发共享。
@@ -1287,6 +1292,8 @@ pub struct AppCtx {
     pub dest_history: RefCell<Vec<PathBuf>>,
     /// 全局最近去过的目录（两栏、所有标签共用，存 `state/recent_dirs.toml`），供历史菜单。
     pub recent_dirs: RefCell<windfm_core::history::RecentDirs>,
+    /// 搜索窗的条件、结果与进度（窗口关了也留着，重开接着看）。
+    pub search: crate::search::SearchState,
     /// 就地重命名（F2）：见 [`InlineRename`]。同一时刻只可能有一处。
     pub inline_rename: Signal<Vec<InlineRename>>,
     /// 下一帧把键盘焦点交给这一栏。面板的 `on_update` 认领它。
@@ -1468,6 +1475,7 @@ impl AppCtx {
             theme: RefCell::new(None),
             closed_tabs: [RefCell::new(Vec::new()), RefCell::new(Vec::new())],
             dest_history: RefCell::new(Vec::new()),
+            search: crate::search::SearchState::new(),
             recent_dirs: RefCell::new(recent_dirs),
             inline_rename: signal(Vec::new()),
             // 一启动就把焦点放到活动栏上，不用先点一下才能打字
@@ -2330,6 +2338,7 @@ impl AppCtx {
                 windui::event::ToastKind::Info => ctx.toast(text),
             },
             UiMsg::Reveal { pane, dir, name } => self.reveal(pane, &dir, name),
+            UiMsg::Search { gen, ev } => crate::search::on_event(self, gen, ev),
             UiMsg::Drives(drives) => {
                 *self.drives.borrow_mut() = drives;
                 // 所在的盘没了（U 盘被拔）：留在原地只会一直报错，退到第一个本地盘

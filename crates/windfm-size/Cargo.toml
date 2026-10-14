@@ -8,6 +8,7 @@ description = "WindFM 目录容量服务：Everything IPC 借力、并行遍历�
 [dependencies]
 windfm-vfs.workspace = true
 windfm-ops.workspace = true
+regex.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [

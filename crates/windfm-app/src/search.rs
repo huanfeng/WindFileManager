@@ -1,30 +1,205 @@
-//! 搜索文件窗口（Alt+F7 / Ctrl+F）：输入词、Enter 搜，结果列出名字 / 所在目录 / 大小，
-//! 选中一项 Enter 或点击 → 活动栏跳到它所在目录并把光标放到它上面。
+//! 搜索文件窗口（Alt+F7 / Ctrl+F）：**非模态**，开着时文件栏照常可操作。
 //!
-//! 搜索本身在 UI 线程同步做：Everything 毫秒级；没它时遍历当前目录子树，有条目预算
-//! （见 `windfm_size::search`），到了就标"不完整"。范围默认当前目录，勾掉即全盘
-//! （只有 Everything 能做，否则提示）。
+//! - 引擎：自动 / Everything / 遍历。自动 = Everything 在跑、且范围不在网络位置时借它
+//!   的索引，否则自己遍历（局域网共享、Everything 没索引的盘）。
+//! - 边搜边出：后台线程按批经 `UiMsg::Search` 把命中送回 UI 线程追加，带进度与停止。
+//!   每次搜索一个代号，旧搜索的迟到消息对不上代号就丢掉。
+//! - 搜索状态（条件、结果、进度）挂在 `AppCtx` 上而不是窗口闭包里：后台线程的消息
+//!   要有个固定的收件人；关掉窗口再打开，上一次的结果也还在。
+//! - 点一项选中，双击 / Enter 在**活动栏**里定位到它，窗口不关，可以接着点下一个。
+//!
+//! 「结果送到面板」预留：全部命中原样留在 [`SearchState::hits`] 里，将来做成虚拟目录时
+//! 直接取用。
 
-use std::path::PathBuf;
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
-use windui::core::EventCtx;
-use windui::event::Key;
+use windui::core::{EventCtx, Layout, Widget};
+use windui::event::{CursorShape, Event as UiEvent, Key, MenuItem, MouseButton, PointerKind};
+use windui::geometry::{Point, Rect, Size};
 use windui::prelude::*;
+use windui::render::{Canvas, Paint};
+use windui::spec::Align as TextAlign;
+use windui::style::Style;
+use windui::text::{TextEngine, TextStyle};
 
 use windfm_core::format::human_size;
-use windfm_size::search::{Hit, Source};
+use windfm_size::search::{Event, Hit, KindFilter, MatchMode, Query, Source};
 
-use crate::app::AppCtx;
+use crate::app::{AppCtx, UiMsg};
 
-const MAX_HITS: usize = 500;
+/// 一次搜索最多收多少条：再多就该换个更具体的条件了。
+const MAX_HITS: usize = 5000;
+
+/// 引擎选项（与分段控件的顺序一致）。
+const ENGINES: [&str; 3] = ["自动", "Everything", "遍历"];
+const MODES: [&str; 3] = ["包含", "通配符", "正则"];
+const KINDS: [&str; 3] = ["全部", "文件", "目录"];
+/// 修改时间：不限 / 最近 N 天。
+const AGES: [(&str, u64); 5] = [
+    ("不限", 0),
+    ("1 天", 1),
+    ("7 天", 7),
+    ("30 天", 30),
+    ("1 年", 365),
+];
+const DEFAULT_EXCLUDES: &str = ".git, node_modules, $RECYCLE.BIN, System Volume Information";
+
+/// 搜索窗的全部状态。表单信号常驻，窗口重开时条件与结果都还在。
+pub struct SearchState {
+    pub query: Signal<String>,
+    pub in_scope: Signal<bool>,
+    pub engine: Signal<usize>,
+    pub mode: Signal<usize>,
+    pub case: Signal<bool>,
+    pub kind: Signal<usize>,
+    pub hidden: Signal<bool>,
+    pub size_min: Signal<String>,
+    pub size_max: Signal<String>,
+    pub age: Signal<usize>,
+    pub excludes: Signal<String>,
+    /// 最大深度；0 = 不限。
+    pub depth: Signal<f64>,
+    pub show_opts: Signal<bool>,
+
+    pub rows: Signal<Vec<Row>>,
+    pub sel: Signal<usize>,
+    pub running: Signal<bool>,
+    pub status: Signal<String>,
+    /// 正在看的目录（运行中才有）。
+    pub current: Signal<String>,
+
+    gen: Cell<u64>,
+    cancel: RefCell<Option<Arc<AtomicBool>>>,
+    started: Cell<Option<Instant>>,
+    progress: Cell<(u64, u64)>,
+    /// 本次搜索的全部命中，按发现顺序。预留给「送到面板」。
+    pub hits: RefCell<Vec<Hit>>,
+    /// 上次开始搜索时的条件（[`SearchState::form_key`]）：Enter 时条件没变就改为定位。
+    last_key: RefCell<String>,
+}
+
+impl SearchState {
+    pub fn new() -> Self {
+        Self {
+            query: signal(String::new()),
+            in_scope: signal(true),
+            engine: signal(0),
+            mode: signal(0),
+            case: signal(false),
+            kind: signal(0),
+            hidden: signal(true),
+            size_min: signal(String::new()),
+            size_max: signal(String::new()),
+            age: signal(0),
+            excludes: signal(DEFAULT_EXCLUDES.to_string()),
+            depth: signal(0.0),
+            show_opts: signal(false),
+            rows: signal(Vec::new()),
+            sel: signal(0),
+            running: signal(false),
+            status: signal("输入文件名的一部分，Enter 搜索".to_string()),
+            current: signal(String::new()),
+            gen: Cell::new(0),
+            cancel: RefCell::new(None),
+            started: Cell::new(None),
+            progress: Cell::new((0, 0)),
+            hits: RefCell::new(Vec::new()),
+            last_key: RefCell::new(String::new()),
+        }
+    }
+
+    /// 表单此刻的全部条件拼成一个键（范围按活动栏路径算，由调用方带进来）。
+    fn form_key(&self, scope: &Path) -> String {
+        format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            self.query.get().trim(),
+            self.in_scope.get(),
+            self.engine.get(),
+            self.mode.get(),
+            self.case.get(),
+            self.kind.get(),
+            self.hidden.get(),
+            self.size_min.get(),
+            self.size_max.get(),
+            self.age.get(),
+            self.excludes.get(),
+            self.depth.get(),
+            scope.display(),
+        )
+    }
+
+    /// 停掉正在跑的搜索（没有就什么也不做）。
+    pub fn stop(&self) {
+        if let Some(c) = self.cancel.borrow().as_ref() {
+            c.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Default for SearchState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 结果列表的一行：命中 + 预先格式化好的显示文字（画的时候不再格式化）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub hit: Hit,
+    name: String,
+    dir: String,
+    size: String,
+    time: String,
+}
+
+impl Row {
+    fn new(hit: Hit, date_fmt: &str) -> Self {
+        let name = hit
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| hit.path.display().to_string());
+        let dir = hit
+            .path
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let size = if hit.is_dir {
+            String::new()
+        } else {
+            human_size(hit.size)
+        };
+        let time = hit
+            .modified
+            .map(|t| windfm_core::format::format_time(t, date_fmt))
+            .unwrap_or_default();
+        Self {
+            hit,
+            name,
+            dir,
+            size,
+            time,
+        }
+    }
+}
 
 pub fn open(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
+    // 面板上已经打了快速搜索的字再按 Ctrl+F：把那几个字带进来直接搜子树，
+    // "当前目录里没有、那就往下找"一气呵成。
+    let initial = app.pane(app.active_pane()).borrow().quick_search.clone();
+    if !initial.trim().is_empty() {
+        app.search.query.set(initial);
+        start(app);
+    }
     let app2 = app.clone();
     ctx.open_window(
-        Window::new("搜索文件", 720, 520)
+        Window::new("搜索文件", 860, 600)
             .icon(crate::svg_icons::window_icon())
-            .modal(true)
             .resizable(true)
             .centered(true)
             .single("windfm.search")
@@ -32,242 +207,970 @@ pub fn open(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
     );
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct Row {
-    idx: usize,
-    hit: Hit,
-    name: String,
-    dir: String,
-}
-
-fn run_search(app: &AppCtx, query: &str, in_scope: bool) -> (Vec<Row>, String) {
-    let q = query.trim();
-    if q.is_empty() {
-        return (Vec::new(), "输入文件名的一部分，Enter 搜索".into());
+/// 解析大小输入：`1500`、`10K`、`2.5M`、`1G`（不分大小写，可带 `B`）。空 = 不限。
+fn parse_size(s: &str) -> Result<Option<u64>, String> {
+    let t = s.trim().to_uppercase();
+    let t = t.trim_end_matches('B');
+    if t.is_empty() {
+        return Ok(None);
     }
-    let pane = app.active_pane();
-    let scope: Option<PathBuf> = in_scope.then(|| app.pane(pane).borrow().path.clone());
-    let use_ev = app.config.borrow().size_everything;
-    let t = std::time::Instant::now();
-    // 在工作线程上跑再等它：Everything 那条路要建回信窗并泵消息等回信，放在 UI 线程
-    // 会把主窗口的消息队列嵌套泵一遍（期间再按 Enter 就重入）；工作线程泵的是它自己的
-    // 空队列。等待有上限（Everything 5 秒超时、遍历 20 万条预算）。
-    let r = std::thread::scope(|s| {
-        s.spawn(|| windfm_size::search::search(scope.as_deref(), q, MAX_HITS, use_ev))
-            .join()
-            .unwrap_or_else(|_| windfm_size::search::SearchResult {
-                hits: Vec::new(),
-                source: Source::Walk,
-                truncated: false,
-            })
-    });
-    let rows: Vec<Row> = r
-        .hits
-        .into_iter()
-        .enumerate()
-        .map(|(idx, h)| Row {
-            idx,
-            name: h
-                .path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| h.path.display().to_string()),
-            dir: h
-                .path
-                .parent()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
-            hit: h,
-        })
-        .collect();
-    let src = match r.source {
-        Source::Everything => "Everything",
-        Source::Walk => "遍历",
+    let (num, mul) = match t.chars().last() {
+        Some('K') => (&t[..t.len() - 1], 1u64 << 10),
+        Some('M') => (&t[..t.len() - 1], 1 << 20),
+        Some('G') => (&t[..t.len() - 1], 1 << 30),
+        Some('T') => (&t[..t.len() - 1], 1 << 40),
+        _ => (t, 1),
     };
-    let mut status = format!("{} 项  · {src}  · {:.0?}", rows.len(), t.elapsed());
-    if r.truncated {
-        status.push_str("  · 结果不完整，换个更具体的词");
+    let v: f64 = num
+        .trim()
+        .parse()
+        .map_err(|_| format!("大小写成 10K、2.5M、1G 这样：「{}」看不懂", s.trim()))?;
+    if v < 0.0 {
+        return Err("大小不能是负数".into());
     }
-    if scope.is_none() && r.source == Source::Walk {
-        status = "全盘搜索需要 Everything 正在运行；勾上「只在当前目录」改为遍历".into();
-    }
-    (rows, status)
+    Ok(Some((v * mul as f64) as u64))
 }
 
-fn go_to(app: &Rc<AppCtx>, ctx: &mut EventCtx, row: &Row) {
+/// 由表单拼出查询条件。
+fn build_query(st: &SearchState) -> Result<Query, String> {
+    let size_min = parse_size(&st.size_min.get())?;
+    let size_max = parse_size(&st.size_max.get())?;
+    if let (Some(a), Some(b)) = (size_min, size_max) {
+        if a > b {
+            return Err("大小下限比上限还大".into());
+        }
+    }
+    let days = AGES.get(st.age.get()).map_or(0, |a| a.1);
+    let modified_after =
+        (days > 0).then(|| SystemTime::now() - Duration::from_secs(days * 24 * 3600));
+    let depth = st.depth.get().round() as u32;
+    Ok(Query {
+        pattern: st.query.get().trim().to_string(),
+        mode: match st.mode.get() {
+            1 => MatchMode::Wildcard,
+            2 => MatchMode::Regex,
+            _ => MatchMode::Contains,
+        },
+        case_sensitive: st.case.get(),
+        kind: match st.kind.get() {
+            1 => KindFilter::Files,
+            2 => KindFilter::Dirs,
+            _ => KindFilter::Any,
+        },
+        include_hidden: st.hidden.get(),
+        size_min,
+        size_max,
+        modified_after,
+        excludes: st
+            .excludes
+            .get()
+            .split([',', ';', '，', '；'])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        max_depth: (depth > 0).then_some(depth),
+        max_hits: MAX_HITS,
+    })
+}
+
+/// 范围是否在网络位置上（UNC 路径或映射的网络盘）——Everything 一般不索引这些。
+fn is_remote(app: &AppCtx, p: &Path) -> bool {
+    p.to_string_lossy().starts_with(r"\\")
+        || app
+            .drives
+            .borrow()
+            .iter()
+            .any(|d| d.kind == windfm_shell::DriveKind::Network && p.starts_with(&d.path))
+}
+
+/// 按引擎选项与范围定这次走哪条路。
+fn pick_source(app: &AppCtx, scope: Option<&Path>) -> Source {
+    match app.search.engine.get() {
+        1 => Source::Everything,
+        2 => Source::Walk,
+        _ => {
+            let allowed = app.config.borrow().size_everything;
+            if allowed && !scope.is_some_and(|s| is_remote(app, s)) {
+                Source::Everything
+            } else {
+                Source::Walk
+            }
+        }
+    }
+}
+
+/// 按表单开始一次新搜索（正在跑的那次先停掉）。
+pub fn start(app: &Rc<AppCtx>) {
+    let st = &app.search;
+    st.stop();
+    let q = match build_query(st) {
+        Ok(q) => q,
+        Err(e) => {
+            st.status.set(e);
+            return;
+        }
+    };
+    if q.pattern.is_empty()
+        && q.size_min.is_none()
+        && q.size_max.is_none()
+        && q.modified_after.is_none()
+    {
+        st.status
+            .set("输入文件名的一部分；也可以只按大小或修改时间找".into());
+        return;
+    }
+    let here = app.pane(app.active_pane()).borrow().path.clone();
+    *st.last_key.borrow_mut() = st.form_key(&here);
+    let scope: Option<PathBuf> = st.in_scope.get().then_some(here);
+    let source = pick_source(app, scope.as_deref());
+    let gen = st.gen.get() + 1;
+    st.gen.set(gen);
+    let cancel = Arc::new(AtomicBool::new(false));
+    *st.cancel.borrow_mut() = Some(cancel.clone());
+    st.started.set(Some(Instant::now()));
+    st.progress.set((0, 0));
+    st.hits.borrow_mut().clear();
+    st.rows.set(Vec::new());
+    st.sel.set(0);
+    st.running.set(true);
+    st.current.set(String::new());
+    st.status.set(match source {
+        Source::Everything => "正在问 Everything…".into(),
+        Source::Walk => "正在遍历…".into(),
+    });
+    let tx = app.tx.clone();
+    std::thread::Builder::new()
+        .name("windfm-search".into())
+        .spawn(move || {
+            windfm_size::search::run(scope.as_deref(), &q, source, &cancel, &mut |ev| {
+                let _ = tx.send(UiMsg::Search { gen, ev });
+            });
+        })
+        .ok();
+}
+
+/// 后台线程送回的一条消息，在 UI 线程上落地。代号对不上（已经开始了新的搜索）就丢掉。
+pub fn on_event(app: &AppCtx, gen: u64, ev: Event) {
+    let st = &app.search;
+    if gen != st.gen.get() {
+        return;
+    }
+    let elapsed = st.started.get().map(|t| t.elapsed()).unwrap_or_default();
+    match ev {
+        Event::Hits(hits) => {
+            let fmt = app.config.borrow().date_format.clone();
+            let new: Vec<Row> = hits.iter().cloned().map(|h| Row::new(h, &fmt)).collect();
+            st.hits.borrow_mut().extend(hits);
+            st.rows.update(|v| v.extend(new));
+            st.status.set(running_text(st, elapsed));
+        }
+        Event::Progress {
+            dirs,
+            entries,
+            current,
+        } => {
+            st.progress.set((dirs, entries));
+            if st.running.get() {
+                st.current.set(current.display().to_string());
+                st.status.set(running_text(st, elapsed));
+            }
+        }
+        Event::Done {
+            source,
+            truncated,
+            cancelled,
+            error,
+        } => {
+            st.running.set(false);
+            st.current.set(String::new());
+            *st.cancel.borrow_mut() = None;
+            if let Some(e) = error {
+                st.status.set(e);
+                return;
+            }
+            let n = st.rows.with(|v| v.len());
+            let src = match source {
+                Source::Everything => "Everything".to_string(),
+                Source::Walk => {
+                    let (dirs, _) = st.progress.get();
+                    format!("遍历 {dirs} 个目录")
+                }
+            };
+            let mut s = format!("{n} 项 · {src} · 用时 {}", fmt_elapsed(elapsed));
+            if cancelled {
+                s.push_str(" · 已停止");
+            } else if truncated {
+                s.push_str(&format!(" · 已到上限 {MAX_HITS} 条，结果不完整"));
+            }
+            st.status.set(s);
+        }
+    }
+}
+
+fn running_text(st: &SearchState, elapsed: Duration) -> String {
+    let n = st.rows.with(|v| v.len());
+    let (dirs, entries) = st.progress.get();
+    if dirs == 0 {
+        format!("正在搜索… 命中 {n} · {}", fmt_elapsed(elapsed))
+    } else {
+        format!(
+            "正在搜索… 已看 {dirs} 个目录、{entries} 项 · 命中 {n} · {}",
+            fmt_elapsed(elapsed)
+        )
+    }
+}
+
+fn fmt_elapsed(d: Duration) -> String {
+    if d < Duration::from_secs(1) {
+        format!("{} ms", d.as_millis())
+    } else {
+        format!("{:.1} s", d.as_secs_f32())
+    }
+}
+
+/// 在活动栏里定位到这一项：进它所在的目录，光标落在它上面。窗口不关。
+fn go_to(app: &Rc<AppCtx>, row: &Row) {
     let pane = app.active_pane();
     let Some(parent) = row.hit.path.parent() else {
         return;
     };
     app.navigate(pane, parent.to_path_buf(), Some(row.name.clone()), true);
-    ctx.request_close();
 }
 
+fn selected_row(app: &AppCtx) -> Option<Row> {
+    let st = &app.search;
+    st.rows.with(|v| v.get(st.sel.get()).cloned())
+}
+
+// ---------------------------------------------------------------------------
+// 窗口内容
+// ---------------------------------------------------------------------------
+
 fn content(app: Rc<AppCtx>) -> Element {
-    // 面板上已经打了快速搜索的字再按 Ctrl+F：把那几个字带进来直接搜子树，
-    // "当前目录里没有、那就往下找"一气呵成。
-    let initial = app.pane(app.active_pane()).borrow().quick_search.clone();
-    let query = signal(initial.clone());
-    let in_scope = signal(true);
-    let rows: Signal<Vec<Row>> = signal(Vec::new());
-    let status =
-        signal("输入文件名的一部分，Enter 搜索；空格分词、Everything 语法可用".to_string());
-    let sel = signal(0usize);
-    // 上次搜过的词 + 范围：Enter 时没变且有结果 → 打开选中项，否则重搜
-    let last = signal((String::new(), true));
-    if !initial.trim().is_empty() {
-        let (r, st) = run_search(&app, &initial, true);
-        rows.set(r);
-        status.set(st);
-        last.set((initial, true));
-    }
+    let st = &app.search;
+    let (query, running) = (st.query, st.running);
 
-    let cur_dir = app
-        .pane(app.active_pane())
-        .borrow()
-        .path
-        .display()
-        .to_string();
-
-    let app_s = app.clone();
-    let do_search = move |ctx: &mut EventCtx| {
-        let q = query.get();
-        let scope = in_scope.get();
-        let (r, st) = run_search(&app_s, &q, scope);
-        sel.set(0);
-        rows.set(r);
-        status.set(st);
-        last.set((q, scope));
-        ctx.mark_layout_dirty();
-        ctx.mark_dirty_all();
-    };
-    let search_enter = do_search.clone();
-    let app_nav = app.clone();
-    let input = Element::text_input(query, "文件名的一部分…")
+    let app_enter = app.clone();
+    let app_key = app.clone();
+    let input = Element::text_input(query, "文件名的一部分…（空格分词）")
         .width_match()
         .autofocus()
         .on_submit(move |ctx| {
-            let same = last.get() == (query.get(), in_scope.get());
-            if same && rows.with(|v| !v.is_empty()) {
-                let r = rows.with(|v| v.get(sel.get().min(v.len() - 1)).cloned());
-                if let Some(r) = r {
-                    go_to(&app_nav, ctx, &r);
-                }
-            } else {
-                search_enter(ctx);
+            // 条件没变、已有结果时 Enter = 定位选中项；否则重新搜
+            let st = &app_enter.search;
+            let here = app_enter
+                .pane(app_enter.active_pane())
+                .borrow()
+                .path
+                .clone();
+            let same = *st.last_key.borrow() == st.form_key(&here);
+            match selected_row(&app_enter) {
+                Some(row) if same && !st.running.get() => go_to(&app_enter, &row),
+                _ => start(&app_enter),
             }
+            ctx.mark_layout_dirty();
+            ctx.mark_dirty_all();
         })
-        .on_nav_key(move |_ctx, ev| match ev.key {
-            Key::Down => {
-                let n = rows.with(|v| v.len());
-                if n > 0 {
-                    sel.set((sel.get() + 1).min(n - 1));
+        .on_nav_key(move |ctx, ev| {
+            let st = &app_key.search;
+            let n = st.rows.with(|v| v.len());
+            match ev.key {
+                Key::Down if n > 0 => {
+                    st.sel.set((st.sel.get() + 1).min(n - 1));
+                    ctx.mark_dirty_all();
+                    true
                 }
-                true
+                Key::Up => {
+                    st.sel.set(st.sel.get().saturating_sub(1));
+                    ctx.mark_dirty_all();
+                    true
+                }
+                Key::Escape if st.running.get() => {
+                    st.stop();
+                    true
+                }
+                _ => false,
             }
-            Key::Up => {
-                sel.set(sel.get().saturating_sub(1));
-                true
-            }
-            _ => false,
         });
-    let search_btn = do_search.clone();
+    let app_go = app.clone();
+    let app_stop = app.clone();
+    // 搜索 / 停止共用一个位置：跑着时显示停止
+    let action = Element::stack()
+        .child(
+            Element::button("搜索")
+                .small()
+                .width(76)
+                .on_click(move |ctx| {
+                    start(&app_go);
+                    ctx.mark_layout_dirty();
+                    ctx.mark_dirty_all();
+                })
+                .visible_when(move || !running.get()),
+        )
+        .child(
+            Element::button("停止")
+                .small()
+                .width(76)
+                .on_click(move |_| app_stop.search.stop())
+                .visible_when(move || running.get()),
+        );
     let top = Element::row()
         .width_match()
         .spacing(8)
         .cross(Align::Center)
         .child(input.weight(1.0))
-        .child(
-            Element::button("搜索")
-                .small()
-                .on_click(move |ctx| search_btn(ctx)),
-        );
+        .child(action);
+
+    let show_opts = st.show_opts;
     let scope_row = Element::row()
         .width_match()
         .spacing(8)
         .cross(Align::Center)
-        .child(Element::checkbox("只在当前目录及子目录", in_scope))
+        .child(Element::checkbox("只在活动栏当前目录及子目录", st.in_scope))
         .child(
-            Element::label(cur_dir)
+            Element::leaf()
+                .widget(ScopeLabel { app: app.clone() })
                 .weight(1.0)
-                .max_lines(1)
-                .font_size(12.0)
-                .fg_role(Role::TextMuted),
-        );
-    let app_rows = app.clone();
-    let list = Element::list_signal(
-        rows,
-        |r| r.hit.path.display().to_string(),
-        move |r| row(&app_rows, sel, r),
-    )
-    .fill()
-    .weight(1.0)
-    .bg_role(Role::Surface)
-    .border_role(Role::Divider, 1)
-    .corner(6.0);
-    Element::col()
-        .fill()
-        .padding(14)
-        .spacing(8)
-        .child(top)
-        .child(scope_row)
-        .child(list)
+                .height(20),
+        )
         .child(
-            Element::label_signal(status)
-                .width_match()
+            Element::label("引擎")
                 .font_size(12.0)
                 .fg_role(Role::TextMuted),
         )
-}
+        .child(Element::segmented(ENGINES.to_vec(), st.engine).font_size(12.0))
+        .child(
+            Element::button(show_opts.map(|on| {
+                if *on {
+                    "收起选项".to_string()
+                } else {
+                    "更多选项".to_string()
+                }
+            }))
+            .small()
+            .on_click(move |ctx| {
+                show_opts.set(!show_opts.get());
+                ctx.mark_layout_dirty();
+                ctx.mark_dirty_all();
+            }),
+        );
 
-fn row(app: &Rc<AppCtx>, sel: Signal<usize>, r: Row) -> Element {
-    let th = windui::theme::current();
-    let accent = th.palette.accent;
-    let idx = r.idx;
-    let app2 = app.clone();
-    let r2 = r.clone();
-    let size = if r.hit.is_dir {
-        "<DIR>".to_string()
-    } else {
-        human_size(r.hit.size)
-    };
-    let icon = if r.hit.is_dir { "folder" } else { "file" };
-    let content = Element::row()
+    let list = Element::scroll().fill().weight(1.0).child(
+        Element::leaf()
+            .widget(ResultList::new(app.clone()))
+            .width_match()
+            .reactive(),
+    );
+    let results = Element::col()
+        .fill()
+        .weight(1.0)
+        .bg_role(Role::Surface)
+        .border_role(Role::Divider, 1)
+        .corner(6.0)
+        .child(result_header())
+        .child(list);
+
+    let status = Element::row()
         .width_match()
-        .height(30)
-        .padding_edges(Insets::new(10, 0, 22, 0))
         .spacing(10)
         .cross(Align::Center)
         .child(
-            Element::image_svg(crate::svg_icons::svg(icon).unwrap_or("").as_bytes(), None)
-                .size(16, 16),
+            Element::label_signal(st.status)
+                .max_lines(1)
+                .font_size(12.0)
+                .fg_role(Role::TextMuted),
         )
-        .child(Element::label(r.name.clone()).max_lines(1))
         .child(
-            Element::label(r.dir.clone())
+            Element::label_signal(st.current)
                 .weight(1.0)
                 .max_lines(1)
                 .font_size(12.0)
                 .fg_role(Role::TextSubtle),
-        )
+        );
+
+    Element::col()
+        .fill()
+        .padding(14)
+        .spacing(8)
+        .bg_role(Role::Bg)
+        .child(top)
+        .child(scope_row)
+        .child(options(st).visible_when(move || show_opts.get()))
+        .child(results)
+        .child(status)
+}
+
+/// 「更多选项」那一块：两列网格，每格「标签 + 控件」。
+fn options(st: &SearchState) -> Element {
+    let label = |s: &str| {
+        Element::label(s)
+            .width(64)
+            .font_size(12.5)
+            .fg_role(Role::TextMuted)
+    };
+    let cell = |l: &str, c: Element| {
+        Element::row()
+            .weight(1.0)
+            .spacing(8)
+            .cross(Align::Center)
+            .child(label(l))
+            .child(c)
+    };
+    let line = |a: Element, b: Element| {
+        Element::row()
+            .width_match()
+            .spacing(16)
+            .cross(Align::Center)
+            .child(a)
+            .child(b)
+    };
+    let small_input =
+        |sig: Signal<String>, ph: &str| Element::text_input(sig, ph).width(84).height(26);
+    let match_row = line(
+        cell(
+            "匹配",
+            Element::row()
+                .spacing(10)
+                .cross(Align::Center)
+                .child(Element::segmented(MODES.to_vec(), st.mode).font_size(12.0))
+                .child(Element::checkbox("区分大小写", st.case)),
+        ),
+        cell(
+            "类型",
+            Element::row()
+                .spacing(10)
+                .cross(Align::Center)
+                .child(Element::segmented(KINDS.to_vec(), st.kind).font_size(12.0))
+                .child(Element::checkbox("含隐藏和系统", st.hidden)),
+        ),
+    );
+    let size = Element::row()
+        .spacing(6)
+        .cross(Align::Center)
+        .child(small_input(st.size_min, "不限"))
         .child(
-            Element::label(size)
+            Element::label("到")
                 .font_size(12.0)
                 .fg_role(Role::TextMuted),
+        )
+        .child(small_input(st.size_max, "不限"))
+        .child(
+            Element::label("如 10K、2.5M、1G")
+                .font_size(12.0)
+                .fg_role(Role::TextSubtle),
         );
-    let highlight = Element::row()
+    let depth = st.depth;
+    let depth_ctl = Element::row()
+        .spacing(8)
+        .cross(Align::Center)
+        .child(Element::stepper(depth, 0.0, 64.0, 1.0).width(110))
+        .child(
+            Element::label_signal(depth.map(|d| {
+                if *d < 0.5 {
+                    "不限".to_string()
+                } else {
+                    "层".to_string()
+                }
+            }))
+            .font_size(12.0)
+            .fg_role(Role::TextMuted),
+        );
+    let size_row = line(cell("大小", size), cell("最大深度", depth_ctl));
+    let age_row = line(
+        cell(
+            "修改时间",
+            Element::segmented(AGES.iter().map(|a| a.0).collect::<Vec<_>>(), st.age)
+                .font_size(12.0),
+        ),
+        cell(
+            "排除",
+            Element::text_input(st.excludes, "逗号分隔的名字，可带 * ?")
+                .weight(1.0)
+                .height(26),
+        ),
+    );
+    Element::col()
         .width_match()
-        .height(30)
-        .bg(accent.scale_alpha(0.16))
-        .corner(4.0)
-        .visible_when(move || sel.get() == idx);
-    Element::stack()
+        .padding_xy(12, 10)
+        .spacing(8)
+        .bg_role(Role::Surface)
+        .border_role(Role::Divider, 1)
+        .corner(6.0)
+        .child(match_row)
+        .child(size_row)
+        .child(age_row)
+}
+
+// ---------------------------------------------------------------------------
+// 结果列表：自绘，只画视口里的行。
+//
+// 不用 `list_signal`：它每次数据变化都整表重建子元素，而这里结果是一批批追加的，
+// 几千条时每来一批就重建几千行，越搜越卡。自绘只按行高算位置，追加只是 Vec 变长。
+// ---------------------------------------------------------------------------
+
+const ROW_H: i32 = 26;
+const FONT: f32 = 13.0;
+const ICON: i32 = 16;
+const COL_NAME: i32 = 240;
+const COL_SIZE: i32 = 84;
+const COL_TIME: i32 = 132;
+const PAD_L: i32 = 8;
+
+/// 右侧给浮在内容上的滚动条让出的空位：时间列不被它盖住。
+const RIGHT_GUTTER: i32 = 12;
+
+/// 一行里四列的 (x, 宽)：名称（含图标）、所在目录（弹性）、大小、修改时间。
+/// 表头与行共用这一份，两边才对得齐。
+fn columns(x: i32, w: i32) -> [(i32, i32); 4] {
+    let w = w - RIGHT_GUTTER;
+    let time = (x + w - COL_TIME, COL_TIME);
+    let size = (time.0 - COL_SIZE, COL_SIZE);
+    let name_w = COL_NAME.min((w - COL_SIZE - COL_TIME) / 2).max(80);
+    let name = (x, name_w);
+    let dir = (x + name_w, (size.0 - x - name_w).max(0));
+    [name, dir, size, time]
+}
+
+fn result_header() -> Element {
+    let h = |s: &str| {
+        Element::label(s)
+            .font_size(12.0)
+            .fg_role(Role::TextMuted)
+            .max_lines(1)
+    };
+    Element::row()
         .width_match()
-        .height(30)
-        .margin_xy(4, 0)
-        .clickable()
-        .focusable(false)
-        .on_click(move |ctx| go_to(&app2, ctx, &r2))
-        .child(highlight)
-        .child(content)
+        .height(28)
+        .cross(Align::Center)
+        .border_role(Role::Divider, 1)
+        .border_edges(Edges::BOTTOM)
+        .child(Element::leaf().widget(HeaderProbe).width_match().height(28))
+        .child(h(""))
+}
+
+/// 表头：与行同一套列宽计算画出来，免得两边各算各的对不齐。
+struct HeaderProbe;
+
+impl Widget for HeaderProbe {
+    fn measure(&self, avail: Size, _s: &Style, _t: &mut dyn TextEngine) -> Size {
+        Size::new(avail.w, 28)
+    }
+
+    fn paint(
+        &self,
+        bounds: Rect,
+        _content: Rect,
+        _focused: bool,
+        _enabled: bool,
+        canvas: &mut dyn Canvas,
+        _style: &Style,
+    ) {
+        let th = windui::theme::current();
+        let ts = TextStyle::new(12.0);
+        let cols = columns(bounds.x, bounds.w);
+        for ((x, cw), (text, align)) in cols.iter().zip([
+            ("名称", TextAlign::Start),
+            ("所在目录", TextAlign::Start),
+            ("大小", TextAlign::End),
+            ("修改时间", TextAlign::Start),
+        ]) {
+            let x = if *x == bounds.x {
+                x + PAD_L + ICON + 6
+            } else {
+                *x
+            };
+            crate::panel::draw_cell_text_styled(
+                canvas,
+                Rect::new(x - crate::panel::CELL_PAD, bounds.y, *cw, bounds.h),
+                text,
+                th.palette.text_muted,
+                align,
+                &ts,
+            );
+        }
+    }
+}
+
+/// 范围那一行的当前目录：每次绘制现取活动栏的路径——窗口非模态，开着时用户随时
+/// 会在主窗换目录、换活动栏，构建时取一次的文字很快就过时。
+struct ScopeLabel {
+    app: Rc<AppCtx>,
+}
+
+impl Widget for ScopeLabel {
+    fn measure(&self, avail: Size, _s: &Style, _t: &mut dyn TextEngine) -> Size {
+        Size::new(avail.w, 20)
+    }
+
+    fn paint(
+        &self,
+        bounds: Rect,
+        _content: Rect,
+        _focused: bool,
+        _enabled: bool,
+        canvas: &mut dyn Canvas,
+        _style: &Style,
+    ) {
+        let th = windui::theme::current();
+        let path = self
+            .app
+            .pane(self.app.active_pane())
+            .borrow()
+            .path
+            .display()
+            .to_string();
+        crate::panel::draw_cell_text_styled(
+            canvas,
+            Rect::new(
+                bounds.x - crate::panel::CELL_PAD,
+                bounds.y,
+                bounds.w,
+                bounds.h,
+            ),
+            &path,
+            th.palette.text_muted,
+            TextAlign::Start,
+            &TextStyle::new(12.0),
+        );
+    }
+}
+
+struct ResultList {
+    app: Rc<AppCtx>,
+    hover: Option<usize>,
+    /// 上次布局时的行数与选中项：变了就重新布局 / 把选中项滚进视口。
+    seen_len: usize,
+    seen_sel: usize,
+}
+
+impl ResultList {
+    fn new(app: Rc<AppCtx>) -> Self {
+        Self {
+            app,
+            hover: None,
+            seen_len: usize::MAX,
+            seen_sel: usize::MAX,
+        }
+    }
+
+    fn row_at(&self, ctx: &EventCtx, pos: Point) -> Option<usize> {
+        let b = ctx.bounds();
+        if pos.y < b.y {
+            return None;
+        }
+        let i = ((pos.y - b.y) / ROW_H) as usize;
+        (i < self.app.search.rows.with(|v| v.len())).then_some(i)
+    }
+
+    /// 把选中行滚进视口（键盘上下移动时）。
+    fn scroll_to_sel(&self, ctx: &mut EventCtx) {
+        let sel = self.app.search.sel.get() as i32;
+        let me = ctx.id();
+        let tree = ctx.tree_mut();
+        let mut cur = tree.get(me).and_then(|n| n.parent);
+        while let Some(id) = cur {
+            let Some(n) = tree.get_mut(id) else { return };
+            if matches!(n.layout, Layout::Scroll) {
+                let view_h = (n.bounds.h - n.padding.vertical()).max(0);
+                let (top, bottom) = (sel * ROW_H, sel * ROW_H + ROW_H);
+                let mut sy = n.scroll_y;
+                if top < sy {
+                    sy = top;
+                } else if bottom > sy + view_h {
+                    sy = bottom - view_h;
+                }
+                if sy != n.scroll_y {
+                    n.scroll_y = sy.max(0);
+                    ctx.mark_layout_dirty();
+                }
+                return;
+            }
+            cur = n.parent;
+        }
+    }
+
+    fn context_menu(&self, ctx: &mut EventCtx, row: Row, pos: Point) {
+        let app = self.app.clone();
+        let r1 = row.clone();
+        let r2 = row.clone();
+        let full = row.hit.path.display().to_string();
+        let name = row.name.clone();
+        let items = vec![
+            MenuItem::run("在活动栏中定位", move |_| go_to(&app, &r1), false),
+            MenuItem::run(
+                "打开",
+                move |ctx| {
+                    if let Err(e) = windfm_shell::open_default(&r2.hit.path) {
+                        ctx.toast(format!("打不开：{e}"));
+                    }
+                },
+                false,
+            ),
+            MenuItem::separator(),
+            MenuItem::run("复制完整路径", move |ctx| ctx.clipboard_set(&full), false),
+            MenuItem::run("复制名称", move |ctx| ctx.clipboard_set(&name), false),
+        ];
+        ctx.show_context_menu(pos, items);
+    }
+}
+
+impl Widget for ResultList {
+    fn wants_right_click(&self) -> bool {
+        true
+    }
+
+    fn measure(&self, avail: Size, _s: &Style, _t: &mut dyn TextEngine) -> Size {
+        let n = self.app.search.rows.with(|v| v.len()) as i32;
+        Size::new(avail.w, (n * ROW_H).max(ROW_H))
+    }
+
+    fn on_update(&mut self, ctx: &mut EventCtx) {
+        let st = &self.app.search;
+        let n = st.rows.with(|v| v.len());
+        if n != self.seen_len {
+            self.seen_len = n;
+            ctx.mark_layout_dirty();
+        }
+        let sel = st.sel.get();
+        if sel != self.seen_sel {
+            self.seen_sel = sel;
+            self.scroll_to_sel(ctx);
+        }
+    }
+
+    fn paint(
+        &self,
+        bounds: Rect,
+        _content: Rect,
+        _focused: bool,
+        _enabled: bool,
+        canvas: &mut dyn Canvas,
+        _style: &Style,
+    ) {
+        let th = windui::theme::current();
+        let pal = &th.palette;
+        let st = &self.app.search;
+        let ts = TextStyle::new(FONT);
+        let small = TextStyle::new(12.0);
+        let sel = st.sel.get();
+        st.rows.with(|rows| {
+            if rows.is_empty() {
+                let msg = if st.running.get() {
+                    "正在搜索…"
+                } else {
+                    "没有结果"
+                };
+                crate::panel::draw_cell_text_styled(
+                    canvas,
+                    Rect::new(bounds.x + PAD_L, bounds.y, bounds.w, ROW_H),
+                    msg,
+                    pal.text_subtle,
+                    TextAlign::Start,
+                    &ts,
+                );
+                return;
+            }
+            let cull = canvas.cull_rect().unwrap_or(bounds);
+            let first = ((cull.y - bounds.y).max(0) / ROW_H) as usize;
+            let last = (((cull.bottom() - bounds.y).max(0) / ROW_H) as usize + 1).min(rows.len());
+            let cols = columns(bounds.x, bounds.w);
+            let pad = crate::panel::CELL_PAD;
+            for (i, r) in rows.iter().enumerate().take(last).skip(first) {
+                let y = bounds.y + i as i32 * ROW_H;
+                let line = Rect::new(bounds.x, y, bounds.w, ROW_H);
+                if i == sel {
+                    canvas.fill_round_rect(
+                        line.x as f32 + 2.0,
+                        line.y as f32 + 1.0,
+                        line.w as f32 - 4.0,
+                        line.h as f32 - 2.0,
+                        4.0,
+                        &Paint::fill(pal.accent.scale_alpha(0.16)),
+                    );
+                } else if self.hover == Some(i) {
+                    canvas.fill_round_rect(
+                        line.x as f32 + 2.0,
+                        line.y as f32 + 1.0,
+                        line.w as f32 - 4.0,
+                        line.h as f32 - 2.0,
+                        4.0,
+                        &Paint::fill(pal.text.scale_alpha(0.05)),
+                    );
+                }
+                let icon = if r.hit.is_dir { "folder" } else { "file" };
+                let color = if r.hit.is_dir {
+                    pal.accent
+                } else {
+                    pal.text_muted
+                };
+                if let Some(img) = crate::svg_icons::image(icon, color, ICON as u32) {
+                    canvas.draw_image(
+                        &img,
+                        Rect::new(bounds.x + PAD_L, y + (ROW_H - ICON) / 2, ICON, ICON),
+                        windui::render::image::Fit::Contain,
+                        0.0,
+                        1.0,
+                    );
+                }
+                let (nx, nw) = cols[0];
+                let name_x = nx + PAD_L + ICON + 6;
+                let cell = |x: i32, w: i32| Rect::new(x - pad, y, w + pad, ROW_H);
+                crate::panel::draw_cell_text_styled(
+                    canvas,
+                    cell(name_x, nx + nw - name_x),
+                    &r.name,
+                    pal.text,
+                    TextAlign::Start,
+                    &ts,
+                );
+                crate::panel::draw_cell_text_styled(
+                    canvas,
+                    cell(cols[1].0, cols[1].1),
+                    &r.dir,
+                    pal.text_subtle,
+                    TextAlign::Start,
+                    &small,
+                );
+                crate::panel::draw_cell_text_styled(
+                    canvas,
+                    Rect::new(cols[2].0, y, cols[2].1, ROW_H),
+                    &r.size,
+                    pal.text_muted,
+                    TextAlign::End,
+                    &small,
+                );
+                crate::panel::draw_cell_text_styled(
+                    canvas,
+                    cell(cols[3].0, cols[3].1),
+                    &r.time,
+                    pal.text_muted,
+                    TextAlign::Start,
+                    &small,
+                );
+            }
+        });
+    }
+
+    fn on_event(&mut self, ctx: &mut EventCtx, ev: &UiEvent) -> bool {
+        let UiEvent::Pointer(p) = ev else {
+            return false;
+        };
+        match p.kind {
+            PointerKind::Move | PointerKind::Enter => {
+                let h = self.row_at(ctx, p.pos);
+                if h != self.hover {
+                    self.hover = h;
+                    ctx.mark_dirty();
+                }
+                true
+            }
+            PointerKind::Leave => {
+                self.hover = None;
+                ctx.mark_dirty();
+                true
+            }
+            PointerKind::Down => {
+                let Some(i) = self.row_at(ctx, p.pos) else {
+                    return false;
+                };
+                self.app.search.sel.set(i);
+                self.seen_sel = i;
+                ctx.mark_dirty();
+                let Some(row) = selected_row(&self.app) else {
+                    return true;
+                };
+                if p.button == MouseButton::Right {
+                    self.context_menu(ctx, row, p.pos);
+                } else if p.button == MouseButton::Left && p.click_count >= 2 {
+                    go_to(&self.app, &row);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn cursor(&self) -> CursorShape {
+        CursorShape::Arrow
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 大小输入() {
+        assert_eq!(parse_size("").unwrap(), None);
+        assert_eq!(parse_size("1500").unwrap(), Some(1500));
+        assert_eq!(parse_size("10k").unwrap(), Some(10 * 1024));
+        assert_eq!(parse_size("2.5M").unwrap(), Some((2.5 * 1048576.0) as u64));
+        assert_eq!(parse_size(" 1 GB ").unwrap(), Some(1 << 30));
+        assert!(parse_size("abc").is_err());
+        assert!(parse_size("-1").is_err());
+    }
+
+    #[test]
+    fn 表单拼查询() {
+        let st = SearchState::new();
+        st.query.set("  foo bar ".into());
+        st.mode.set(2);
+        st.kind.set(1);
+        st.excludes.set("a, b；c".into());
+        st.depth.set(3.0);
+        st.age.set(2);
+        let q = build_query(&st).unwrap();
+        assert_eq!(q.pattern, "foo bar");
+        assert_eq!(q.mode, MatchMode::Regex);
+        assert_eq!(q.kind, KindFilter::Files);
+        assert_eq!(q.excludes, vec!["a", "b", "c"]);
+        assert_eq!(q.max_depth, Some(3));
+        assert!(q.modified_after.is_some());
+        st.size_min.set("2M".into());
+        st.size_max.set("1M".into());
+        assert!(build_query(&st).is_err(), "下限大于上限要报错");
+    }
+
+    #[test]
+    fn 迟到的消息被丢掉() {
+        let (_root, _dir, app) = crate::app::test_fixture::app_in_temp("searchgen");
+        app.search.gen.set(2);
+        on_event(
+            &app,
+            1,
+            Event::Hits(vec![Hit {
+                path: PathBuf::from("x"),
+                is_dir: false,
+                size: 0,
+                modified: None,
+            }]),
+        );
+        assert!(
+            app.search.rows.with(|v| v.is_empty()),
+            "旧代号的命中不能混进来"
+        );
+        on_event(
+            &app,
+            2,
+            Event::Hits(vec![Hit {
+                path: PathBuf::from("y"),
+                is_dir: false,
+                size: 0,
+                modified: None,
+            }]),
+        );
+        assert_eq!(app.search.rows.with(|v| v.len()), 1);
+    }
+
+    #[test]
+    fn 列宽() {
+        let c = columns(0, 800);
+        assert_eq!(
+            c[3].0 + c[3].1,
+            800 - RIGHT_GUTTER,
+            "时间列靠右，让出滚动条"
+        );
+        assert_eq!(c[1].0, c[0].0 + c[0].1, "目录列紧接名称列");
+        assert_eq!(c[2].0, c[1].0 + c[1].1, "大小列紧接目录列");
+    }
 }

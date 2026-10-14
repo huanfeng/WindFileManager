@@ -142,7 +142,7 @@ fn parse_list2(b: &[u8]) -> Option<(u32, Vec<(u32, u64)>)> {
 
 /// `dir` 作为 Everything 搜索词：反斜杠、带尾分隔符、整体加引号。含路径分隔符的词
 /// Everything 会拿去匹配完整路径，尾部反斜杠保证只命中子树。
-fn dir_term(dir: &Path) -> String {
+pub(crate) fn dir_term(dir: &Path) -> String {
     let mut prefix = dir.to_string_lossy().replace('/', "\\");
     if !prefix.ends_with('\\') {
         prefix.push('\\');
@@ -227,20 +227,10 @@ pub struct Hit {
     pub size: u64,
 }
 
-/// 按文件名搜索：`needle` 是 Everything 语法的搜索词（空格分词、支持通配符），
-/// `scope` 限定在该目录子树内。最多 `max` 条。没在运行 / 超时返回 `None`。
-pub fn search(scope: Option<&Path>, needle: &str, max: u32, timeout: Duration) -> Option<Vec<Hit>> {
-    // 每个词整体加引号：用户输入不进 Everything 的查询语言（`|` 是 OR、`!` 是 NOT、
-    // `<>` 是分组），否则 `a|b` 会把作用域之外的结果带出来。Windows 文件名不含 `"`。
-    let words: Vec<String> = needle
-        .split_whitespace()
-        .map(|w| format!("\"{}\"", w.replace('"', "")))
-        .collect();
-    let search = match scope {
-        Some(d) => format!("{} {}", dir_term(d), words.join(" ")),
-        None => words.join(" "),
-    };
-    let bytes = query_raw(&search, 0, REQUEST_FULL_PATH | REQUEST_SIZE, max, timeout)?;
+/// 按一条现成的 Everything 查询串搜（调用方负责拼好、转义好），最多 `max` 条。
+/// 没在运行 / 超时返回 `None`。
+pub fn search_raw(search: &str, max: u32, timeout: Duration) -> Option<Vec<Hit>> {
+    let bytes = query_raw(search, 0, REQUEST_FULL_PATH | REQUEST_SIZE, max, timeout)?;
     parse_list2_paths(&bytes)
 }
 
@@ -473,6 +463,19 @@ mod tests {
         let hits = search(Some(&dir), "*.toml", 20, Duration::from_secs(5)).unwrap();
         eprintln!("*.toml 命中 {} 条", hits.len());
         assert!(!hits.is_empty(), "加引号后通配符仍应可用");
+    }
+
+    /// 真机测试沿用的老口径：每个词加引号、限定在 `scope` 子树。
+    fn search(scope: Option<&Path>, needle: &str, max: u32, timeout: Duration) -> Option<Vec<Hit>> {
+        let words: Vec<String> = needle
+            .split_whitespace()
+            .map(|w| format!("\"{}\"", w.replace('"', "")))
+            .collect();
+        let q = match scope {
+            Some(d) => format!("{} {}", dir_term(d), words.join(" ")),
+            None => words.join(" "),
+        };
+        search_raw(&q, max, timeout)
     }
 
     #[cfg(test)]
