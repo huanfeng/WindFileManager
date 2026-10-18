@@ -78,12 +78,32 @@ cargo test -p windfm-vfs --no-default-features    # 不带 rar 的构建与测�
 
 ### 发布
 
-改 `Cargo.toml` 的版本 → 提交 → `git tag v0.2.0 && git push origin v0.2.0`。
+```pwsh
+.\scripts\bump.ps1 minor            # 或 patch / major / 0.3.0：改版本号、钉 windui、提交、打标签
+.\scripts\bump.ps1 minor -Push      # 同上并推送 main 与标签（推标签即触发发布）
+```
+
+`bump.ps1` 把发版前那串手工步骤固化了：核对在 main 上且工作树干净、没落后远端；
+把 `windui.ref` 钉到 `../wind-ui-rust` 的当前提交（要求已推到远端）；改 `Cargo.toml` 与
+`Cargo.lock` 的版本；提交 `chore(release): vX.Y.Z` 并打标签；随后再提交一次把
+`windui.ref` 恢复成跟随模式（`-KeepPin` 可保留）。默认不推送，先本地看过再推。
+
 其余交给 `.github/workflows/release.yml`：跑检查 → 打包 → 冒烟 → 传到 bucket 的 Releases
-→ 通知 bucket 更新 manifest（它自己拉下来算 sha256）。
+→ 通知 bucket 更新 manifest（它自己拉下来算 sha256）。Release 正文由
+`scripts/release-notes.ps1` 按「上一个标签..本标签」的提交说明生成，只收
+`feat` / `fix` / `perf` 三类（用户能感觉到的变化），所以提交说明要写成给人看的一句话。
 
 本地打一份一模一样的包用 `.\scripts\release.ps1`（CI 跑的就是这个脚本，不是另一份）。
-发版前先把 `windui.ref` 从跟随分支改成 40 位提交号，否则脚本会拒绝打包。
+`windui.ref` 处于跟随模式时该脚本会拒绝打包。
+
+### 用户侧的更新
+
+程序启动后台查一次新版（至多一天一次，可在设置 → 窗口里关），也可手动点
+「帮助 → 检查更新」。**只提示，不下载不替换**：有新版时对话框显示更新说明，并按安装
+方式给动作——scoop 装的给一条可复制的 `scoop update wind-filemanager`，zip 绿色版给下载
+链接。版本信息读 bucket 里的 scoop manifest（静态文件，不受 GitHub API 限流），安装
+方式由 exe 路径是否在 scoop 的 `apps\wind-filemanager\` 下判断。将来出安装版时，在
+`windfm-update` 的 `Channel` 里加一种渠道即可，对话框不用改。
 
 首次发布还需要：在本仓库配一个 secret `SCOOP_TOKEN`，值是对 `huanfeng/scoop-bucket`
 有 `contents:write` 权限的 PAT。secret 是仓库级的，别的项目配过的那份不会带过来。
@@ -198,6 +218,7 @@ crates/
 ├── windfm-preview  预览内容解析：文本、图片、十六进制、目录 / 压缩包清单
 ├── windfm-size     目录容量：Everything IPC 借力、并行遍历、缓存
 ├── windfm-shell    平台集成：驱动器、外部打开、系统图标、系统右键菜单
+├── windfm-update   检查更新：版本比较、安装渠道识别、读 bucket 上的最新版（不依赖 GUI）
 └── windfm-app      windui 界面：自绘面板、命令分发、对话框（独立模态窗口）、预览
 ```
 

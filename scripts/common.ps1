@@ -60,3 +60,17 @@ function Size-Of ([string]$path) {
     if ($n -ge 1KB) { return "{0:N0} KB" -f ($n / 1KB) }
     return "$n B"
 }
+
+# ---------- 版本 ----------
+# 版本号只有一个来源：Cargo.toml 的 [workspace.package] 段（各 crate 都 version.workspace
+# = true）。exe 的资源版本也从这里来，故包名与文件属性天然一致，不存在第二份。
+#
+# 限定在那一段里是必须的：[workspace.dependencies] 底下满是 version = "1"。
+function Get-CargoVersion {
+    $inPkg = $false
+    foreach ($line in Get-Content "$Root\Cargo.toml" -Encoding UTF8) {
+        if ($line -match '^\s*\[(.+)\]\s*$') { $inPkg = ($Matches[1] -eq 'workspace.package'); continue }
+        if ($inPkg -and $line -match '^\s*version\s*=\s*"([^"]+)"') { return $Matches[1] }
+    }
+    return $null
+}

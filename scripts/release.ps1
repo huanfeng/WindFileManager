@@ -42,18 +42,7 @@ $Arch   = "x64"
 $OutDir = if ($Out) { $Out } else { "$ArtifactDir\release" }
 
 # ---------- 版本 ----------
-# 版本号只有一个来源：Cargo.toml 的 [workspace.package] 段（各 crate 都 version.workspace
-# = true）。exe 的资源版本也从这里来，故包名与文件属性天然一致，不存在第二份。
-#
-# 限定在那一段里是必须的：[workspace.dependencies] 底下满是 version = "1"。
-function Get-CargoVersion {
-    $inPkg = $false
-    foreach ($line in Get-Content "$Root\Cargo.toml" -Encoding UTF8) {
-        if ($line -match '^\s*\[(.+)\]\s*$') { $inPkg = ($Matches[1] -eq 'workspace.package'); continue }
-        if ($inPkg -and $line -match '^\s*version\s*=\s*"([^"]+)"') { return $Matches[1] }
-    }
-    return $null
-}
+# （版本号读取 Get-CargoVersion 在 common.ps1：bump.ps1 也要用。）
 
 # git 提交与工作树状态。不在 git 仓库里也能打包（返回空提交号），只是包里没有出处。
 function Get-GitInfo ([string]$path) {

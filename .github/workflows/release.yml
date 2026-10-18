@@ -15,8 +15,9 @@
 #
 # ## 两种跑法
 #
-# **正式发布**：改 Cargo.toml 的版本并提交 -> `git tag v0.2.0` -> `git push origin v0.2.0`。
-# 脚本会核对 tag 与 Cargo.toml，对不上就当场失败，不会发出一个版本号说不清的包。
+# **正式发布**：`.\scripts\bump.ps1 minor -Push`（改 Cargo.toml 版本、钉 windui、提交、
+# 打 `v0.2.0` 标签并推送）。手动做也行：改版本并提交 -> `git tag v0.2.0` -> `git push
+# origin v0.2.0`。脚本会核对 tag 与 Cargo.toml，对不上就当场失败，不会发出一个版本号说不清的包。
 #
 # **试发布**（手动 workflow_dispatch）：走完一模一样的构建 -> 组装 -> 验证 -> 压包，
 # 但**不建 Release、不动 bucket**，产物只作为构建物留 5 天。这条路存在的理由是：
@@ -59,6 +60,8 @@ jobs:
       - uses: actions/checkout@v5
         with:
           path: wind-filemanager
+          # 更新说明要按"上一个标签 .. 本标签"生成，需要完整历史与全部标签
+          fetch-depth: 0
 
       # windui 检出哪一版由 windui.ref 说了算。发布这边尤其要紧：包内 README 写着的
       # 那个 windui 提交号必须**确有其事**，而不是"发布那天默认分支恰好是什么"。
@@ -155,11 +158,15 @@ jobs:
           $files | ForEach-Object { Write-Host "上传 $_" }
           # tag 带 app 前缀：bucket 里装着好几个 app 的包，光一个 v0.1.0 说不清是谁的
           $tag = "wind-filemanager-${{ github.ref_name }}"
-          # 私有仓库的提交记录不能自动生成 release notes（对端看不见），故自己写一行
+          # 私有仓库的提交记录不能自动生成 release notes（对端看不见），故自己按提交说明
+          # 生成。程序里「检查更新」对话框显示的就是这份正文。
+          $notes = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          .\scripts\release-notes.ps1 -To "${{ github.ref_name }}" -Out $notes
+          Get-Content $notes -Encoding UTF8
           gh release create $tag `
             --repo huanfeng/scoop-bucket `
             --title "wind-filemanager ${{ github.ref_name }}" `
-            --notes "WindFM ${{ github.ref_name }}`n`n``scoop install wind-filemanager``" `
+            --notes-file $notes `
             @files
 
   # 通知 bucket 更新清单。
