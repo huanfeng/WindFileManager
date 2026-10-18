@@ -16,6 +16,7 @@ windfm-ops = { path = "crates/windfm-ops" }
 windfm-preview = { path = "crates/windfm-preview" }
 windfm-shell = { path = "crates/windfm-shell" }
 windfm-size = { path = "crates/windfm-size" }
+windfm-update = { path = "crates/windfm-update" }
 serde = { version = "1", features = ["derive"] }
 # 与 windui 同一大版本，避免依赖树里编两份。
 toml = "1.1"
