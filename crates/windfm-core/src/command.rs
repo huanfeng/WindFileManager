@@ -128,6 +128,7 @@ commands! {
     SortByDate = "sort.date", "按日期排序", tc = "cm_SrcByDateTime";
     Quit = "quit", "退出", tc = "cm_Exit";
     Help = "help", "快捷键一览";
+    CheckUpdate = "update.check", "检查更新…";
     About = "about", "关于 WindFM";
     Settings = "settings", "设置…", tc = "cm_Config";
     OpenConfigDir = "config.dir", "打开配置目录";

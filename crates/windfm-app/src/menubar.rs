@@ -143,7 +143,15 @@ const MENUS: &[MenuDef] = &[
             Some(Command::ReloadConfig),
         ],
     ),
-    ("帮助(H)", 'H', &[Some(Command::Help), Some(Command::About)]),
+    (
+        "帮助(H)",
+        'H',
+        &[
+            Some(Command::Help),
+            Some(Command::CheckUpdate),
+            Some(Command::About),
+        ],
+    ),
 ];
 
 /// 菜单栏。`integrated` = 嵌在自绘标题栏那一行里（透明底、与标题栏同高），否则是

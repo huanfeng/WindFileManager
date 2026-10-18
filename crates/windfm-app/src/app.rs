@@ -63,6 +63,11 @@ pub enum UiMsg {
         dir: PathBuf,
         name: String,
     },
+    /// 检查更新的后台结果（见 `update.rs`）。`manual` = 用户主动点的，要给明确答复。
+    Update {
+        manual: bool,
+        result: Result<Option<windfm_update::Latest>, String>,
+    },
     /// 搜索线程送回的一条消息（见 `search.rs`）。`gen` 对不上就是已被取代的旧搜索。
     Search {
         gen: u64,
@@ -1294,6 +1299,8 @@ pub struct AppCtx {
     pub recent_dirs: RefCell<windfm_core::history::RecentDirs>,
     /// 搜索窗的条件、结果与进度（窗口关了也留着，重开接着看）。
     pub search: crate::search::SearchState,
+    /// 检查更新：安装渠道、已发现的新版、节流记忆。
+    pub update: crate::update::UpdateCtl,
     /// 就地重命名（F2）：见 [`InlineRename`]。同一时刻只可能有一处。
     pub inline_rename: Signal<Vec<InlineRename>>,
     /// 下一帧把键盘焦点交给这一栏。面板的 `on_update` 认领它。
@@ -1336,6 +1343,7 @@ impl AppCtx {
         // 存档坏了 / 没有都当空表：历史丢了不碍事，别为它启动失败
         let recent_dirs =
             windfm_core::config::load_toml(&recent_dirs_path(&config_dir)).unwrap_or_default();
+        let update = crate::update::UpdateCtl::new(&config_dir);
         let vfs = windfm_vfs::composite();
         // 上几次拖出 / 复制留下的临时解压目录，放一天就清掉
         std::thread::spawn(crate::temp_extract::sweep_old);
@@ -1476,6 +1484,7 @@ impl AppCtx {
             closed_tabs: [RefCell::new(Vec::new()), RefCell::new(Vec::new())],
             dest_history: RefCell::new(Vec::new()),
             search: crate::search::SearchState::new(),
+            update,
             recent_dirs: RefCell::new(recent_dirs),
             inline_rename: signal(Vec::new()),
             // 一启动就把焦点放到活动栏上，不用先点一下才能打字
@@ -2338,6 +2347,7 @@ impl AppCtx {
                 windui::event::ToastKind::Info => ctx.toast(text),
             },
             UiMsg::Reveal { pane, dir, name } => self.reveal(pane, &dir, name),
+            UiMsg::Update { manual, result } => crate::update::on_result(self, ctx, manual, result),
             UiMsg::Search { gen, ev } => crate::search::on_event(self, gen, ev),
             UiMsg::Drives(drives) => {
                 *self.drives.borrow_mut() = drives;

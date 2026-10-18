@@ -686,6 +686,7 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
         Command::Quit => ctx.request_close(),
         Command::Help => crate::ui::open_help(app, ctx),
         Command::About => crate::ui::open_about(app, ctx),
+        Command::CheckUpdate => crate::update::run_command(app, ctx),
         Command::ToggleTree => {
             let v = !app.show_tree.get();
             app.show_tree.set(v);

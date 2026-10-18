@@ -22,6 +22,7 @@ mod temp_extract;
 mod theme;
 mod tree;
 mod ui;
+mod update;
 mod view;
 mod watch;
 
@@ -178,6 +179,7 @@ fn main() {
     for i in 0..2 {
         app.load_initial(i);
     }
+    update::auto_check(&app);
     let ui = ui::build(app.clone());
 
     let app_close = app.clone();

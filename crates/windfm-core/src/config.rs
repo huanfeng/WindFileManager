@@ -99,6 +99,9 @@ pub struct Config {
     ///
     /// 开着才有托盘图标——没开这功能的人不该平白多一个图标。
     pub minimize_to_tray: bool,
+    /// 启动时在后台查一次有没有新版（至多一天一次，只提示、不下载不替换）。
+    /// 「帮助 → 检查更新」不受它影响，随时能手动查。
+    pub check_update: bool,
     /// 新标签 / 首次运行用哪种视图（`details` / `list` / `icons`）。
     /// 每一栏当前用的是哪种记在会话里，不在这儿。
     pub default_view: String,
@@ -241,6 +244,7 @@ impl Default for Config {
             selection_mode: SelectionMode::Tc,
             single_instance: true,
             minimize_to_tray: false,
+            check_update: true,
             quick_search_filter: false,
             quick_search_anywhere: false,
             quick_search_initials: true,

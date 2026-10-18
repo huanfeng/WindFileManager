@@ -74,6 +74,7 @@ pub struct SettingsUi {
     quick_filter: Signal<usize>,
     single_instance: Signal<bool>,
     minimize_to_tray: Signal<bool>,
+    check_update: Signal<bool>,
     qs_anywhere: Signal<bool>,
     qs_initials: Signal<bool>,
     qs_pinyin: Signal<bool>,
@@ -132,6 +133,7 @@ impl SettingsUi {
             quick_filter: signal(0),
             single_instance: signal(true),
             minimize_to_tray: signal(false),
+            check_update: signal(true),
             qs_anywhere: signal(false),
             qs_initials: signal(true),
             qs_pinyin: signal(true),
@@ -200,6 +202,7 @@ impl SettingsUi {
             PAGE_WINDOW => {
                 self.single_instance.set(c.single_instance);
                 self.minimize_to_tray.set(c.minimize_to_tray);
+                self.check_update.set(c.check_update);
             }
             PAGE_LIST => {
                 self.default_view.set(
@@ -373,6 +376,7 @@ impl SettingsUi {
             self.confirm_copy.get(),
             self.single_instance.get(),
             self.minimize_to_tray.get(),
+            self.check_update.get(),
             self.qs_anywhere.get(),
             self.qs_initials.get(),
             self.qs_pinyin.get(),
@@ -449,6 +453,7 @@ impl SettingsUi {
         cfg.quick_search_filter = self.quick_filter.get() == 1;
         cfg.single_instance = self.single_instance.get();
         cfg.minimize_to_tray = self.minimize_to_tray.get();
+        cfg.check_update = self.check_update.get();
         cfg.quick_search_anywhere = self.qs_anywhere.get();
         cfg.quick_search_initials = self.qs_initials.get();
         cfg.quick_search_pinyin = self.qs_pinyin.get();
@@ -1236,6 +1241,11 @@ fn page_body(app: &Rc<AppCtx>, id: usize) -> Element {
                         s.single_instance,
                     ),
                     switch_item("最小化到托盘", "点托盘图标唤回。", s.minimize_to_tray),
+                    switch_item(
+                        "启动时检查更新",
+                        "至多一天查一次，发现新版只提示，不会自动下载或替换程序。                         随时可以在「帮助 → 检查更新」手动查。",
+                        s.check_update,
+                    ),
                 ],
             )],
         ),
