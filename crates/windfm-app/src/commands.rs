@@ -780,6 +780,7 @@ fn enter_archive(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize) {
 }
 
 /// Enter / 双击：目录进入，`..` 上级，文件用默认程序打开。
+/// 配置了 `archive_open_external_exts` 的压缩包（如 apk）交给系统，要看内容用「进入压缩包」。
 pub fn activate(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize) {
     let (kind, target, path) = {
         let p = app.pane(pane).borrow();
@@ -799,7 +800,12 @@ pub fn activate(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize) {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             // 压缩包当目录进：只对真实磁盘上的包（包中包暂不支持）
-            if windfm_vfs::is_archive_name(&name) && windfm_vfs::split_archive_path(&path).is_none()
+            if windfm_vfs::is_archive_name(&name)
+                && !windfm_core::entry::name_has_ext_in(
+                    &app.config.borrow().archive_open_external_exts,
+                    &name,
+                )
+                && windfm_vfs::split_archive_path(&path).is_none()
             {
                 app.navigate(pane, target, None, true);
                 return;
@@ -2164,6 +2170,7 @@ pub fn context_menu_items(app: &Rc<AppCtx>, pane: usize) -> Vec<MenuItem> {
     vec![
         item(Command::Enter, true),
         item(Command::EnterArchive, cursor_is_archive),
+        item(Command::OpenWithDefault, cursor_is_file),
         item(Command::View, cursor_is_file),
         item(Command::Edit, cursor_is_file),
         MenuItem::separator(),

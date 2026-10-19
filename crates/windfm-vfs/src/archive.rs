@@ -89,6 +89,12 @@ const TAR_SUFFIXES: &[(&str, Format)] = &[
 
 /// 按文件名判断压缩包格式；不是可进入的压缩包返回 `None`。
 pub fn archive_format(name: &str) -> Option<Format> {
+    if DISABLED_EXTS
+        .read()
+        .is_ok_and(|g| windfm_core::entry::name_has_ext_in(&g, name))
+    {
+        return None;
+    }
     let lower = name.to_ascii_lowercase();
     // 先匹配 tar 家族：`.tar.gz` 比 `.gz` 长，必须在单扩展名之前判，否则会被切成 `gz`。
     if let Some(&(_, fmt)) = TAR_SUFFIXES.iter().find(|(suf, _)| lower.ends_with(suf)) {
@@ -107,6 +113,18 @@ pub fn archive_format(name: &str) -> Option<Format> {
         "zip" | "jar" | "war" | "ear" | "apk" | "ipa" | "nupkg" | "epub" | "xpi" | "whl" | "vsix"
     )
     .then_some(Format::Zip)
+}
+
+/// 用户配置的「不当压缩包」扩展名（`Config::archive_disabled_exts`）。
+///
+/// 做成进程级状态而不是参数：`archive_format` / `is_archive_name` 被面板、预览、
+/// 复制链路十几处直接调用，逐个穿参数的代价远大于一份启动时设置、重载配置时更新的清单。
+static DISABLED_EXTS: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+pub fn set_disabled_extensions(exts: Vec<String>) {
+    if let Ok(mut g) = DISABLED_EXTS.write() {
+        *g = exts;
+    }
 }
 
 /// 按扩展名判断"这是个可进入的压缩包"。

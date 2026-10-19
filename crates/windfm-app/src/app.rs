@@ -2154,6 +2154,7 @@ impl AppCtx {
             let (c, bad) = windfm_core::config::load_config_layered(&self.config_dir);
             notes.extend(bad);
             self.size.set_use_everything(c.size_everything);
+            windfm_vfs::set_disabled_extensions(c.archive_disabled_exts.clone());
             *self.config.borrow_mut() = c;
         }
         *self.colors.borrow_mut() = load_colors(&self.config_dir);

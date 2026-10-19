@@ -80,6 +80,8 @@ pub struct SettingsUi {
     qs_pinyin: Signal<bool>,
     qs_stop_empty: Signal<bool>,
     unpack_separate: Signal<bool>,
+    archive_disabled: Signal<String>,
+    archive_external: Signal<String>,
     default_view: Signal<usize>,
     right_delay: Signal<f64>,
     right_hint: Signal<f64>,
@@ -139,6 +141,8 @@ impl SettingsUi {
             qs_pinyin: signal(true),
             qs_stop_empty: signal(true),
             unpack_separate: signal(true),
+            archive_disabled: signal(String::new()),
+            archive_external: signal(String::new()),
             default_view: signal(0),
             right_delay: signal(0.0),
             right_hint: signal(0.0),
@@ -263,6 +267,10 @@ impl SettingsUi {
             }
             PAGE_OPS => {
                 self.unpack_separate.set(c.unpack_separate_subdirs);
+                self.archive_disabled
+                    .set(c.archive_disabled_exts.join(", "));
+                self.archive_external
+                    .set(c.archive_open_external_exts.join(", "));
                 self.jobs_transfer
                     .set(clamp_to(c.jobs_transfer_per_volume as f64, RANGE_JOBS));
                 self.jobs_light
@@ -407,6 +415,8 @@ impl SettingsUi {
             self.terminal.get(),
             self.compare_tool.get(),
             self.accent_custom.get(),
+            self.archive_disabled.get(),
+            self.archive_external.get(),
         ];
         let bars = (self.tb_top.get(), self.tb_vert.get());
         format!("{usizes:?}{bools:?}{nums:?}{texts:?}{bars:?}")
@@ -459,6 +469,10 @@ impl SettingsUi {
         cfg.quick_search_pinyin = self.qs_pinyin.get();
         cfg.quick_search_stop_empty = self.qs_stop_empty.get();
         cfg.unpack_separate_subdirs = self.unpack_separate.get();
+        cfg.archive_disabled_exts =
+            windfm_core::entry::parse_ext_list(&self.archive_disabled.get());
+        cfg.archive_open_external_exts =
+            windfm_core::entry::parse_ext_list(&self.archive_external.get());
         cfg.default_view = crate::view::ViewMode::ALL[self
             .default_view
             .get()
@@ -1384,6 +1398,22 @@ fn page_body(app: &Rc<AppCtx>, id: usize) -> Element {
             "复制与解压",
             "后台任务的并发数与解压方式。",
             vec![
+                section(
+                    "压缩包格式",
+                    vec![
+                        wide_item(
+                            "Enter 交给系统打开的扩展名",
+                            "这些压缩包按 Enter / 双击时用关联程序打开而不是展开，例如 apk, ipa。\
+                             仍可用 Ctrl+PageDown 或右键「进入压缩包」展开。逗号分隔。",
+                            Element::text_input(s.archive_external, "留空 = 都展开"),
+                        ),
+                        wide_item(
+                            "不当压缩包的扩展名",
+                            "这些文件在面板里就是普通文件，不能进入、不参与解包与预览清单，例如 whl, jar。",
+                            Element::text_input(s.archive_disabled, "留空 = 全部按压缩包"),
+                        ),
+                    ],
+                ),
                 section(
                     "解压",
                     vec![switch_item(

@@ -147,6 +147,18 @@ profile = "hybrid"        # hybrid | tc | explorer
 "Ctrl+1" = "tool:vscode"  # 外部工具也能绑
 ```
 
+### 压缩包格式
+
+zip 家族（zip / jar / apk / epub …）、7z、rar、tar.* 默认都按压缩包处理：Enter 展开，
+Ctrl+PageDown 也能展开。两个开关（设置 → 复制与解压 → 压缩包格式，或 `config.toml`）：
+
+```toml
+# Enter / 双击时交给系统关联程序打开，而不是展开（仍是压缩包，解包与预览不变）
+archive_open_external_exts = ["apk"]
+# 干脆不当压缩包：面板里就是普通文件
+archive_disabled_exts = ["whl"]
+```
+
 ### 外部工具与工具栏
 
 ```toml

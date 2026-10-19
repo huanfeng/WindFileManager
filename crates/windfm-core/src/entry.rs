@@ -85,9 +85,43 @@ pub fn split_ext(name: &str) -> (&str, &str) {
     }
 }
 
+/// 把用户写的扩展名清单（`apk, .ipa; *.jar`，逗号 / 分号 / 空白分隔）拆成小写、
+/// 去掉 `*.` 与 `.` 前缀的列表。
+pub fn parse_ext_list(text: &str) -> Vec<String> {
+    text.split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .map(|t| t.trim().trim_start_matches("*.").trim_start_matches('.'))
+        .filter(|t| !t.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+/// 文件名是否以清单里的某个扩展名结尾（不分大小写）。按「`.扩展名`」后缀比，
+/// 所以多段扩展名（`tar.gz`）也能写。
+pub fn name_has_ext_in(exts: &[String], name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    exts.iter().any(|e| {
+        let e = e
+            .trim_start_matches("*.")
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        !e.is_empty() && lower.len() > e.len() + 1 && lower.ends_with(&format!(".{e}"))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 扩展名清单解析与匹配() {
+        let l = parse_ext_list("APK, .ipa;*.jar  tar.gz");
+        assert_eq!(l, ["apk", "ipa", "jar", "tar.gz"]);
+        assert!(name_has_ext_in(&l, "App.APK"));
+        assert!(name_has_ext_in(&l, "a.b.tar.gz"));
+        assert!(!name_has_ext_in(&l, "apk"));
+        assert!(!name_has_ext_in(&l, "a.zip"));
+        assert!(!name_has_ext_in(&[], "a.apk"));
+    }
 
     #[test]
     fn 扩展名拆分遵循点位置规则() {

@@ -68,5 +68,6 @@ pub fn composite() -> VfsRef {
 }
 
 pub use archive::{
-    archive_format, create_empty_zip, inside_archive, is_archive_name, split_archive_path, Format,
+    archive_format, create_empty_zip, inside_archive, is_archive_name, set_disabled_extensions,
+    split_archive_path, Format,
 };

@@ -153,6 +153,13 @@ pub struct Config {
     /// 一次解多个压缩包时各自解进以包名命名的子目录（TC 的 UnZIPSeparateSubdirs），
     /// 不同包里的同名文件才不会互相覆盖；只解一个包时直接落到目标目录。
     pub unpack_separate_subdirs: bool,
+    /// 不当压缩包看待的扩展名（如 `["whl"]`）：它们在面板里就是普通文件。
+    /// 内置会当压缩包的格式见 `windfm-vfs` 的 `archive_format`；这里只能关，不能加。
+    pub archive_disabled_exts: Vec<String>,
+    /// Enter / 双击时交给系统关联程序打开、而不是展开的压缩包扩展名（如 `["apk"]`，
+    /// 给要安装它的人）。仍是压缩包：解包、预览、复制进出不变，「进入压缩包」
+    /// （Ctrl+PageDown）可随时展开。
+    pub archive_open_external_exts: Vec<String>,
     /// 顶部工具栏。
     pub show_toolbar: bool,
     /// 工具栏按钮显示文字（只对 `show_label` 的项起作用）。窗口窄、或只认图标的熟手
@@ -276,6 +283,8 @@ impl Default for Config {
             // 默认不要斑马纹：行底已有悬停 / 选中两档淡色，再隔行铺一层就花了
             zebra: false,
             unpack_separate_subdirs: true,
+            archive_disabled_exts: Vec::new(),
+            archive_open_external_exts: Vec::new(),
             show_toolbar: true,
             toolbar_labels: true,
             show_drive_bar: true,
