@@ -591,6 +591,13 @@ fn open_md_link(app: &Rc<AppCtx>, ctx: &mut EventCtx, id: &str) {
         return;
     }
     if is_external_url(url) {
+        // 只放行网页与邮件。文档可能来路不明（下载的压缩包里的 README），而系统的协议
+        // 处理器什么都接：`file:` 能指向可执行文件，`ms-*:` / `search-ms:` 之类会拉起
+        // 各种程序——点一下链接不该等于运行一个文档作者指定的东西。
+        if !is_web_url(url) {
+            ctx.toast_err(format!("不打开这种链接：{url}"));
+            return;
+        }
         if let Err(e) = windfm_shell::open_default(Path::new(url)) {
             ctx.toast_err(e);
         }
@@ -620,6 +627,14 @@ fn is_external_url(url: &str) -> bool {
         }
         None => false,
     }
+}
+
+/// 可以交给系统浏览器 / 邮件程序的地址：只认 http、https、mailto。
+fn is_web_url(url: &str) -> bool {
+    let lower = url.trim_start().to_ascii_lowercase();
+    ["http://", "https://", "mailto:"]
+        .iter()
+        .any(|p| lower.starts_with(p))
 }
 
 /// 文档里的相对链接 → 预览要打开的路径。去掉 `#锚点` 与 `?参数`，`%20` 这类转义还原。
@@ -882,6 +897,17 @@ mod browse_tests {
         assert!(is_external_url("mailto:a@b.c"));
         assert!(!is_external_url(r"C:\x\y.md"), "盘符不是协议");
         assert!(!is_external_url("docs/a.md"));
+        // 带协议头的只放行网页与邮件，其余（可能拉起任意程序）一律不交给系统
+        assert!(is_web_url("https://example.com") && is_web_url("HTTP://x.y"));
+        assert!(is_web_url("mailto:a@b.c"));
+        for bad in [
+            "file:///C:/Windows/System32/calc.exe",
+            "search-ms:query=x",
+            "ms-settings:privacy",
+            "javascript:alert(1)",
+        ] {
+            assert!(is_external_url(bad) && !is_web_url(bad), "{bad}");
+        }
         let doc = Path::new(r"C:\proj\README.md");
         assert_eq!(
             resolve_relative(doc, "docs/DESIGN.md#roadmap"),
