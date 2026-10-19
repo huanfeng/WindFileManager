@@ -3,6 +3,7 @@
 //! WindFM —— 基于 windui 的双栏文件管理器。
 
 mod app;
+mod audio_view;
 mod chrome;
 mod commands;
 mod form;

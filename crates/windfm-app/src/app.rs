@@ -1288,6 +1288,8 @@ pub struct AppCtx {
     /// Markdown 预览看的是源码而不是排版结果。跨文件保持：习惯看源码的人不想每换一个
     /// 文件都再点一次。
     pub preview_md_source: Cell<bool>,
+    /// 预览里正在放（或暂停着）的音频。换掉预览、关掉预览即停（见 `audio_view`）。
+    pub audio: RefCell<Option<crate::audio_view::AudioSession>>,
     pub preview_worker: crate::preview::PreviewWorker,
     /// 面板内拖放进行中的状态。
     pub drag: RefCell<Option<DragState>>,
@@ -1494,6 +1496,7 @@ impl AppCtx {
             preview_at: RefCell::new(None),
             preview_browse: RefCell::new(None),
             preview_md_source: Cell::new(false),
+            audio: RefCell::new(None),
             preview_worker,
             drag: RefCell::new(None),
             tab_rects: Default::default(),

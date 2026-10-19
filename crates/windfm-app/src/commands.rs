@@ -875,23 +875,12 @@ fn archive_writable(archive: &Path) -> bool {
 /// 要交给外部程序打开的路径：本地文件原样返回；压缩包内的文件先解到
 /// `%TEMP%/windfm/<包名>/<包内路径>`。失败时已提示，返回 `None`。
 fn materialize(app: &Rc<AppCtx>, ctx: &mut EventCtx, path: &Path) -> Option<PathBuf> {
-    // 不在压缩包里的就是磁盘上的普通文件，原样交出去。（此前这里对 split_archive_path
-    // 用 `?`，普通文件反而被当成失败——所有 Enter / 双击 / F3 / F4 打开都断在这。）
-    let Some(out) = temp_extract_target(path) else {
-        return Some(path.to_path_buf());
-    };
-    let r: std::io::Result<()> = (|| {
-        if let Some(p) = out.parent() {
-            std::fs::create_dir_all(p)?;
-        }
-        let mut r = app.vfs.open_read(path)?;
-        let mut w = std::fs::File::create(&out)?;
-        std::io::copy(&mut r, &mut w)?;
-        Ok(())
-    })();
-    match r {
-        Ok(()) => {
-            ctx.toast("已解压到临时目录打开；改动不会写回压缩包");
+    let in_archive = temp_extract_target(path).is_some();
+    match extract_for_open(app, path) {
+        Ok(out) => {
+            if in_archive {
+                ctx.toast("已解压到临时目录打开；改动不会写回压缩包");
+            }
             Some(out)
         }
         Err(e) => {
@@ -899,6 +888,23 @@ fn materialize(app: &Rc<AppCtx>, ctx: &mut EventCtx, path: &Path) -> Option<Path
             None
         }
     }
+}
+
+/// 给要真实文件的地方（外部程序、系统播放器）一个磁盘路径：压缩包里的先解到临时目录，
+/// 其余原样返回。不弹提示，由调用方决定怎么告诉用户。
+pub(crate) fn extract_for_open(app: &Rc<AppCtx>, path: &Path) -> std::io::Result<PathBuf> {
+    // 不在压缩包里的就是磁盘上的普通文件，原样交出去。（此前这里对 split_archive_path
+    // 用 `?`，普通文件反而被当成失败——所有 Enter / 双击 / F3 / F4 打开都断在这。）
+    let Some(out) = temp_extract_target(path) else {
+        return Ok(path.to_path_buf());
+    };
+    if let Some(p) = out.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    let mut r = app.vfs.open_read(path)?;
+    let mut w = std::fs::File::create(&out)?;
+    std::io::copy(&mut r, &mut w)?;
+    Ok(out)
 }
 
 /// 压缩包内的文件要解到临时目录的哪里：`%TEMP%/windfm/<包名>/<包内路径>`。

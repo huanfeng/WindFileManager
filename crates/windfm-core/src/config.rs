@@ -167,6 +167,9 @@ pub struct Config {
     /// 给要安装它的人）。仍是压缩包：解包、预览、复制进出不变，「进入压缩包」
     /// （Ctrl+PageDown）可随时展开。
     pub archive_open_external_exts: Vec<String>,
+    /// 快速预览里播放音频用哪个后端。`system`：系统解码（Windows 上是 Media Foundation，
+    /// 系统有解码器的格式都能放）。以后加了内置解码再多一个选项；写错的名字按 `system` 算。
+    pub audio_backend: String,
     /// 顶部工具栏。
     pub show_toolbar: bool,
     /// 工具栏按钮显示文字（只对 `show_label` 的项起作用）。窗口窄、或只认图标的熟手
@@ -292,6 +295,7 @@ impl Default for Config {
             unpack_separate_subdirs: true,
             archive_exts: DEFAULT_ARCHIVE_EXTS.iter().map(|s| s.to_string()).collect(),
             archive_open_external_exts: Vec::new(),
+            audio_backend: "system".into(),
             show_toolbar: true,
             toolbar_labels: true,
             show_drive_bar: true,

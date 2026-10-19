@@ -141,6 +141,7 @@ pub fn browse_reset(app: &Rc<AppCtx>) {
 pub fn refresh(app: &Rc<AppCtx>) {
     if !app.quick_view.get() {
         LAST.with(|l| *l.borrow_mut() = None);
+        crate::audio_view::stop(app);
         app.preview.set(vec![Preview::Empty]);
         return;
     }
@@ -259,6 +260,13 @@ pub fn deliver(app: &Rc<AppCtx>, p: Preview) {
     // 换成了文件预览就交还活动栏，免得按键无处可去
     if app.focus_pane.get() == Some(PREVIEW_PANE) && !matches!(p, Preview::Dir { .. }) {
         app.focus_pane.set(Some(app.active.get()));
+    }
+    // 换成了别的东西就停掉正在放的音频：声音不该比它的预览活得更久
+    let at = app.preview_at.borrow().clone();
+    let keep = matches!(p, Preview::Data(PreviewData::Audio { .. }))
+        && crate::audio_view::playing_path(app).as_deref() == at.as_deref();
+    if !keep {
+        crate::audio_view::stop(app);
     }
     app.preview.set(vec![p]);
 }
@@ -775,6 +783,21 @@ fn build_data(app: &Rc<AppCtx>, d: PreviewData) -> Element {
                 markdown_view(app, &source)
             };
             shell_with(app, title, Some(md_toggle(app)), info_line(info), body)
+        }
+        PreviewData::Audio {
+            title,
+            info,
+            fields,
+            cover,
+            duration,
+        } => {
+            let path = app.preview_at.borrow().clone().unwrap_or_default();
+            shell(
+                app,
+                title,
+                info_line(info),
+                crate::audio_view::build(app, path, fields, cover, duration),
+            )
         }
         PreviewData::Image {
             title,

@@ -1,0 +1,19 @@
+[package]
+name = "windfm-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WindFM 音频播放：后端可换（系统解码 / 将来的内置解码）。不依赖 GUI。"
+
+[dependencies]
+log = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    # IMFMediaEngine：系统的媒体引擎，解码器用系统自带的那一套。
+    "Win32_Media_MediaFoundation",
+] }
+# #[implement] 宏展开时按 crate 名引用 windows_core，得是直接依赖（与 windui 同一版本）。
+windows-core = "0.62"

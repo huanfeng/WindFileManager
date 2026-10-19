@@ -25,12 +25,14 @@ use std::path::{Path, PathBuf};
 
 use windfm_core::Entry;
 
+pub mod audio;
 pub mod hex;
 pub mod image_meta;
 pub mod listing;
 pub mod markdown;
 pub mod text;
 
+pub use audio::AudioProvider;
 pub use hex::HexProvider;
 pub use image_meta::ImageProvider;
 pub use listing::{ArchiveProvider, DirProvider};
@@ -74,6 +76,16 @@ pub enum PreviewData {
         source: String,
         truncated: bool,
     },
+    /// 音频：信息行 + 标签字段 + 封面。能不能播放由 UI 侧按路径定。
+    Audio {
+        title: String,
+        /// 格式 · 时长 · 码率 · 采样率 · 声道 · 大小
+        info: String,
+        /// 标签：(名称, 值)，只含有值的。
+        fields: Vec<(String, String)>,
+        cover: Option<ImageBytes>,
+        duration: Option<std::time::Duration>,
+    },
     /// 什么都预览不了时的说明（读不出来、太大、格式不认识）。
     Info { title: String, lines: Vec<String> },
 }
@@ -86,6 +98,7 @@ impl PreviewData {
             | PreviewData::Hex { title, .. }
             | PreviewData::Listing { title, .. }
             | PreviewData::Markdown { title, .. }
+            | PreviewData::Audio { title, .. }
             | PreviewData::Info { title, .. } => title,
         }
     }
@@ -189,6 +202,7 @@ impl Registry {
             .with(Box::new(DirProvider))
             .with(Box::new(ArchiveProvider))
             .with(Box::new(ImageProvider))
+            .with(Box::new(AudioProvider))
             .with(Box::new(MarkdownProvider))
             .with(Box::new(TextProvider))
             .with(Box::new(HexProvider))
@@ -309,7 +323,7 @@ mod tests {
         // 顺序即优先级，改动它会改变"同一个文件被谁接走"，所以钉死在测试里
         assert_eq!(
             Registry::builtin().ids(),
-            ["dir", "archive", "image", "markdown", "text", "hex"]
+            ["dir", "archive", "image", "audio", "markdown", "text", "hex"]
         );
     }
 

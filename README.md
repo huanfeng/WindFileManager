@@ -161,6 +161,18 @@ archive_open_external_exts = ["apk"]
 
 被交给系统的压缩包仍可用 Ctrl+PageDown 或右键「进入压缩包」展开。
 
+### 快速预览
+
+Ctrl+Q 把另一栏地址栏以下的部分换成光标项的预览（在那一栏切标签即关闭）。目录与压缩包
+是完整的文件列表（可进二级、排序、拖出、F5 复制到活动栏）；文本可选中复制；Markdown
+显示排版效果（可切源码）；音频显示时长、码率、标签与封面并可播放。
+
+```toml
+# 音频播放用哪个后端。system = 系统解码（Windows 上是 Media Foundation，系统有解码器
+# 的格式都能放：mp3 / aac / m4a / flac / wav / wma…）。以后加内置解码再多一个选项。
+audio_backend = "system"
+```
+
 ### 外部工具与工具栏
 
 ```toml
@@ -229,8 +241,9 @@ crates/
 ├── windfm-core     领域模型：条目、排序、选择、命令、键位表、配置（不依赖 GUI，可单测）
 ├── windfm-vfs      Vfs trait + 本地文件系统 + 压缩包 + 目录遍历
 ├── windfm-ops      操作引擎：后台队列、进度、冲突询问、取消
-├── windfm-preview  预览内容解析：文本、Markdown、图片、十六进制、目录 / 压缩包清单
+├── windfm-preview  预览内容解析：文本、Markdown、音频信息、图片、十六进制、目录 / 压缩包清单
 ├── windfm-md       轻量 Markdown 渲染：Markdown → windui 富文本块（只依赖 windui）
+├── windfm-audio    音频播放：可换后端（目前是系统解码 Media Foundation），不依赖 GUI
 ├── windfm-size     目录容量：Everything IPC 借力、并行遍历、缓存
 ├── windfm-shell    平台集成：驱动器、外部打开、系统图标、系统右键菜单
 ├── windfm-update   检查更新：版本比较、安装渠道识别、读 bucket 上的最新版（不依赖 GUI）
