@@ -48,6 +48,7 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
     let other = AppCtx::other(pane);
     match cmd {
         Command::Enter => activate(app, ctx, pane),
+        Command::EnterArchive => enter_archive(app, ctx, pane),
         Command::Up => go_up(app, pane),
         Command::Back | Command::Forward => {
             // 历史里每一站带着离开时的光标名，回去时放回原处
@@ -760,6 +761,22 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
     app.update_status(pane);
     ctx.mark_dirty_all();
     true
+}
+
+/// 「进入压缩包」：光标处是压缩包就当目录进，即便它平时交给系统打开（如 apk）。
+fn enter_archive(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize) {
+    let p = app.pane(pane).borrow();
+    let target = p.cursor_entry().and_then(|e| {
+        (!e.is_dir_like() && windfm_vfs::is_archive_name(&e.name)).then(|| p.path.join(&e.name))
+    });
+    drop(p);
+    match target {
+        Some(t) if windfm_vfs::split_archive_path(&t).is_some_and(|(_, rel)| !rel.is_empty()) => {
+            ctx.toast("包中包暂不支持进入");
+        }
+        Some(t) => app.navigate(pane, t, None, true),
+        None => ctx.toast("光标处不是压缩包"),
+    }
 }
 
 /// Enter / 双击：目录进入，`..` 上级，文件用默认程序打开。
@@ -2146,6 +2163,7 @@ pub fn context_menu_items(app: &Rc<AppCtx>, pane: usize) -> Vec<MenuItem> {
     };
     vec![
         item(Command::Enter, true),
+        item(Command::EnterArchive, cursor_is_archive),
         item(Command::View, cursor_is_file),
         item(Command::Edit, cursor_is_file),
         MenuItem::separator(),

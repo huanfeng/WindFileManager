@@ -115,6 +115,7 @@ impl Keymap {
         let mut km = Keymap::empty();
         let common: &[(&str, Command)] = &[
             ("Enter", Command::Enter),
+            ("Ctrl+PageDown", Command::EnterArchive),
             ("Backspace", Command::Up),
             ("Alt+Left", Command::Back),
             ("Alt+Right", Command::Forward),

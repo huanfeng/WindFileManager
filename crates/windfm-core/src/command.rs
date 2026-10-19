@@ -39,6 +39,7 @@ macro_rules! commands {
 commands! {
     // ---- 导航 ----
     Enter = "enter", "进入 / 打开", tc = "cm_Return";
+    EnterArchive = "enter_archive", "进入压缩包";
     Back = "back", "后退", tc = "cm_GoBack";
     Forward = "forward", "前进", tc = "cm_GoForward";
     Up = "up", "上级目录", tc = "cm_GotoParent";
