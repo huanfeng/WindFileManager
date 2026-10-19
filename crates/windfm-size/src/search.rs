@@ -75,6 +75,39 @@ impl Scope {
     }
 }
 
+/// 按属性筛：每一项 `None` = 不限，`Some(true)` = 必须有，`Some(false)` = 必须没有。
+/// 只筛结果，不影响往哪些目录里走（那是 [`Query::include_hidden`] 的事）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AttrFilter {
+    pub readonly: Option<bool>,
+    pub hidden: Option<bool>,
+    pub system: Option<bool>,
+    pub archive: Option<bool>,
+}
+
+impl AttrFilter {
+    fn is_any(&self) -> bool {
+        *self != AttrFilter::default()
+    }
+
+    fn accepts(&self, bits: u32) -> bool {
+        [
+            (self.readonly, ATTR_READONLY),
+            (self.hidden, ATTR_HIDDEN),
+            (self.system, ATTR_SYSTEM),
+            (self.archive, ATTR_ARCHIVE),
+        ]
+        .iter()
+        .all(|(want, bit)| want.is_none_or(|w| w == (bits & bit != 0)))
+    }
+}
+
+/// 属性位，取 Windows 的值；别的平台由 [`attr_bits`] 折算。
+const ATTR_READONLY: u32 = 0x1;
+const ATTR_HIDDEN: u32 = 0x2;
+const ATTR_SYSTEM: u32 = 0x4;
+const ATTR_ARCHIVE: u32 = 0x20;
+
 /// 用哪条路搜。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -95,8 +128,10 @@ pub struct Query {
     /// 文件大小下限 / 上限（字节，含端点）。目录没有大小，设了任一界限就不列目录。
     pub size_min: Option<u64>,
     pub size_max: Option<u64>,
-    /// 修改时间不早于此刻。
+    /// 修改时间不早于 / 不晚于此刻（含端点）。
     pub modified_after: Option<SystemTime>,
+    pub modified_before: Option<SystemTime>,
+    pub attrs: AttrFilter,
     /// 名字等于其中之一（不分大小写，可带通配符）的项不列、也不往下走。
     pub excludes: Vec<String>,
     /// 最多往下几层：1 = 只看范围目录本身的直接子项。`None` = 不限。
@@ -116,6 +151,8 @@ impl Default for Query {
             size_min: None,
             size_max: None,
             modified_after: None,
+            modified_before: None,
+            attrs: AttrFilter::default(),
             excludes: Vec::new(),
             max_depth: None,
             max_hits: 2000,
@@ -363,8 +400,14 @@ fn compile_excludes(q: &Query) -> Vec<Vec<char>> {
         .collect()
 }
 
-/// 除名字之外的条件（类型、大小、时间）。
-fn attrs_match(q: &Query, is_dir: bool, size: u64, modified: Option<SystemTime>) -> bool {
+/// 除名字之外的条件（类型、大小、时间、属性）。`bits` 见 [`attr_bits`]。
+fn attrs_match(
+    q: &Query,
+    is_dir: bool,
+    size: u64,
+    modified: Option<SystemTime>,
+    bits: u32,
+) -> bool {
     match q.kind {
         KindFilter::Files if is_dir => return false,
         KindFilter::Dirs if !is_dir => return false,
@@ -378,34 +421,51 @@ fn attrs_match(q: &Query, is_dir: bool, size: u64, modified: Option<SystemTime>)
             return false;
         }
     }
-    if let Some(after) = q.modified_after {
-        if modified.is_none_or(|m| m < after) {
+    if q.modified_after.is_some() || q.modified_before.is_some() {
+        let Some(m) = modified else {
+            return false;
+        };
+        if q.modified_after.is_some_and(|a| m < a) || q.modified_before.is_some_and(|b| m > b) {
             return false;
         }
     }
-    true
+    q.attrs.accepts(bits)
 }
 
-/// 隐藏 / 系统项。
-fn is_hidden(name: &str, meta: &std::fs::Metadata) -> bool {
+/// 属性位（Windows 的取值）。非 Windows 上：以 `.` 开头算隐藏，没有写权限算只读。
+fn attr_bits(name: &str, meta: &std::fs::Metadata) -> u32 {
     #[cfg(windows)]
     {
         let _ = name;
         use std::os::windows::fs::MetadataExt;
-        const HIDDEN: u32 = 0x2;
-        const SYSTEM: u32 = 0x4;
-        meta.file_attributes() & (HIDDEN | SYSTEM) != 0
+        meta.file_attributes()
     }
     #[cfg(not(windows))]
     {
-        let _ = meta;
-        name.starts_with('.')
+        let mut b = 0;
+        if name.starts_with('.') {
+            b |= ATTR_HIDDEN;
+        }
+        if meta.permissions().readonly() {
+            b |= ATTR_READONLY;
+        }
+        b
     }
 }
 
-/// 名字条件之外，是否还要逐项读元数据（大小 / 时间 / 隐藏）。
+/// 隐藏 / 系统项。
+fn is_hidden(name: &str, meta: &std::fs::Metadata) -> bool {
+    attr_bits(name, meta) & (ATTR_HIDDEN | ATTR_SYSTEM) != 0
+}
+
+/// 名字条件之外，是否还要逐项读元数据（大小 / 时间 / 属性）。
 fn needs_meta(q: &Query) -> bool {
-    q.size_min.is_some() || q.size_max.is_some() || q.modified_after.is_some() || !q.include_hidden
+    q.size_min.is_some()
+        || q.size_max.is_some()
+        || q.modified_after.is_some()
+        || q.modified_before.is_some()
+        || q.attrs.is_any()
+        || !q.include_hidden
 }
 
 /// 搜。全盘（[`Scope::All`]）只有 Everything 能做。`source` 由调用方定（它知道范围是不是
@@ -498,7 +558,7 @@ fn check_one(path: &Path, q: &Query, m: &Matcher, excludes: &[Vec<char>]) -> Opt
     }
     let size = if is_dir { 0 } else { md.len() };
     let modified = md.modified().ok();
-    attrs_match(q, is_dir, size, modified).then(|| Hit {
+    attrs_match(q, is_dir, size, modified, attr_bits(&name, &md)).then(|| Hit {
         path: path.to_path_buf(),
         is_dir,
         size,
@@ -577,7 +637,8 @@ fn walk(
                 meta.as_ref().map_or(0, |md| md.len())
             };
             let modified = meta.as_ref().and_then(|md| md.modified().ok());
-            if !attrs_match(q, is_dir, size, modified) {
+            let bits = meta.as_ref().map_or(0, |md| attr_bits(&name, md));
+            if !attrs_match(q, is_dir, size, modified, bits) {
                 continue;
             }
             batch.push(Hit {
@@ -633,15 +694,12 @@ fn everything_search(scope: Option<&[PathBuf]>, q: &Query, m: &Matcher) -> Optio
     }
     let search = everything_query(scope, q);
     // 名字以外的条件在这边筛，会筛掉一部分：多要一些，免得筛完不够数却报"完整"
-    let want = if needs_meta(q)
-        || !q.excludes.is_empty()
-        || m.has_excludes()
-        || q.max_depth.is_some()
-    {
-        (q.max_hits.saturating_mul(4)).min(50_000)
-    } else {
-        q.max_hits
-    } as u32;
+    let want =
+        if needs_meta(q) || !q.excludes.is_empty() || m.has_excludes() || q.max_depth.is_some() {
+            (q.max_hits.saturating_mul(4)).min(50_000)
+        } else {
+            q.max_hits
+        } as u32;
     let raw = crate::everything::search_raw(&search, want, EVERYTHING_TIMEOUT)?;
     let excludes = compile_excludes(q);
     let mut out = Vec::new();
@@ -687,7 +745,8 @@ fn everything_search(scope: Option<&[PathBuf]>, q: &Query, m: &Matcher) -> Optio
             continue;
         }
         let modified = meta.as_ref().and_then(|md| md.modified().ok());
-        if !attrs_match(q, h.is_dir, h.size, modified) {
+        let bits = meta.as_ref().map_or(0, |md| attr_bits(&name, md));
+        if !attrs_match(q, h.is_dir, h.size, modified, bits) {
             continue;
         }
         out.push(Hit {
@@ -713,7 +772,10 @@ fn everything_query(scope: Option<&[PathBuf]>, q: &Query) -> String {
     match scope {
         Some([d]) => parts.push(crate::everything::dir_term(d)),
         Some(dirs) if !dirs.is_empty() => {
-            let terms: Vec<String> = dirs.iter().map(|d| crate::everything::dir_term(d)).collect();
+            let terms: Vec<String> = dirs
+                .iter()
+                .map(|d| crate::everything::dir_term(d))
+                .collect();
             parts.push(format!("<{}>", terms.join("|")));
         }
         _ => {}
@@ -892,7 +954,10 @@ mod tests {
             d.join("sub").join("report-old.md"),
         ];
         want.sort();
-        assert_eq!(got, want, "sub/deep 落在 sub 下，只搜一遍；不存在的文件跳过");
+        assert_eq!(
+            got, want,
+            "sub/deep 落在 sub 下，只搜一遍；不存在的文件跳过"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -934,6 +999,51 @@ mod tests {
             ..q("")
         };
         assert_eq!(names(&d, &big).0, vec!["report-old.md"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn 时间区间与属性() {
+        let d = tmp("attrs");
+        let now = SystemTime::now();
+        let hour = Duration::from_secs(3600);
+        let recent = Query {
+            modified_after: Some(now - hour),
+            modified_before: Some(now + hour),
+            kind: KindFilter::Files,
+            ..q("")
+        };
+        assert_eq!(names(&d, &recent).0.len(), 4, "刚建的四个文件都在区间里");
+        let past = Query {
+            modified_before: Some(now - hour),
+            ..q("")
+        };
+        assert!(names(&d, &past).0.is_empty(), "一小时前之前：没有");
+
+        let f = d.join("sub/report-old.md");
+        let mut perm = std::fs::metadata(&f).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(&f, perm.clone()).unwrap();
+        let ro = Query {
+            attrs: AttrFilter {
+                readonly: Some(true),
+                ..Default::default()
+            },
+            ..q("")
+        };
+        assert_eq!(names(&d, &ro).0, vec!["report-old.md"]);
+        let not_ro = Query {
+            attrs: AttrFilter {
+                readonly: Some(false),
+                ..Default::default()
+            },
+            kind: KindFilter::Files,
+            ..q("")
+        };
+        assert_eq!(names(&d, &not_ro).0.len(), 3);
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        std::fs::set_permissions(&f, perm).unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1049,7 +1159,10 @@ mod tests {
                 ..q("*.rs main | *.bak")
             },
         );
-        assert_eq!(s, "case: file: <\"*.rs\"|\"main\">", "多个掩码取或，排除不送");
+        assert_eq!(
+            s, "case: file: <\"*.rs\"|\"main\">",
+            "多个掩码取或，排除不送"
+        );
         let s = everything_query(None, &q("x*y"));
         assert_eq!(s, "\"x*y\"");
     }

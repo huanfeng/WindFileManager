@@ -28,7 +28,7 @@ use windui::style::Style;
 use windui::text::{TextEngine, TextStyle};
 
 use windfm_core::format::human_size;
-use windfm_size::search::{Event, Hit, KindFilter, MatchMode, Query, Scope, Source};
+use windfm_size::search::{AttrFilter, Event, Hit, KindFilter, MatchMode, Query, Scope, Source};
 
 use crate::app::{AppCtx, UiMsg};
 
@@ -38,14 +38,19 @@ const MAX_HITS: usize = 5000;
 /// 引擎选项（与分段控件的顺序一致）。
 const ENGINES: [&str; 3] = ["自动", "Everything", "遍历"];
 const KINDS: [&str; 3] = ["全部", "文件", "目录"];
-/// 修改时间：不限 / 最近 N 天。
-const AGES: [(&str, u64); 5] = [
-    ("不限", 0),
-    ("1 天", 1),
-    ("7 天", 7),
-    ("30 天", 30),
-    ("1 年", 365),
+/// 修改时间怎么限：下标即 [`SearchState::time_mode`]。
+const TIME_MODES: [&str; 3] = ["不限", "不早于", "区间"];
+/// 「不早于 N 个……之前」的单位与秒数（月按 30 天、年按 365 天）。
+const TIME_UNITS: [(&str, u64); 6] = [
+    ("分钟", 60),
+    ("小时", 3600),
+    ("天", 86400),
+    ("周", 7 * 86400),
+    ("月", 30 * 86400),
+    ("年", 365 * 86400),
 ];
+/// 属性筛选的三态：下标 0 不限 / 1 是 / 2 否。
+const TRI: [&str; 3] = ["不限", "是", "否"];
 const DEFAULT_EXCLUDES: &str = ".git, node_modules, $RECYCLE.BIN, System Volume Information";
 /// 搜索词历史留几条。
 const HISTORY_MAX: usize = 20;
@@ -65,7 +70,16 @@ pub struct SearchState {
     pub hidden: Signal<bool>,
     pub size_min: Signal<String>,
     pub size_max: Signal<String>,
-    pub age: Signal<usize>,
+    /// 修改时间：[`TIME_MODES`] 的下标。
+    pub time_mode: Signal<usize>,
+    /// 「不早于」的数量与单位（[`TIME_UNITS`] 的下标）。
+    pub time_n: Signal<String>,
+    pub time_unit: Signal<usize>,
+    /// 日期区间的两端，`YYYY-MM-DD`；空 = 那一端不限。
+    pub date_from: Signal<String>,
+    pub date_to: Signal<String>,
+    /// 属性筛选：只读、隐藏、系统、存档，各是 [`TRI`] 的下标。
+    pub attrs: [Signal<usize>; 4],
     pub excludes: Signal<String>,
     /// 最大深度；0 = 不限。
     pub depth: Signal<f64>,
@@ -103,7 +117,12 @@ impl SearchState {
             hidden: signal(true),
             size_min: signal(String::new()),
             size_max: signal(String::new()),
-            age: signal(0),
+            time_mode: signal(0),
+            time_n: signal("7".to_string()),
+            time_unit: signal(2),
+            date_from: signal(String::new()),
+            date_to: signal(String::new()),
+            attrs: [signal(0), signal(0), signal(0), signal(0)],
             excludes: signal(DEFAULT_EXCLUDES.to_string()),
             depth: signal(0.0),
             show_opts: signal(false),
@@ -142,23 +161,28 @@ impl SearchState {
 
     /// 表单此刻的全部条件拼成一个键（范围按活动栏路径算，由调用方带进来）。
     fn form_key(&self, scope: &Path) -> String {
-        format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
-            self.query.get().trim(),
-            self.location.get().trim(),
-            self.only_marked.get(),
-            self.engine.get(),
-            self.regex.get(),
-            self.case.get(),
-            self.kind.get(),
-            self.hidden.get(),
+        [
+            self.query.get().trim().to_string(),
+            self.location.get().trim().to_string(),
+            self.only_marked.get().to_string(),
+            self.engine.get().to_string(),
+            self.regex.get().to_string(),
+            self.case.get().to_string(),
+            self.kind.get().to_string(),
+            self.hidden.get().to_string(),
             self.size_min.get(),
             self.size_max.get(),
-            self.age.get(),
+            self.time_mode.get().to_string(),
+            self.time_n.get(),
+            self.time_unit.get().to_string(),
+            self.date_from.get(),
+            self.date_to.get(),
+            format!("{:?}", self.attrs.map(|a| a.get())),
             self.excludes.get(),
-            self.depth.get(),
-            scope.display(),
-        )
+            self.depth.get().to_string(),
+            scope.display().to_string(),
+        ]
+        .join("|")
     }
 
     /// 停掉正在跑的搜索（没有就什么也不做）。
@@ -262,6 +286,73 @@ fn parse_size(s: &str) -> Result<Option<u64>, String> {
     Ok(Some((v * mul as f64) as u64))
 }
 
+/// 解析日期 `2026-01-31`（也认 `/` 和 `.` 分隔）。`end` 为真取当天最后一刻，否则取零点，
+/// 都按本地时区。空 = 不限。
+fn parse_date(s: &str, end: bool) -> Result<Option<SystemTime>, String> {
+    use chrono::{Local, NaiveDate, NaiveTime, TimeZone};
+    let t = s.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    let d = ["%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d"]
+        .iter()
+        .find_map(|f| NaiveDate::parse_from_str(t, f).ok())
+        .ok_or_else(|| format!("日期写成 2026-01-31 这样：「{t}」看不懂"))?;
+    let time = if end {
+        NaiveTime::from_hms_milli_opt(23, 59, 59, 999)
+    } else {
+        NaiveTime::from_hms_opt(0, 0, 0)
+    }
+    .expect("合法的时刻");
+    let local = Local
+        .from_local_datetime(&d.and_time(time))
+        .earliest()
+        .ok_or_else(|| format!("本地时间里没有「{t}」这一刻"))?;
+    Ok(Some(local.into()))
+}
+
+/// 修改时间的上下界。
+fn time_bounds(st: &SearchState) -> Result<(Option<SystemTime>, Option<SystemTime>), String> {
+    match st.time_mode.get() {
+        1 => {
+            let n: u64 = st
+                .time_n
+                .get()
+                .trim()
+                .parse()
+                .map_err(|_| "「不早于」要填一个整数".to_string())?;
+            let unit = TIME_UNITS.get(st.time_unit.get()).map_or(86400, |u| u.1);
+            let ago = Duration::from_secs(n.saturating_mul(unit));
+            Ok((SystemTime::now().checked_sub(ago), None))
+        }
+        2 => {
+            let from = parse_date(&st.date_from.get(), false)?;
+            let to = parse_date(&st.date_to.get(), true)?;
+            if let (Some(a), Some(b)) = (from, to) {
+                if a > b {
+                    return Err("起始日期比结束日期还晚".into());
+                }
+            }
+            Ok((from, to))
+        }
+        _ => Ok((None, None)),
+    }
+}
+
+fn attr_filter(st: &SearchState) -> AttrFilter {
+    let tri = |i: usize| match st.attrs[i].get() {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    };
+    AttrFilter {
+        readonly: tri(0),
+        hidden: tri(1),
+        system: tri(2),
+        archive: tri(3),
+    }
+}
+
 /// 由表单拼出查询条件。
 fn build_query(st: &SearchState) -> Result<Query, String> {
     let size_min = parse_size(&st.size_min.get())?;
@@ -271,9 +362,7 @@ fn build_query(st: &SearchState) -> Result<Query, String> {
             return Err("大小下限比上限还大".into());
         }
     }
-    let days = AGES.get(st.age.get()).map_or(0, |a| a.1);
-    let modified_after =
-        (days > 0).then(|| SystemTime::now() - Duration::from_secs(days * 24 * 3600));
+    let (modified_after, modified_before) = time_bounds(st)?;
     let depth = st.depth.get().round() as u32;
     Ok(Query {
         pattern: st.query.get().trim().to_string(),
@@ -292,6 +381,8 @@ fn build_query(st: &SearchState) -> Result<Query, String> {
         size_min,
         size_max,
         modified_after,
+        modified_before,
+        attrs: attr_filter(st),
         excludes: st
             .excludes
             .get()
@@ -363,9 +454,7 @@ fn pick_source(app: &AppCtx, scope: &Scope) -> Source {
             let allowed = app.config.borrow().size_everything;
             let remote = match scope {
                 Scope::All => false,
-                Scope::Paths { dirs, files } => {
-                    dirs.iter().chain(files).any(|d| is_remote(app, d))
-                }
+                Scope::Paths { dirs, files } => dirs.iter().chain(files).any(|d| is_remote(app, d)),
             };
             if allowed && !remote {
                 Source::Everything
@@ -391,9 +480,11 @@ pub fn start(app: &Rc<AppCtx>) {
         && q.size_min.is_none()
         && q.size_max.is_none()
         && q.modified_after.is_none()
+        && q.modified_before.is_none()
+        && q.attrs == AttrFilter::default()
     {
         st.status
-            .set("输入文件名的一部分；也可以只按大小或修改时间找".into());
+            .set("输入文件名的一部分；也可以只按大小、修改时间或属性找".into());
         return;
     }
     let here = app.pane(app.active_pane()).borrow().path.clone();
@@ -549,46 +640,49 @@ fn content(app: Rc<AppCtx>) -> Element {
 
     let app_enter = app.clone();
     let app_key = app.clone();
-    let input = Element::text_input(query, r"名字的一部分或掩码：*.txt *.md   | 之后排除：*.bak temp\")
-        .width_match()
-        .autofocus()
-        .on_submit(move |ctx| {
-            // 条件没变、已有结果时 Enter = 定位选中项；否则重新搜
-            let st = &app_enter.search;
-            let here = app_enter
-                .pane(app_enter.active_pane())
-                .borrow()
-                .path
-                .clone();
-            let same = *st.last_key.borrow() == st.form_key(&here);
-            match selected_row(&app_enter) {
-                Some(row) if same && !st.running.get() => go_to(&app_enter, &row),
-                _ => start(&app_enter),
+    let input = Element::text_input(
+        query,
+        r"名字的一部分或掩码：*.txt *.md   | 之后排除：*.bak temp\",
+    )
+    .width_match()
+    .autofocus()
+    .on_submit(move |ctx| {
+        // 条件没变、已有结果时 Enter = 定位选中项；否则重新搜
+        let st = &app_enter.search;
+        let here = app_enter
+            .pane(app_enter.active_pane())
+            .borrow()
+            .path
+            .clone();
+        let same = *st.last_key.borrow() == st.form_key(&here);
+        match selected_row(&app_enter) {
+            Some(row) if same && !st.running.get() => go_to(&app_enter, &row),
+            _ => start(&app_enter),
+        }
+        ctx.mark_layout_dirty();
+        ctx.mark_dirty_all();
+    })
+    .on_nav_key(move |ctx, ev| {
+        let st = &app_key.search;
+        let n = st.rows.with(|v| v.len());
+        match ev.key {
+            Key::Down if n > 0 => {
+                st.sel.set((st.sel.get() + 1).min(n - 1));
+                ctx.mark_dirty_all();
+                true
             }
-            ctx.mark_layout_dirty();
-            ctx.mark_dirty_all();
-        })
-        .on_nav_key(move |ctx, ev| {
-            let st = &app_key.search;
-            let n = st.rows.with(|v| v.len());
-            match ev.key {
-                Key::Down if n > 0 => {
-                    st.sel.set((st.sel.get() + 1).min(n - 1));
-                    ctx.mark_dirty_all();
-                    true
-                }
-                Key::Up => {
-                    st.sel.set(st.sel.get().saturating_sub(1));
-                    ctx.mark_dirty_all();
-                    true
-                }
-                Key::Escape if st.running.get() => {
-                    st.stop();
-                    true
-                }
-                _ => false,
+            Key::Up => {
+                st.sel.set(st.sel.get().saturating_sub(1));
+                ctx.mark_dirty_all();
+                true
             }
-        });
+            Key::Escape if st.running.get() => {
+                st.stop();
+                true
+            }
+            _ => false,
+        }
+    });
     let app_go = app.clone();
     let app_stop = app.clone();
     // 搜索 / 停止共用一个位置：跑着时显示停止
@@ -921,12 +1015,53 @@ fn options(st: &SearchState) -> Element {
             .fg_role(Role::TextMuted),
         );
     let size_row = line(cell("大小", size), cell("最大深度", depth_ctl));
+    let mode = st.time_mode;
+    let time_ctl = Element::row()
+        .spacing(6)
+        .cross(Align::Center)
+        .child(Element::dropdown(TIME_MODES.to_vec(), mode).width(96))
+        .child(
+            Element::row()
+                .spacing(6)
+                .cross(Align::Center)
+                .child(Element::text_input(st.time_n, "7").width(48).height(26))
+                .child(
+                    Element::dropdown(
+                        TIME_UNITS.iter().map(|u| u.0).collect::<Vec<_>>(),
+                        st.time_unit,
+                    )
+                    .width(72),
+                )
+                .child(
+                    Element::label("之内")
+                        .font_size(12.0)
+                        .fg_role(Role::TextMuted),
+                )
+                .visible_when(move || mode.get() == 1),
+        )
+        .child(
+            Element::row()
+                .spacing(6)
+                .cross(Align::Center)
+                .child(
+                    Element::text_input(st.date_from, "2026-01-01")
+                        .width(100)
+                        .height(26),
+                )
+                .child(
+                    Element::label("到")
+                        .font_size(12.0)
+                        .fg_role(Role::TextMuted),
+                )
+                .child(
+                    Element::text_input(st.date_to, "不限")
+                        .width(100)
+                        .height(26),
+                )
+                .visible_when(move || mode.get() == 2),
+        );
     let age_row = line(
-        cell(
-            "修改时间",
-            Element::segmented(AGES.iter().map(|a| a.0).collect::<Vec<_>>(), st.age)
-                .font_size(12.0),
-        ),
+        cell("修改时间", time_ctl),
         cell(
             "排除",
             Element::text_input(st.excludes, "逗号分隔的名字，可带 * ?")
@@ -944,6 +1079,35 @@ fn options(st: &SearchState) -> Element {
         .child(match_row)
         .child(size_row)
         .child(age_row)
+        .child(attr_row(st))
+}
+
+/// 属性那一行：只读 / 隐藏 / 系统 / 存档，各自 不限 / 是 / 否。
+fn attr_row(st: &SearchState) -> Element {
+    let mut row = Element::row()
+        .width_match()
+        .spacing(8)
+        .cross(Align::Center)
+        .child(
+            Element::label("属性")
+                .width(64)
+                .font_size(12.5)
+                .fg_role(Role::TextMuted),
+        );
+    for (i, name) in ["只读", "隐藏", "系统", "存档"].iter().enumerate() {
+        row = row
+            .child(
+                Element::label(*name)
+                    .font_size(12.0)
+                    .fg_role(Role::TextMuted),
+            )
+            .child(Element::dropdown(TRI.to_vec(), st.attrs[i]).width(76));
+    }
+    row.child(
+        Element::label("只筛结果")
+            .font_size(12.0)
+            .fg_role(Role::TextSubtle),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1319,8 +1483,13 @@ mod tests {
         st.kind.set(1);
         st.excludes.set("a, b；c".into());
         st.depth.set(3.0);
-        st.age.set(2);
+        st.time_mode.set(1);
+        st.attrs[0].set(1);
+        st.attrs[3].set(2);
         let q = build_query(&st).unwrap();
+        assert_eq!(q.attrs.readonly, Some(true));
+        assert_eq!(q.attrs.archive, Some(false));
+        assert_eq!(q.attrs.hidden, None);
         assert_eq!(q.pattern, "foo bar");
         assert_eq!(q.mode, MatchMode::Regex);
         assert_eq!(q.kind, KindFilter::Files);
@@ -1330,6 +1499,33 @@ mod tests {
         st.size_min.set("2M".into());
         st.size_max.set("1M".into());
         assert!(build_query(&st).is_err(), "下限大于上限要报错");
+    }
+
+    #[test]
+    fn 时间条件() {
+        let st = SearchState::new();
+        st.time_mode.set(1);
+        st.time_n.set("2".into());
+        st.time_unit.set(1);
+        let (a, b) = time_bounds(&st).unwrap();
+        let ago = SystemTime::now().duration_since(a.unwrap()).unwrap();
+        assert!((ago.as_secs() as i64 - 7200).abs() < 5, "两小时之内");
+        assert!(b.is_none());
+        st.time_n.set("x".into());
+        assert!(time_bounds(&st).is_err());
+
+        st.time_mode.set(2);
+        st.date_from.set("2026/01/02".into());
+        st.date_to.set("2026-01-02".into());
+        let (a, b) = time_bounds(&st).unwrap();
+        let span = b.unwrap().duration_since(a.unwrap()).unwrap();
+        assert_eq!(span.as_millis(), 86_400_000 - 1, "同一天：零点到最后一刻");
+        st.date_from.set("2026-02-01".into());
+        assert!(time_bounds(&st).is_err(), "起始晚于结束");
+        st.date_to.set(String::new());
+        assert!(time_bounds(&st).unwrap().1.is_none(), "结束留空 = 不限");
+        st.date_from.set("明天".into());
+        assert!(time_bounds(&st).is_err());
     }
 
     #[test]
