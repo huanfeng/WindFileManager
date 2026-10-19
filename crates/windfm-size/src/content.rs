@@ -432,7 +432,17 @@ impl Stream {
         self.buf.reserve(need);
         let _ = self.decoder.decode_to_string(chunk, &mut self.buf, last);
         // find_at 判断 `\b`、`^` 时会看起点之前的字符，所以留着的上文不会被当成文本开头
-        if let Some(m) = re.find_at(&self.buf, self.scan_from) {
+        // 不是最后一块时，结尾落在块尾附近的命中先不认：`$`、`\b` 会把块尾当成文本结尾，
+        // 而后面其实还有字。它起点在重叠区里，下一轮带着后文会重新判断
+        let tail = if last {
+            self.buf.len()
+        } else {
+            self.buf.len().saturating_sub(CONTEXT)
+        };
+        if let Some(m) = re
+            .find_at(&self.buf, self.scan_from)
+            .filter(|m| m.end() <= tail)
+        {
             return Some(found_at(
                 &self.buf,
                 m.start(),
@@ -858,6 +868,17 @@ mod tests {
             }
         )
         .is_some());
+
+        // 块尾也不算词边界：第一块以 "tal" 结尾，后面紧接着 "ly"
+        let mut data = vec![b' '; CHUNK - 3];
+        data.extend_from_slice(b"tally  ");
+        std::fs::write(&p, &data).unwrap();
+        let word = |t: &str| ContentQuery {
+            whole_word: true,
+            ..q(t)
+        };
+        assert!(check(&p, &word("tal")).is_none());
+        assert!(check(&p, &word("tally")).is_some());
 
         let c = d.join("crlf.txt");
         std::fs::write(&c, "abc\r\ndef\r\n").unwrap();
