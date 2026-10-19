@@ -554,7 +554,7 @@ impl windui::core::Widget for Breadcrumb {
                     .hit_at(p.pos)
                     .and_then(|i| self.hits.borrow().get(i).cloned());
                 let idx = self.idx;
-                self.app.active.set(idx);
+                self.app.activate_pane(idx);
                 let path = match hit {
                     Some(h) => h.path,
                     None => self.app.pane(idx).borrow().path.clone(),
@@ -568,7 +568,7 @@ impl windui::core::Widget for Breadcrumb {
                     .hit_at(p.pos)
                     .and_then(|i| self.hits.borrow().get(i).cloned());
                 let idx = self.idx;
-                self.app.active.set(idx);
+                self.app.activate_pane(idx);
                 match hit {
                     Some(h) if h.arrow => subdir_menu_at(&self.app, ctx, idx, &h.path, h.rect),
                     Some(h) => self.app.navigate(idx, h.path, None, true),

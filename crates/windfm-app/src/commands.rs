@@ -125,7 +125,7 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
             let cur = app.pane(pane).borrow().path.to_string_lossy().into_owned();
             app.path_text[pane].set(cur.clone());
             app.edit_path[pane].set(vec![cur]);
-            app.active.set(pane);
+            app.activate_pane(pane);
             ctx.mark_layout_dirty();
             ctx.mark_dirty_all();
             return true;

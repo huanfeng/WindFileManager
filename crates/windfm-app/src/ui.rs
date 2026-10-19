@@ -281,15 +281,9 @@ fn tool_button(label: &str, tip: &str) -> Element {
 }
 
 fn pane_area(app: Rc<AppCtx>, idx: usize) -> Element {
-    let qv = app.quick_view;
-    let app_a = app.clone();
-    let app_b = app.clone();
-    let panel = pane_column(app.clone(), idx)
-        .visible_when(move || !(qv.get() && app_a.active.get() != idx));
-    let preview = preview_column(app).visible_when(move || qv.get() && app_b.active.get() != idx);
     // 只声明高度撑满：宽度交给调用处的权重。写 `fill()` 的话 width_match 会压过 weight，
     // 这一栏占满整行，旁边的竖向快捷栏就浮在它上面（右侧还露出半条卡片边框）。
-    Element::stack().height_match().child(panel).child(preview)
+    Element::stack().height_match().child(pane_column(app, idx))
 }
 
 /// 地址栏：平时是面包屑，Ctrl+L / 点空白处就地变成输入框（不弹框）。
@@ -409,7 +403,7 @@ fn inline_rename_layer(app: Rc<AppCtx>, idx: usize) -> Element {
 
 fn preview_column(app: Rc<AppCtx>) -> Element {
     let app_prev = app.clone();
-    Element::col().fill().bg_role(Role::Surface).child(
+    Element::col().fill().weight(1.0).bg_role(Role::Surface).child(
         // host_signal 是普通列容器：`list_signal` 是滚动容器，按无限高测子元素，
         // 预览正文的 `fill` 会塌成 0 高（只剩标题一行）。
         Element::host_signal(app.preview, move |p| preview::build(&app_prev, p))
@@ -448,6 +442,8 @@ fn pane_column(app: Rc<AppCtx>, idx: usize) -> Element {
 
     let app_drop = app.clone();
     let app_act = app.clone();
+    let app_list = app.clone();
+    let app_qv = app.clone();
     // 层级：盘符条、标签条、状态行是灰底外框；地址行、表头、列表是一整块白底内容。
     // 两栏不再是浮起的圆角卡片，贴边铺满，靠中间的分隔线分开。
     Element::col()
@@ -488,8 +484,20 @@ fn pane_column(app: Rc<AppCtx>, idx: usize) -> Element {
                         // 而"这一栏刚才去过哪"放在这里点起来最顺手
                         .child(chrome::pane_nav_button(&app, idx, Command::HistoryMenu)),
                 )
-                .child(header)
-                .child(body),
+                // 预览只顶替地址栏以下的列表：盘符条、标签条、地址栏都还是这一栏自己的，
+                // 照样能切盘、切标签（切标签即关预览，见 `TabStrip`）。
+                .child(
+                    Element::col()
+                        .fill()
+                        .weight(1.0)
+                        .child(header)
+                        .child(body)
+                        .visible_when(move || app_list.preview_pane() != Some(idx)),
+                )
+                .child(
+                    preview_column(app.clone())
+                        .visible_when(move || app_qv.preview_pane() == Some(idx)),
+                ),
         )
         .child(
             Element::label_signal(status)

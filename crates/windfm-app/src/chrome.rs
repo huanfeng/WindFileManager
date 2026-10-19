@@ -522,7 +522,7 @@ pub fn pane_nav_button(app: &Rc<AppCtx>, pane: usize, cmd: Command) -> Element {
         .focusable(false)
         .tooltip(cmd_tip(app, cmd, ""))
         .on_click(move |ctx| {
-            app_run.active.set(pane);
+            app_run.activate_pane(pane);
             if cmd == Command::HistoryMenu {
                 commands::history_dropdown(&app_run, ctx, pane);
             } else {
@@ -1278,7 +1278,7 @@ impl Widget for DriveBar {
             PointerKind::Down if p.button == MouseButton::Right => {
                 // 按目标给菜单：盘符上是"去哪儿打开 + 属性"，空白处与下拉钮上是驱动器列表。
                 // 此前这里根本没接右键（走 `_ => false`），点了毫无反应。
-                self.app.active.set(self.pane);
+                self.app.activate_pane(self.pane);
                 match self.hit_at(p.pos) {
                     Some(DriveHit::Drive(i)) => {
                         let path = self.app.drives.borrow().get(i).map(|d| d.path.clone());
@@ -1304,7 +1304,7 @@ impl Widget for DriveBar {
                 let hit = self.hit_at(p.pos);
                 if pressed.is_some() && hit == pressed {
                     let idx = self.pane;
-                    self.app.active.set(idx);
+                    self.app.activate_pane(idx);
                     match hit {
                         Some(DriveHit::Drive(i)) => {
                             let path = self.app.drives.borrow().get(i).map(|d| d.path.clone());
@@ -1544,7 +1544,7 @@ impl TabStrip {
         use windui::event::MenuItem;
         let idx = self.pane;
         let app = &self.app;
-        app.active.set(idx);
+        app.activate_pane(idx);
         let cur = app.cur_tab[idx].get();
         let labels: Vec<crate::app::TabLabel> =
             app.tab_labels[idx].with(|v| v.first().cloned().unwrap_or_default());
@@ -1585,7 +1585,7 @@ impl TabStrip {
         use windui::event::MenuItem;
         let app = &self.app;
         let idx = self.pane;
-        app.active.set(idx);
+        app.activate_pane(idx);
         if self.app.cur_tab[idx].get() != k {
             app.switch_tab(idx, k);
         }
@@ -2040,7 +2040,7 @@ impl Widget for TabStrip {
                     && p.click_count >= 2
                     && self.hit_at(p.pos).is_none() =>
             {
-                self.app.active.set(self.pane);
+                self.app.activate_pane(self.pane);
                 self.app.duplicate_tab(self.pane);
                 ctx.mark_layout_dirty();
                 ctx.mark_dirty_all();
@@ -2070,7 +2070,11 @@ impl Widget for TabStrip {
                     return true;
                 }
                 let idx = self.pane;
-                self.app.active.set(idx);
+                // 翻页箭头只是挪标签条的视口，不算"回到这一栏"：不激活，也就不关预览
+                if !matches!(hit, Some(TabHit::ScrollPrev | TabHit::ScrollNext)) {
+                    self.app.activate_pane(idx);
+                    ctx.mark_layout_dirty();
+                }
                 match hit {
                     // 中键点标签 = 关闭它（浏览器习惯）
                     Some(TabHit::Tab(k)) if p.button == MouseButton::Middle => {

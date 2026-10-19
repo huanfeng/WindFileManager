@@ -1469,7 +1469,9 @@ impl AppCtx {
             tree_ratio: signal(session.tree_ratio.clamp(0.1, 0.5)),
             drives: RefCell::new(windfm_shell::list_drives()),
             quick_view: signal(session.quick_view),
-            preview: signal(Vec::new()),
+            // 不能是空表：host_signal 按元素建界面，空表就是一片空白（开着预览启动、光标停在
+            // `..` 上时 maybe_refresh 认为目标没变，不会补一次）
+            preview: signal(vec![crate::preview::Preview::Empty]),
             preview_gen: Cell::new(0),
             preview_at: RefCell::new(None),
             preview_browse: RefCell::new(None),
@@ -1924,6 +1926,32 @@ impl AppCtx {
             }
         }
         self.update_tab_labels(idx);
+    }
+
+    /// 快速预览此刻占着哪一栏（活动栏的另一侧）；没开预览时为 `None`。
+    pub fn preview_pane(&self) -> Option<usize> {
+        self.quick_view.get().then(|| 1 - self.active.get().min(1))
+    }
+
+    /// 关掉快速预览，那一栏回到自己的文件列表。
+    pub fn close_quick_view(self: &Rc<Self>) {
+        if !self.quick_view.get() {
+            return;
+        }
+        self.quick_view.set(false);
+        crate::preview::refresh(self);
+        self.refresh_chrome();
+    }
+
+    /// 用户在某一栏的外框上（标签条、盘符条、地址栏、导航钮）动手时激活它。
+    ///
+    /// 动的若正是预览占着的那一栏，说明注意力回到了那一栏本身：先关掉预览。不关的话
+    /// 激活一换，预览会"跳"到原来那一栏去，刚切的标签也被列表之外的预览挡着看不见。
+    pub fn activate_pane(self: &Rc<Self>, idx: usize) {
+        if self.preview_pane() == Some(idx) {
+            self.close_quick_view();
+        }
+        self.active.set(idx);
     }
 
     /// 切换到第 `to` 个标签：把状态换进换出，界面树不动。切过去顺手刷新一次——
