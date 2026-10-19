@@ -1285,6 +1285,9 @@ pub struct AppCtx {
     /// `Some` 时预览显示它而不是面板光标指向的东西——这就是"在预览里往下翻"。
     /// 面板光标一动就清空，回到跟着光标走：那时用户的注意力已经回到面板上了。
     pub preview_browse: RefCell<Option<PathBuf>>,
+    /// Markdown 预览看的是源码而不是排版结果。跨文件保持：习惯看源码的人不想每换一个
+    /// 文件都再点一次。
+    pub preview_md_source: Cell<bool>,
     pub preview_worker: crate::preview::PreviewWorker,
     /// 面板内拖放进行中的状态。
     pub drag: RefCell<Option<DragState>>,
@@ -1490,6 +1493,7 @@ impl AppCtx {
             preview_gen: Cell::new(0),
             preview_at: RefCell::new(None),
             preview_browse: RefCell::new(None),
+            preview_md_source: Cell::new(false),
             preview_worker,
             drag: RefCell::new(None),
             tab_rects: Default::default(),

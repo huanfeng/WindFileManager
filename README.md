@@ -229,7 +229,8 @@ crates/
 ├── windfm-core     领域模型：条目、排序、选择、命令、键位表、配置（不依赖 GUI，可单测）
 ├── windfm-vfs      Vfs trait + 本地文件系统 + 压缩包 + 目录遍历
 ├── windfm-ops      操作引擎：后台队列、进度、冲突询问、取消
-├── windfm-preview  预览内容解析：文本、图片、十六进制、目录 / 压缩包清单
+├── windfm-preview  预览内容解析：文本、Markdown、图片、十六进制、目录 / 压缩包清单
+├── windfm-md       轻量 Markdown 渲染：Markdown → windui 富文本块（只依赖 windui）
 ├── windfm-size     目录容量：Everything IPC 借力、并行遍历、缓存
 ├── windfm-shell    平台集成：驱动器、外部打开、系统图标、系统右键菜单
 ├── windfm-update   检查更新：版本比较、安装渠道识别、读 bucket 上的最新版（不依赖 GUI）

@@ -1,0 +1,11 @@
+[package]
+name = "windfm-md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "基于 windui 富文本的轻量 Markdown 渲染：Markdown → 富文本块。"
+
+[dependencies]
+windui.workspace = true
+# 只要解析器：关掉默认的 html 输出与命令行（getopts）。
+pulldown-cmark = { version = "0.13", default-features = false }

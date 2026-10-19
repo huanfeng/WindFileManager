@@ -14,6 +14,7 @@ windfm-core = { path = "crates/windfm-core" }
 windfm-vfs = { path = "crates/windfm-vfs" }
 windfm-ops = { path = "crates/windfm-ops" }
 windfm-preview = { path = "crates/windfm-preview" }
+windfm-md = { path = "crates/windfm-md" }
 windfm-shell = { path = "crates/windfm-shell" }
 windfm-size = { path = "crates/windfm-size" }
 windfm-update = { path = "crates/windfm-update" }

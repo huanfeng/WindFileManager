@@ -16,6 +16,7 @@ windfm-vfs.workspace = true
 windfm-ops.workspace = true
 windfm-shell.workspace = true
 windfm-preview.workspace = true
+windfm-md.workspace = true
 windfm-size.workspace = true
 windfm-update.workspace = true
 serde.workspace = true

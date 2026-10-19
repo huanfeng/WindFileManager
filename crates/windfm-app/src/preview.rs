@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::sync::OnceLock;
 
+use windui::core::EventCtx;
 use windui::prelude::*;
 
 use windfm_core::{sort_entries, Entry};
@@ -377,6 +378,17 @@ const MONO: &str = "Consolas";
 /// 在预览里点进过别处（[`browse_to`]）时，标题前多一个"上一层"钮：目录列表里有 `..`
 /// 可点，点进去的文件预览可没有，不给个出口就只能 Esc 整个退回去。
 fn shell(app: &Rc<AppCtx>, title: String, info: Element, body: Element) -> Element {
+    shell_with(app, title, None, info, body)
+}
+
+/// 同 [`shell`]，标题行右侧多放一个控件（Markdown 的源码 / 预览切换）。
+fn shell_with(
+    app: &Rc<AppCtx>,
+    title: String,
+    tail: Option<Element>,
+    info: Element,
+    body: Element,
+) -> Element {
     let th = windui::theme::current();
     let mut head = Element::row().width_match().spacing(4).cross(Align::Center);
     if app.preview_browse.borrow().is_some() {
@@ -403,6 +415,9 @@ fn shell(app: &Rc<AppCtx>, title: String, info: Element, body: Element) -> Eleme
             .max_lines(1)
             .truncate(Truncate::Middle),
     );
+    if let Some(t) = tail {
+        head = head.child(t);
+    }
     Element::col()
         .fill()
         .spacing(6)
@@ -483,6 +498,202 @@ fn dir_view(app: &Rc<AppCtx>, title: String) -> Element {
     )
 }
 
+fn scroll_box(inner: Element) -> Element {
+    Element::scroll()
+        .fill()
+        .weight(1.0)
+        .bg_role(Role::Surface)
+        .border_role(Role::Divider, 1)
+        .corner(6.0)
+        .child(inner)
+}
+
+/// Markdown 排版视图：`windfm-md` 把源码翻成富文本，可选中复制，链接可点。
+fn markdown_view(app: &Rc<AppCtx>, source: &str) -> Element {
+    let code_bg = windui::theme::current().palette.surface_alt;
+    let style = windfm_md::MdStyle {
+        size: 13.5,
+        mono: MONO.into(),
+        code_bg,
+    };
+    // 文字与表格是好几个富文本控件，挂进同一个选择域：划选能从段落一路拖进表格，
+    // Ctrl+A / Ctrl+C 取的是整篇
+    let scope = SelectionScope::new();
+    let mut col = Element::col().width_match().padding_xy(14, 10).spacing(8);
+    for block in windfm_md::render(source, &style) {
+        col = col.child(match block {
+            windfm_md::MdBlock::Rich(doc) => md_rich(app, doc, &scope).width_match(),
+            windfm_md::MdBlock::Table(t) => md_table(app, t, &scope),
+        });
+    }
+    scroll_box(col)
+}
+
+/// 一块 Markdown 富文本：挂进整篇的选择域，链接可点。宽度由调用处定。
+fn md_rich(app: &Rc<AppCtx>, doc: RichDoc, scope: &SelectionScope) -> Element {
+    let app_link = app.clone();
+    Element::rich(doc)
+        .selection_scope(scope.clone())
+        .on_span_click(move |ctx, id| open_md_link(&app_link, ctx, id))
+}
+
+/// Markdown 表格：各列等分宽度，长内容在格内折行。
+///
+/// 等分而不是按内容定宽：windui 的行容器各行各量，按内容定宽的话上下两行的列对不齐；
+/// 预览栏又窄，等分反倒最不容易把某一列挤没。
+fn md_table(app: &Rc<AppCtx>, t: windfm_md::MdTable, scope: &SelectionScope) -> Element {
+    let cols = t
+        .aligns
+        .len()
+        .max(t.head.len())
+        .max(t.rows.iter().map(Vec::len).max().unwrap_or(0));
+    let row = |cells: Vec<Para>, head: bool| {
+        let mut r = Element::row().width_match();
+        let mut cells = cells.into_iter();
+        for _ in 0..cols {
+            let p = cells.next().unwrap_or_default();
+            r = r.child(
+                md_rich(app, RichDoc::new().para(p), scope)
+                    .weight(1.0)
+                    .padding_xy(8, 5),
+            );
+        }
+        if head {
+            r.bg_role(Role::SurfaceAlt)
+        } else {
+            r.border_role(Role::Divider, 1).border_edges(Edges::TOP)
+        }
+    };
+    let mut table = Element::col()
+        .width_match()
+        .border_role(Role::Divider, 1)
+        .corner(4.0)
+        .child(row(t.head, true));
+    for r in t.rows {
+        table = table.child(row(r, false));
+    }
+    table
+}
+
+/// 点了 Markdown 里的链接或图片。
+///
+/// 网址交给系统浏览器；页内锚点（`#xx`）不处理——渲染结果里没有锚点可跳；
+/// 其余当作相对这篇文档的路径，在预览里打开：文档互相链接、README 里的截图，
+/// 点过去就看得到，Backspace / "上一层"再回来。
+fn open_md_link(app: &Rc<AppCtx>, ctx: &mut EventCtx, id: &str) {
+    let Some(target) = windfm_md::parse_link_id(id) else {
+        return;
+    };
+    let url = match target {
+        windfm_md::LinkTarget::Link(u) | windfm_md::LinkTarget::Image(u) => u,
+    };
+    if url.is_empty() || url.starts_with('#') {
+        return;
+    }
+    if is_external_url(url) {
+        if let Err(e) = windfm_shell::open_default(Path::new(url)) {
+            ctx.toast_err(e);
+        }
+        return;
+    }
+    let Some(doc) = app.preview_at.borrow().clone() else {
+        return;
+    };
+    match resolve_relative(&doc, url) {
+        Some(p) => {
+            browse_to(app, p);
+            ctx.mark_layout_dirty();
+            ctx.mark_dirty_all();
+        }
+        None => ctx.toast_err(format!("打不开链接：{url}")),
+    }
+}
+
+/// 带协议头的地址（`https:`、`mailto:` 之类）交给系统。单个字母加冒号是盘符，不算。
+fn is_external_url(url: &str) -> bool {
+    match url.split_once(':') {
+        Some((scheme, _)) => {
+            scheme.len() > 1
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        }
+        None => false,
+    }
+}
+
+/// 文档里的相对链接 → 预览要打开的路径。去掉 `#锚点` 与 `?参数`，`%20` 这类转义还原。
+fn resolve_relative(doc: &Path, url: &str) -> Option<PathBuf> {
+    let url = url.split(['#', '?']).next()?;
+    if url.is_empty() {
+        return None;
+    }
+    let decoded = percent_decode(url);
+    let rel = Path::new(&decoded);
+    let base = doc.parent()?;
+    // 逐段拼，`..` 当场退一层：压缩包里的路径不能交给 canonicalize（磁盘上没有它）
+    let mut out = if rel.is_absolute() {
+        PathBuf::new()
+    } else {
+        base.to_path_buf()
+    };
+    for c in rel.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    Some(out)
+}
+
+/// 最小的百分号解码：只认 `%XX`，解出来不是合法 UTF-8 就原样返回。
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        // 按字节取两位十六进制：`%` 后面若紧跟多字节字符，按 &str 切片会切在字符中间
+        let hex = |c: u8| (c as char).to_digit(16);
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+/// 标题行右侧的"源码 / 预览"切换。
+fn md_toggle(app: &Rc<AppCtx>) -> Element {
+    let src = app.preview_md_source.get();
+    let app_t = app.clone();
+    Element::button(if src { "预览" } else { "源码" })
+        .small()
+        .outline_soft()
+        .neutral()
+        .focusable(false)
+        .tooltip(if src {
+            "显示排版后的效果"
+        } else {
+            "显示 Markdown 源码"
+        })
+        .on_click(move |ctx| {
+            app_t.preview_md_source.set(!app_t.preview_md_source.get());
+            // 原样再设一次，host_signal 按新开关重建
+            let cur = app_t.preview.with(|v| v.clone());
+            app_t.preview.set(cur);
+            ctx.mark_layout_dirty();
+            ctx.mark_dirty_all();
+        })
+}
+
 /// 供 `host_signal` 重建的元素。
 pub fn build(app: &Rc<AppCtx>, p: Preview) -> Element {
     match p {
@@ -531,6 +742,24 @@ fn build_data(app: &Rc<AppCtx>, d: PreviewData) -> Element {
                 .collect::<Vec<_>>()
                 .join("\n");
             shell(app, title, info_line(info), mono_view(text))
+        }
+        PreviewData::Markdown {
+            title,
+            info,
+            source,
+            truncated,
+        } => {
+            let info = if truncated {
+                format!("{info} · 只显示前 256 KB")
+            } else {
+                info
+            };
+            let body = if app.preview_md_source.get() {
+                mono_view(source)
+            } else {
+                markdown_view(app, &source)
+            };
+            shell_with(app, title, Some(md_toggle(app)), info_line(info), body)
         }
         PreviewData::Image {
             title,
@@ -645,6 +874,30 @@ mod browse_tests {
         open_parent(&app);
         assert_eq!(app.preview_browse.borrow().as_deref(), Some(dir.as_path()));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn markdown链接_网址交系统_相对路径按文档所在目录解() {
+        assert!(is_external_url("https://example.com/x"));
+        assert!(is_external_url("mailto:a@b.c"));
+        assert!(!is_external_url(r"C:\x\y.md"), "盘符不是协议");
+        assert!(!is_external_url("docs/a.md"));
+        let doc = Path::new(r"C:\proj\README.md");
+        assert_eq!(
+            resolve_relative(doc, "docs/DESIGN.md#roadmap"),
+            Some(PathBuf::from(r"C:\proj\docs\DESIGN.md"))
+        );
+        assert_eq!(
+            resolve_relative(doc, "../other/a%20b.png"),
+            Some(PathBuf::from(r"C:\other\a b.png"))
+        );
+        // 压缩包内的文档：不经磁盘，纯按路径段算
+        let inzip = Path::new(r"C:\a\pkg.zip\doc\x.md");
+        assert_eq!(
+            resolve_relative(inzip, "./img/y.png"),
+            Some(PathBuf::from(r"C:\a\pkg.zip\doc\img\y.png"))
+        );
+        assert_eq!(resolve_relative(doc, "#only-anchor"), None);
     }
 
     #[test]

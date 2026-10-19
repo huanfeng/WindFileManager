@@ -28,11 +28,13 @@ use windfm_core::Entry;
 pub mod hex;
 pub mod image_meta;
 pub mod listing;
+pub mod markdown;
 pub mod text;
 
 pub use hex::HexProvider;
 pub use image_meta::ImageProvider;
 pub use listing::{ArchiveProvider, DirProvider};
+pub use markdown::MarkdownProvider;
 pub use text::TextProvider;
 
 /// 预览内容。纯数据——渲染成什么样子是 UI 侧的事。
@@ -65,6 +67,13 @@ pub enum PreviewData {
         /// 超出上限、没有列出来的条目数。
         more: usize,
     },
+    /// Markdown 源码。排版在 UI 侧做（见 `windfm-md`），这里只交文本。
+    Markdown {
+        title: String,
+        info: String,
+        source: String,
+        truncated: bool,
+    },
     /// 什么都预览不了时的说明（读不出来、太大、格式不认识）。
     Info { title: String, lines: Vec<String> },
 }
@@ -76,6 +85,7 @@ impl PreviewData {
             | PreviewData::Image { title, .. }
             | PreviewData::Hex { title, .. }
             | PreviewData::Listing { title, .. }
+            | PreviewData::Markdown { title, .. }
             | PreviewData::Info { title, .. } => title,
         }
     }
@@ -172,12 +182,14 @@ impl Registry {
     /// 内置的一套，顺序就是优先级。
     ///
     /// 目录与压缩包排在最前：它们按"能不能进去"判定，与内容无关。图片在文本之前，
-    /// 否则 SVG（本身就是文本）会被当成源码显示。十六进制垫底，它什么都接得住。
+    /// 否则 SVG（本身就是文本）会被当成源码显示；Markdown 同理要抢在文本前面。
+    /// 十六进制垫底，它什么都接得住。
     pub fn builtin() -> Self {
         Self::empty()
             .with(Box::new(DirProvider))
             .with(Box::new(ArchiveProvider))
             .with(Box::new(ImageProvider))
+            .with(Box::new(MarkdownProvider))
             .with(Box::new(TextProvider))
             .with(Box::new(HexProvider))
     }
@@ -297,7 +309,7 @@ mod tests {
         // 顺序即优先级，改动它会改变"同一个文件被谁接走"，所以钉死在测试里
         assert_eq!(
             Registry::builtin().ids(),
-            ["dir", "archive", "image", "text", "hex"]
+            ["dir", "archive", "image", "markdown", "text", "hex"]
         );
     }
 
