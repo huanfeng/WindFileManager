@@ -45,6 +45,13 @@ const UNWANTED: &[&str] = &[
     "System.Image.HorizontalSize",
     "System.Image.VerticalSize",
     "System.Image.Dimensions",
+    // 照片里这几项是编码细节，不是"这张照片是什么"
+    "System.Image.BitDepth",
+    "System.Image.Compression",
+    "System.Image.ResolutionUnit",
+    "System.Image.HorizontalResolution",
+    "System.Image.VerticalResolution",
+    "System.Image.ColorSpace",
 ];
 
 /// 这一项要不要列出来。

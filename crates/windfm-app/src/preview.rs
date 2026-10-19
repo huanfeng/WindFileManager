@@ -920,10 +920,12 @@ fn build_data(app: &Rc<AppCtx>, d: PreviewData) -> Element {
             );
             if !fields.is_empty() {
                 // 拍摄信息压在图下面，限高可滚：图才是主角
+                // 按条数估高（一行约 22），封顶 150：只有一两条时别空出一大块挤小图片
+                let h = (fields.len() as i32 * 22 + 6).min(150);
                 body = body.child(
                     Element::scroll()
                         .width_match()
-                        .height(150)
+                        .height(h)
                         .child(fields_view(&fields).width_match()),
                 );
             }

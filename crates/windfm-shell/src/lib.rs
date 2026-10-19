@@ -46,14 +46,41 @@ pub(crate) fn shell_test_guard() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// 向 shell 要图（文件图标、大图标、缩略图）的进程级互斥。
+/// 向 shell 要图标（`SHGetFileInfo` / `SHGetImageList`）的进程级互斥。
 ///
-/// `SHGetImageList` 与 `SHGetFileInfo` 并发时后者会直接失败（见 `shell_test_guard`）。
-/// 原先所有取图都排在图标工作线程上，自然串行；快速预览也要取缩略图 / 大图标之后，
-/// 就有两条线程了，不锁的话列表里会偶发丢图标。每次取图只占几毫秒，串起来无感。
+/// 这两个并发时后者会直接失败（见 `shell_test_guard`）。原先所有取图都排在图标工作
+/// 线程上，自然串行；快速预览也要取大图标之后，就有两条线程了，不锁的话列表里会
+/// 偶发丢图标。取图标只占几毫秒，串起来无感。内容缩略图不走图像列表，不在此列。
 pub(crate) fn image_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// OneDrive 一类"按需下载"的占位文件：内容还在云端，读它（包括取属性、缩略图、
+/// 整份读 PDF）会触发下载。预览据此跳过，免得光标扫过就开始拉几个 GB。
+pub fn is_cloud_placeholder(path: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Storage::FileSystem::{
+            GetFileAttributesW, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            FILE_ATTRIBUTE_RECALL_ON_OPEN, INVALID_FILE_ATTRIBUTES,
+        };
+        let wide = thumb::wide_path(path);
+        // SAFETY: wide 以 NUL 结尾，活到调用结束。
+        let a = unsafe { GetFileAttributesW(windows::core::PCWSTR(wide.as_ptr())) };
+        if a == INVALID_FILE_ATTRIBUTES {
+            return false;
+        }
+        let cloud = FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN.0
+            | FILE_ATTRIBUTE_OFFLINE.0;
+        a & cloud != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 pub fn init_thread_com() {

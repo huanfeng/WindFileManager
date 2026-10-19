@@ -3,6 +3,10 @@
 //! 从字节流加载而不是从文件：压缩包里的 PDF 也能看，调用方读出字节交过来即可。
 //! 输出每页一张 PNG，交给界面当普通图片显示。
 
+/// 一页渲染出来最高多少像素。
+#[cfg(windows)]
+const MAX_PAGE_HEIGHT: u32 = 4000;
+
 /// 渲染结果。
 #[derive(Clone, Debug)]
 pub struct PdfPages {
@@ -48,7 +52,15 @@ fn render(bytes: &[u8], max_pages: u32, width: u32) -> windows::core::Result<Pdf
         let page = doc.GetPage(i)?;
         let out = InMemoryRandomAccessStream::new()?;
         let opts = PdfPageRenderOptions::new()?;
-        opts.SetDestinationWidth(width)?;
+        // 又长又窄的页（收据、长图转的 PDF）按宽度渲染会出一张几万像素高的图，
+        // 解码后上百 MB；按高度封顶，宽度随比例缩
+        let sz = page.Size()?;
+        let tall = sz.Width > 0.0 && sz.Height / sz.Width * width as f32 > MAX_PAGE_HEIGHT as f32;
+        if tall {
+            opts.SetDestinationHeight(MAX_PAGE_HEIGHT)?;
+        } else {
+            opts.SetDestinationWidth(width)?;
+        }
         // 默认就是白底 PNG：透明底的 PDF 放在深色主题里会看不清字
         page.RenderWithOptionsToStreamAsync(&out, &opts)?.join()?;
         let size = out.Size()? as u32;
@@ -116,6 +128,19 @@ mod tests {
         for p in &r.pages {
             assert!(p.starts_with(b"\x89PNG"), "输出应当是 PNG");
         }
+    }
+
+    #[test]
+    fn 又长又窄的页按高度封顶() {
+        crate::init_thread_com();
+        // 换成等长的页面尺寸，字节偏移不变：10 × 9000 pt，按宽 400 渲染会高到 36 万像素
+        let pdf = String::from_utf8(tiny_pdf(1))
+            .unwrap()
+            .replace("0 0 200 100", "0 0 10 9000");
+        let r = render_pdf(pdf.as_bytes(), 1, 400).expect("渲染");
+        let png = &r.pages[0];
+        let h = u32::from_be_bytes(png[20..24].try_into().unwrap());
+        assert!(h <= MAX_PAGE_HEIGHT, "高 {h} 应当封顶");
     }
 
     #[test]

@@ -235,15 +235,16 @@ impl Registry {
         self
     }
 
-    /// 插到 id 为 `before` 的那个前面；没有这个 id 就放到最后。宿主往内置序列里
-    /// 塞平台相关的 provider（系统缩略图、PDF）要用：它们得排在文本 / 十六进制之前，
-    /// 否则二进制文件早被十六进制接走了。
+    /// 插到 id 为 `before` 的那个前面。宿主往内置序列里塞平台相关的 provider
+    /// （系统缩略图、PDF）要用：它们得排在文本 / 十六进制之前，否则二进制文件早被
+    /// 十六进制接走了。
+    ///
+    /// 没有这个 id 是写错了（或内置 provider 改了名）：debug 下直接报错——静默放到
+    /// 最后的话它会排在十六进制之后，永远轮不到，又没有任何迹象。release 下退回追加。
     pub fn insert_before(mut self, before: &str, p: Box<dyn Provider>) -> Self {
-        let at = self
-            .providers
-            .iter()
-            .position(|x| x.id() == before)
-            .unwrap_or(self.providers.len());
+        let at = self.providers.iter().position(|x| x.id() == before);
+        debug_assert!(at.is_some(), "insert_before：没有 id 为 {before:?} 的 provider");
+        let at = at.unwrap_or(self.providers.len());
         self.providers.insert(at, p);
         self
     }
@@ -376,13 +377,18 @@ mod tests {
                 None
             }
         }
-        let r = Registry::builtin()
-            .insert_before("text", Box::new(P("pdf")))
-            .insert_before("no-such", Box::new(P("tail")));
+        let r = Registry::builtin().insert_before("text", Box::new(P("pdf")));
         assert_eq!(
             r.ids(),
-            ["dir", "archive", "image", "audio", "markdown", "pdf", "text", "hex", "tail"]
+            ["dir", "archive", "image", "audio", "markdown", "pdf", "text", "hex"]
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "insert_before")]
+    #[cfg(debug_assertions)]
+    fn 插到不存在的id前在debug下报错() {
+        let _ = Registry::builtin().insert_before("no-such", Box::new(TextProvider));
     }
 
     #[test]

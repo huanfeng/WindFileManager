@@ -19,8 +19,9 @@ use crate::icons::{IconKey, RgbaIcon};
 /// 解码器了。
 #[cfg(windows)]
 pub fn thumbnail_rgba(path: &Path, size: u32) -> Option<RgbaIcon> {
-    // 与图标线程互斥：见 `crate::image_lock`
-    let _g = crate::image_lock();
+    // 不进 `image_lock`：只要内容缩略图（THUMBNAILONLY）时不碰系统图像列表，与
+    // SHGetFileInfo 不冲突；而它可能很慢（网络盘上的大视频头一回生成要几秒），
+    // 锁住的话整个列表的图标都得陪着等
     use windows::Win32::Foundation::SIZE;
     use windows::Win32::UI::Shell::{
         IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_RESIZETOFIT,
