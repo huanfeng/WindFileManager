@@ -80,7 +80,7 @@ pub struct SettingsUi {
     qs_pinyin: Signal<bool>,
     qs_stop_empty: Signal<bool>,
     unpack_separate: Signal<bool>,
-    archive_disabled: Signal<String>,
+    archive_exts: Signal<String>,
     archive_external: Signal<String>,
     default_view: Signal<usize>,
     right_delay: Signal<f64>,
@@ -141,7 +141,7 @@ impl SettingsUi {
             qs_pinyin: signal(true),
             qs_stop_empty: signal(true),
             unpack_separate: signal(true),
-            archive_disabled: signal(String::new()),
+            archive_exts: signal(String::new()),
             archive_external: signal(String::new()),
             default_view: signal(0),
             right_delay: signal(0.0),
@@ -267,8 +267,7 @@ impl SettingsUi {
             }
             PAGE_OPS => {
                 self.unpack_separate.set(c.unpack_separate_subdirs);
-                self.archive_disabled
-                    .set(c.archive_disabled_exts.join(", "));
+                self.archive_exts.set(c.archive_exts.join(", "));
                 self.archive_external
                     .set(c.archive_open_external_exts.join(", "));
                 self.jobs_transfer
@@ -415,7 +414,7 @@ impl SettingsUi {
             self.terminal.get(),
             self.compare_tool.get(),
             self.accent_custom.get(),
-            self.archive_disabled.get(),
+            self.archive_exts.get(),
             self.archive_external.get(),
         ];
         let bars = (self.tb_top.get(), self.tb_vert.get());
@@ -469,8 +468,7 @@ impl SettingsUi {
         cfg.quick_search_pinyin = self.qs_pinyin.get();
         cfg.quick_search_stop_empty = self.qs_stop_empty.get();
         cfg.unpack_separate_subdirs = self.unpack_separate.get();
-        cfg.archive_disabled_exts =
-            windfm_core::entry::parse_ext_list(&self.archive_disabled.get());
+        cfg.archive_exts = windfm_core::entry::parse_ext_list(&self.archive_exts.get());
         cfg.archive_open_external_exts =
             windfm_core::entry::parse_ext_list(&self.archive_external.get());
         cfg.default_view = crate::view::ViewMode::ALL[self
@@ -1408,9 +1406,14 @@ fn page_body(app: &Rc<AppCtx>, id: usize) -> Element {
                             Element::text_input(s.archive_external, "留空 = 都展开"),
                         ),
                         wide_item(
-                            "不当压缩包的扩展名",
-                            "这些文件在面板里就是普通文件，不能进入、不参与解包与预览清单，例如 whl, jar。",
-                            Element::text_input(s.archive_disabled, "留空 = 全部按压缩包"),
+                            "当作压缩包的扩展名",
+                            "表里的文件可以进入、解包、预览；删掉某项它就只是普通文件。\
+                             新加的扩展名按 zip 读（tar / 7z / rar 只认内置的名字）。\
+                             点页头「恢复本页默认」回到出厂列表。",
+                            Element::text_input(s.archive_exts, "")
+                                .multiline()
+                                .wrap(true)
+                                .height(76),
                         ),
                     ],
                 ),

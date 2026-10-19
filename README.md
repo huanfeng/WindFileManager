@@ -149,15 +149,17 @@ profile = "hybrid"        # hybrid | tc | explorer
 
 ### 压缩包格式
 
-zip 家族（zip / jar / apk / epub …）、7z、rar、tar.* 默认都按压缩包处理：Enter 展开，
-Ctrl+PageDown 也能展开。两个开关（设置 → 复制与解压 → 压缩包格式，或 `config.toml`）：
+哪些扩展名会被当成压缩包，设置页（复制与解压 → 压缩包格式）里原样摆着一张表，可以删、
+可以加，「恢复本页默认」回到出厂列表；对应 `config.toml`：
 
 ```toml
+# 出厂列表（空 = 什么都不当压缩包）。新加的名字按 zip 读，tar / 7z / rar 只认内置的名字
+archive_exts = ["zip", "jar", "apk", "epub", "7z", "rar", "tar.gz", "tgz", "..."]
 # Enter / 双击时交给系统关联程序打开，而不是展开（仍是压缩包，解包与预览不变）
 archive_open_external_exts = ["apk"]
-# 干脆不当压缩包：面板里就是普通文件
-archive_disabled_exts = ["whl"]
 ```
+
+被交给系统的压缩包仍可用 Ctrl+PageDown 或右键「进入压缩包」展开。
 
 ### 外部工具与工具栏
 

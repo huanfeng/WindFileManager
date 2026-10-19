@@ -73,58 +73,61 @@ impl Format {
     }
 }
 
-/// tar 的"双扩展名"与它们的单字母简写。放一张表而不是逐个 if，是为了让加格式只动一行。
-const TAR_SUFFIXES: &[(&str, Format)] = &[
-    (".tar.gz", Format::TarGz),
-    (".tgz", Format::TarGz),
-    (".tar.bz2", Format::TarBz2),
-    (".tbz2", Format::TarBz2),
-    (".tbz", Format::TarBz2),
-    (".tar.xz", Format::TarXz),
-    (".txz", Format::TarXz),
-    (".tar.zst", Format::TarZst),
-    (".tzst", Format::TarZst),
-    (".tar", Format::Tar),
-];
-
-/// 按文件名判断压缩包格式；不是可进入的压缩包返回 `None`。
-pub fn archive_format(name: &str) -> Option<Format> {
-    if DISABLED_EXTS
-        .read()
-        .is_ok_and(|g| windfm_core::entry::name_has_ext_in(&g, name))
-    {
-        return None;
-    }
-    let lower = name.to_ascii_lowercase();
-    // 先匹配 tar 家族：`.tar.gz` 比 `.gz` 长，必须在单扩展名之前判，否则会被切成 `gz`。
-    if let Some(&(_, fmt)) = TAR_SUFFIXES.iter().find(|(suf, _)| lower.ends_with(suf)) {
-        return Some(fmt);
-    }
-    let ext = windfm_core::entry::split_ext(name).1.to_ascii_lowercase();
-    // 关掉 rar feature 时 `.rar` 不认，面板里就是个普通文件，而不是"进得去但一进就报错"。
-    if cfg!(feature = "rar") && ext == "rar" {
-        return Some(Format::Rar);
-    }
-    if ext == "7z" {
-        return Some(Format::SevenZ);
-    }
-    matches!(
-        ext.as_str(),
-        "zip" | "jar" | "war" | "ear" | "apk" | "ipa" | "nupkg" | "epub" | "xpi" | "whl" | "vsix"
-    )
-    .then_some(Format::Zip)
-}
-
-/// 用户配置的「不当压缩包」扩展名（`Config::archive_disabled_exts`）。
+/// 用户配置的压缩包扩展名（`Config::archive_exts`）。`None` = 出厂表。
 ///
 /// 做成进程级状态而不是参数：`archive_format` / `is_archive_name` 被面板、预览、
 /// 复制链路十几处直接调用，逐个穿参数的代价远大于一份启动时设置、重载配置时更新的清单。
-static DISABLED_EXTS: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+static EXTS: std::sync::RwLock<Option<Vec<String>>> = std::sync::RwLock::new(None);
 
-pub fn set_disabled_extensions(exts: Vec<String>) {
-    if let Ok(mut g) = DISABLED_EXTS.write() {
-        *g = exts;
+pub fn set_archive_extensions(exts: Vec<String>) {
+    let norm = exts
+        .iter()
+        .map(|e| {
+            e.trim()
+                .trim_start_matches("*.")
+                .trim_start_matches('.')
+                .to_ascii_lowercase()
+        })
+        .filter(|e| !e.is_empty())
+        .collect();
+    if let Ok(mut g) = EXTS.write() {
+        *g = Some(norm);
     }
+}
+
+/// 扩展名对应的格式。表里没有特殊含义的名字一律按 zip 读（改了后缀的 zip 很常见）。
+fn ext_format(ext: &str) -> Option<Format> {
+    Some(match ext {
+        "tar" => Format::Tar,
+        "tar.gz" | "tgz" => Format::TarGz,
+        "tar.bz2" | "tbz2" | "tbz" => Format::TarBz2,
+        "tar.xz" | "txz" => Format::TarXz,
+        "tar.zst" | "tzst" => Format::TarZst,
+        "7z" => Format::SevenZ,
+        // 关掉 rar feature 时 `.rar` 不认，面板里就是个普通文件，而不是"进得去但一进就报错"。
+        "rar" => return cfg!(feature = "rar").then_some(Format::Rar),
+        _ => Format::Zip,
+    })
+}
+
+/// 按文件名判断压缩包格式；不是可进入的压缩包返回 `None`。
+pub fn archive_format(name: &str) -> Option<Format> {
+    let lower = name.to_ascii_lowercase();
+    // 取最长的匹配：`.tar.gz` 比 `.gz` 长，必须先于单扩展名命中
+    let hit = |exts: &mut dyn Iterator<Item = &str>| {
+        exts.filter(|e| !e.is_empty() && lower.len() > e.len() + 1)
+            .filter(|e| lower.ends_with(&format!(".{e}")))
+            .max_by_key(|e| e.len())
+            .map(str::to_owned)
+    };
+    let ext = match EXTS.read() {
+        Ok(g) => match g.as_ref() {
+            Some(list) => hit(&mut list.iter().map(String::as_str)),
+            None => hit(&mut windfm_core::config::DEFAULT_ARCHIVE_EXTS.iter().copied()),
+        },
+        Err(_) => None,
+    }?;
+    ext_format(&ext)
 }
 
 /// 按扩展名判断"这是个可进入的压缩包"。

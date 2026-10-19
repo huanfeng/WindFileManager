@@ -74,7 +74,7 @@ fn main() {
     log::debug!("日志文件 {}", log_path.display());
     install_panic_log(cfg_dir.join("state").join("panic.log"));
     let (config, cfg_notes) = windfm_core::config::load_config_layered(&cfg_dir);
-    windfm_vfs::set_disabled_extensions(config.archive_disabled_exts.clone());
+    windfm_vfs::set_archive_extensions(config.archive_exts.clone());
     for n in &cfg_notes {
         eprintln!("[windfm] {n}，该层已跳过");
     }

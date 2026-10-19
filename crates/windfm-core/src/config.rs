@@ -10,6 +10,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::keymap::{Keymap, Profile};
 
+/// 出厂会当压缩包的扩展名。设置页把它原样摆出来：哪些文件会被展开，一眼可见、可改、可恢复。
+pub const DEFAULT_ARCHIVE_EXTS: &[&str] = &[
+    "zip", "jar", "war", "ear", "apk", "ipa", "nupkg", "epub", "xpi", "whl", "vsix", "7z", "rar",
+    "tar", "tar.gz", "tgz", "tar.bz2", "tbz2", "tbz", "tar.xz", "txz", "tar.zst", "tzst",
+];
+
 /// 鼠标选择模式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -153,9 +159,10 @@ pub struct Config {
     /// 一次解多个压缩包时各自解进以包名命名的子目录（TC 的 UnZIPSeparateSubdirs），
     /// 不同包里的同名文件才不会互相覆盖；只解一个包时直接落到目标目录。
     pub unpack_separate_subdirs: bool,
-    /// 不当压缩包看待的扩展名（如 `["whl"]`）：它们在面板里就是普通文件。
-    /// 内置会当压缩包的格式见 `windfm-vfs` 的 `archive_format`；这里只能关，不能加。
-    pub archive_disabled_exts: Vec<String>,
+    /// 当压缩包看待的扩展名（出厂值见 [`DEFAULT_ARCHIVE_EXTS`]）。不在表里的就是普通文件；
+    /// 想加新扩展名也行，按 zip 格式读（适合各种改了后缀的 zip），tar / 7z / rar
+    /// 这些有自己格式的只认内置的那几个名字。多段扩展名（`tar.gz`）直接写。
+    pub archive_exts: Vec<String>,
     /// Enter / 双击时交给系统关联程序打开、而不是展开的压缩包扩展名（如 `["apk"]`，
     /// 给要安装它的人）。仍是压缩包：解包、预览、复制进出不变，「进入压缩包」
     /// （Ctrl+PageDown）可随时展开。
@@ -283,7 +290,7 @@ impl Default for Config {
             // 默认不要斑马纹：行底已有悬停 / 选中两档淡色，再隔行铺一层就花了
             zebra: false,
             unpack_separate_subdirs: true,
-            archive_disabled_exts: Vec::new(),
+            archive_exts: DEFAULT_ARCHIVE_EXTS.iter().map(|s| s.to_string()).collect(),
             archive_open_external_exts: Vec::new(),
             show_toolbar: true,
             toolbar_labels: true,
