@@ -32,4 +32,12 @@ windows = { workspace = true, features = [
     "Win32_System_Diagnostics_Debug",
     # 盘符监视的隐藏窗口要模块句柄。
     "Win32_System_LibraryLoader",
+    # 预览里的文件属性（资源管理器"详细信息"那一套）：属性库与 PROPVARIANT。
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    # PDF 预览：系统自带的 Windows.Data.Pdf 渲染器（WinRT）。
+    "Data_Pdf",
+    "Storage_Streams",
+    "Foundation",
 ] }

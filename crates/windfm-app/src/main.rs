@@ -16,6 +16,7 @@ mod palette;
 mod panel;
 mod paste_file;
 mod preview;
+mod preview_sys;
 mod search;
 mod settings;
 mod svg_icons;

@@ -54,6 +54,26 @@ pub enum PreviewData {
         /// 宽 × 高 · 格式 · 大小
         info: String,
         source: ImageSource,
+        /// 拍摄信息之类的附加属性（相机、光圈、拍摄时间…）。provider 给空表，宿主能从
+        /// 系统属性里取到时补上。
+        fields: Vec<(String, String)>,
+    },
+    /// 系统给的缩略图 + 文件属性：视频、Office 文档、PSD、字体、程序……
+    /// 内容由宿主侧的 provider 从操作系统取（本 crate 不依赖平台 API）。
+    Details {
+        title: String,
+        info: String,
+        /// 编码好的图片（PNG 等），没有缩略图时为 `None`。
+        image: Option<ImageBytes>,
+        fields: Vec<(String, String)>,
+    },
+    /// 分页文档（PDF）：前几页的图，加总页数。
+    Pages {
+        title: String,
+        info: String,
+        /// 每页一张编码好的图片。
+        pages: Vec<ImageBytes>,
+        total: u32,
     },
     /// 二进制文件的十六进制转储。
     Hex {
@@ -95,6 +115,8 @@ impl PreviewData {
         match self {
             PreviewData::Text { title, .. }
             | PreviewData::Image { title, .. }
+            | PreviewData::Details { title, .. }
+            | PreviewData::Pages { title, .. }
             | PreviewData::Hex { title, .. }
             | PreviewData::Listing { title, .. }
             | PreviewData::Markdown { title, .. }
@@ -213,6 +235,19 @@ impl Registry {
         self
     }
 
+    /// 插到 id 为 `before` 的那个前面；没有这个 id 就放到最后。宿主往内置序列里
+    /// 塞平台相关的 provider（系统缩略图、PDF）要用：它们得排在文本 / 十六进制之前，
+    /// 否则二进制文件早被十六进制接走了。
+    pub fn insert_before(mut self, before: &str, p: Box<dyn Provider>) -> Self {
+        let at = self
+            .providers
+            .iter()
+            .position(|x| x.id() == before)
+            .unwrap_or(self.providers.len());
+        self.providers.insert(at, p);
+        self
+    }
+
     /// 已注册的 provider id，按优先级。
     pub fn ids(&self) -> Vec<&'static str> {
         self.providers.iter().map(|p| p.id()).collect()
@@ -324,6 +359,29 @@ mod tests {
         assert_eq!(
             Registry::builtin().ids(),
             ["dir", "archive", "image", "audio", "markdown", "text", "hex"]
+        );
+    }
+
+    #[test]
+    fn 宿主的provider能插到指定位置前() {
+        struct P(&'static str);
+        impl Provider for P {
+            fn id(&self) -> &'static str {
+                self.0
+            }
+            fn can_handle(&self, _: &Source) -> bool {
+                false
+            }
+            fn preview(&self, _: &Source) -> Option<PreviewData> {
+                None
+            }
+        }
+        let r = Registry::builtin()
+            .insert_before("text", Box::new(P("pdf")))
+            .insert_before("no-such", Box::new(P("tail")));
+        assert_eq!(
+            r.ids(),
+            ["dir", "archive", "image", "audio", "markdown", "pdf", "text", "hex", "tail"]
         );
     }
 

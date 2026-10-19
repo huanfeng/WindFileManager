@@ -49,6 +49,8 @@ pub struct RgbaIcon {
 /// 取图标。`size_hint` 是期望边长（16 或 32），平台按最接近的档位给。
 #[cfg(windows)]
 pub fn file_icon_rgba(key: &IconKey, size_hint: u32) -> Option<RgbaIcon> {
+    // 与图标线程互斥：见 `crate::image_lock`
+    let _g = crate::image_lock();
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,

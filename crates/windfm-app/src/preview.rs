@@ -47,7 +47,13 @@ thread_local! {
 /// provider 注册表。构造一次就够——它没有状态，且 `Provider` 要求 `Send + Sync`。
 fn registry() -> &'static Registry {
     static R: OnceLock<Registry> = OnceLock::new();
-    R.get_or_init(Registry::builtin)
+    // 靠系统做的两种（PDF、缩略图 + 属性）插在文本之前：它们接的都是二进制文件，
+    // 排在后面就被十六进制先接走了
+    R.get_or_init(|| {
+        Registry::builtin()
+            .insert_before("text", Box::new(crate::preview_sys::PdfProvider))
+            .insert_before("text", Box::new(crate::preview_sys::DetailsProvider))
+    })
 }
 
 /// 预览的后台工：一条线程，**只做最新**的那个请求。
@@ -75,6 +81,8 @@ impl PreviewWorker {
         std::thread::Builder::new()
             .name("windfm-preview".into())
             .spawn(move || {
+                // 系统缩略图、文件属性、PDF 渲染都是 COM / WinRT
+                windfm_shell::init_thread_com();
                 while let Ok(first) = rx.recv() {
                     // 积压的一律丢掉，只留最后一个——见类型上的说明。
                     let mut r = first;
@@ -244,7 +252,12 @@ fn make_preview(vfs: &dyn windfm_vfs::Vfs, show_hidden: bool, path: &Path) -> Pr
         read_head: &read_head,
         list: &list,
     };
-    Preview::Data(registry().preview(&src))
+    let mut data = registry().preview(&src);
+    // 照片补上拍摄信息（相机、光圈、拍摄时间…）：系统属性里现成就有
+    if let PreviewData::Image { fields, .. } = &mut data {
+        *fields = crate::preview_sys::photo_fields(path, src.in_archive);
+    }
+    Preview::Data(data)
 }
 
 /// UI 线程收到后台的结果。目录条目在这里灌进预览槽、排好序，界面只拿到一个标题。
@@ -739,6 +752,74 @@ fn md_toggle(app: &Rc<AppCtx>) -> Element {
         })
 }
 
+/// 属性表：名称淡色、值正文色，可选中复制（视频编码、作者名、版本号常要拿走）。
+fn fields_view(fields: &[(String, String)]) -> Element {
+    let key = SpanStyle::new().fg(RichColor::Muted);
+    let mut doc = RichDoc::new();
+    for (k, v) in fields {
+        doc = doc.para(
+            Para::new()
+                .span(format!("{k}　"), key.clone())
+                .span(v.clone(), SpanStyle::new())
+                .hanging(24),
+        );
+    }
+    Element::rich(doc)
+}
+
+/// 一页 PDF：宽度撑满，高度按页面比例算。
+///
+/// 图片控件按原始像素尺寸测量，不会随宽度等比缩放；所以用一个只管"按宽给高"的
+/// 占位控件撑出格子，图片 `fill` 进去、按比例完整显示。
+fn page_view(png: &[u8]) -> Element {
+    let ratio = crate::preview_sys::png_size(png)
+        .map(|(w, h)| h as f32 / w as f32)
+        .unwrap_or(1.414);
+    let img = windui::render::image::Image::from_bytes(png).ok();
+    Element::leaf()
+        .widget(PageImage { img, ratio })
+        .width_match()
+        .border_role(Role::Divider, 1)
+}
+
+/// 一页：按可用宽度、页面比例定高，图片自己画。
+///
+/// 不用图片控件：它按原始像素尺寸测量（900×1273），塞进窄栏时要么撑出横向滚动，
+/// 要么在 stack 里把格子撑高、图片缩小后悬在中间。
+struct PageImage {
+    img: Option<windui::render::image::Image>,
+    ratio: f32,
+}
+
+impl windui::core::Widget for PageImage {
+    fn measure(
+        &self,
+        avail: windui::geometry::Size,
+        _style: &windui::style::Style,
+        _text: &mut dyn windui::text::TextEngine,
+    ) -> windui::geometry::Size {
+        windui::geometry::Size::new(avail.w, (avail.w as f32 * self.ratio).round() as i32)
+    }
+
+    fn paint(
+        &self,
+        bounds: windui::geometry::Rect,
+        _content: windui::geometry::Rect,
+        _focused: bool,
+        _enabled: bool,
+        canvas: &mut dyn windui::render::Canvas,
+        _style: &windui::style::Style,
+    ) {
+        if let Some(img) = &self.img {
+            canvas.draw_image(img, bounds, Fit::Contain, 0.0, 1.0);
+        }
+    }
+
+    fn on_event(&mut self, _ctx: &mut EventCtx, _ev: &windui::event::Event) -> bool {
+        false
+    }
+}
+
 /// 供 `host_signal` 重建的元素。
 pub fn build(app: &Rc<AppCtx>, p: Preview) -> Element {
     match p {
@@ -825,20 +906,59 @@ fn build_data(app: &Rc<AppCtx>, d: PreviewData) -> Element {
             title,
             info,
             source,
+            fields,
         } => {
             let img = match source {
                 ImageSource::File(p) => Element::image(p),
                 ImageSource::Bytes(b) => Element::image_bytes(&b.0),
             };
-            shell(
-                app,
-                title,
-                info_line(info),
+            let mut body = Element::col().fill().weight(1.0).spacing(10).child(
                 img.fill()
                     .weight(1.0)
                     .bg_role(Role::Surface)
                     .border_role(Role::Border, 1),
-            )
+            );
+            if !fields.is_empty() {
+                // 拍摄信息压在图下面，限高可滚：图才是主角
+                body = body.child(
+                    Element::scroll()
+                        .width_match()
+                        .height(150)
+                        .child(fields_view(&fields).width_match()),
+                );
+            }
+            shell(app, title, info_line(info), body)
+        }
+        PreviewData::Details {
+            title,
+            info,
+            image,
+            fields,
+        } => {
+            let mut col = Element::col().width_match().spacing(12);
+            if let Some(img) = image {
+                col = col.child(
+                    Element::image_bytes(&img.0)
+                        .width_match()
+                        .height(220)
+                        .fit(Fit::Contain),
+                );
+            }
+            if fields.is_empty() {
+                col = col.child(Element::label("系统没有这个文件的详细信息").fg_role(Role::TextMuted));
+            } else {
+                col = col.child(fields_view(&fields).width_match());
+            }
+            shell(app, title, info_line(info), scroll_box(col.padding(10)))
+        }
+        PreviewData::Pages {
+            title, info, pages, ..
+        } => {
+            let mut col = Element::col().width_match().spacing(10).padding(10);
+            for p in pages {
+                col = col.child(page_view(&p.0));
+            }
+            shell(app, title, info_line(info), scroll_box(col))
         }
         PreviewData::Info { title, lines } => {
             let mut col = Element::col().width_match().spacing(6);

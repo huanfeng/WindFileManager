@@ -8,7 +8,9 @@ pub mod ctxmenu;
 pub mod drives;
 pub mod icons;
 pub mod open;
+pub mod pdf;
 pub mod progress;
+pub mod props;
 pub mod recycle;
 pub mod thumb;
 
@@ -21,7 +23,9 @@ pub use ctxmenu::{show_shell_menu, MenuChoice};
 pub use drives::{list_drives, watch_drives, Drive, DriveKind};
 pub use icons::{file_icon_rgba, IconKey, RgbaIcon};
 pub use open::{open_default, open_terminal, run_tool, show_properties};
+pub use pdf::{render_pdf, PdfPages};
 pub use progress::{confirm_box, cursor_over_own_window, run_with_progress};
+pub use props::shell_properties;
 pub use recycle::recycle_available;
 pub use thumb::{big_icon_rgba, has_thumbnail, thumbnail_rgba};
 
@@ -39,6 +43,16 @@ pub(crate) fn shell_test_guard() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     init_thread_com();
     // 前一个测试 panic 会让锁中毒，但这里锁的只是"别同时调 shell"，没有被破坏的状态
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 向 shell 要图（文件图标、大图标、缩略图）的进程级互斥。
+///
+/// `SHGetImageList` 与 `SHGetFileInfo` 并发时后者会直接失败（见 `shell_test_guard`）。
+/// 原先所有取图都排在图标工作线程上，自然串行；快速预览也要取缩略图 / 大图标之后，
+/// 就有两条线程了，不锁的话列表里会偶发丢图标。每次取图只占几毫秒，串起来无感。
+pub(crate) fn image_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 

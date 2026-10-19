@@ -19,6 +19,8 @@ use crate::icons::{IconKey, RgbaIcon};
 /// 解码器了。
 #[cfg(windows)]
 pub fn thumbnail_rgba(path: &Path, size: u32) -> Option<RgbaIcon> {
+    // 与图标线程互斥：见 `crate::image_lock`
+    let _g = crate::image_lock();
     use windows::Win32::Foundation::SIZE;
     use windows::Win32::UI::Shell::{
         IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_RESIZETOFIT,
@@ -54,6 +56,8 @@ pub fn thumbnail_rgba(_path: &Path, _size: u32) -> Option<RgbaIcon> {
 /// 这两档存在系统图像列表里，得按图标索引去那儿取。
 #[cfg(windows)]
 pub fn big_icon_rgba(key: &IconKey, size: u32) -> Option<RgbaIcon> {
+    // 与图标线程互斥：见 `crate::image_lock`
+    let _g = crate::image_lock();
     use windows::Win32::UI::Controls::IImageList;
     use windows::Win32::UI::Shell::{
         SHGetFileInfoW, SHGetImageList, SHFILEINFOW, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES,
@@ -213,10 +217,14 @@ pub fn has_thumbnail(ext: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn wide_path(path: &Path) -> Vec<u16> {
+pub(crate) fn wide_path(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
+    // 正斜杠换成反斜杠：Win32 的文件 API 两种都认，shell 的解析名
+    // （SHCreateItemFromParsingName、属性库）只认反斜杠，`C:/x/y.mp4` 直接失败。
+    // 路径从会话文件、地址栏里来时常是正斜杠。
     path.as_os_str()
         .encode_wide()
+        .map(|c| if c == u16::from(b'/') { u16::from(b'\\') } else { c })
         .chain(std::iter::once(0))
         .collect()
 }
