@@ -14,6 +14,8 @@ const IMAGE_LIMIT: u64 = 32 * 1024 * 1024;
 const IMAGE_PIXEL_LIMIT: u64 = 40_000_000;
 /// 探测尺寸要读多少头部字节。
 const HEAD_FOR_DIMS: usize = 64 * 1024;
+/// 头部探不到尺寸时的第二次读取量。
+const HEAD_FOR_DIMS_RETRY: usize = 2 * 1024 * 1024;
 
 pub struct ImageProvider;
 
@@ -38,8 +40,16 @@ impl Provider for ImageProvider {
             let fmt = format_label(&data, &src.ext());
             (dims, fmt, ImageSource::Bytes(ImageBytes(data)))
         } else {
-            let (head, _) = (src.read_head)(HEAD_FOR_DIMS).ok()?;
-            let dims = image_dimensions(&head);
+            let (head, more) = (src.read_head)(HEAD_FOR_DIMS).ok()?;
+            let mut dims = image_dimensions(&head);
+            // JPEG 的尺寸在 SOF 段里，前面可能压着几百 KB 的 EXIF / XMP / 内嵌缩略图
+            // （系统壁纸、相机直出都常见），64 KB 头部探不到。再多读一些重试，
+            // 别把一张好好的照片让给十六进制
+            if dims.is_none() && more {
+                if let Ok((big, _)) = (src.read_head)(HEAD_FOR_DIMS_RETRY) {
+                    dims = image_dimensions(&big);
+                }
+            }
             let fmt = format_label(&head, &src.ext());
             (dims, fmt, ImageSource::File(src.path.to_path_buf()))
         };
@@ -72,6 +82,7 @@ impl Provider for ImageProvider {
             title,
             info,
             source,
+            fields: Vec::new(),
         })
     }
 }
@@ -117,6 +128,30 @@ fn image_dimensions(data: &[u8]) -> Option<(u32, u32)> {
 mod tests {
     use super::*;
     use crate::testing::Fake;
+
+    #[test]
+    fn jpeg前面压着大段exif时多读一些也要探出尺寸() {
+        // 2×2 的 JPEG，在 SOI 之后插一个约 100 KB 的 APP1 段：SOF 落在 64 KB 之外
+        let mut small = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(2, 2)
+            .write_to(&mut small, image::ImageFormat::Jpeg)
+            .unwrap();
+        let small = small.into_inner();
+        let mut big = small[..2].to_vec();
+        for _ in 0..2 {
+            let payload = vec![0u8; 50_000];
+            big.extend_from_slice(&[0xFF, 0xE1]);
+            big.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            big.extend_from_slice(&payload);
+        }
+        big.extend_from_slice(&small[2..]);
+        assert!(image_dimensions(&big[..HEAD_FOR_DIMS]).is_none(), "前提：64 KB 头部探不到");
+        let data = Fake::file("photo.jpg", &big).with(|s| ImageProvider.preview(s));
+        assert!(
+            matches!(&data, Some(PreviewData::Image { info, .. }) if info.contains("2 × 2")),
+            "{data:?}"
+        );
+    }
 
     /// 最小的合法 PNG：1×1 透明像素。
     const TINY_PNG: &[u8] = &[
