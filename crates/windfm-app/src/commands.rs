@@ -877,6 +877,10 @@ fn materialize(app: &Rc<AppCtx>, ctx: &mut EventCtx, path: &Path) -> Option<Path
 /// 不在压缩包里的路径返回 `None`——它本来就在磁盘上，无需解压。
 fn temp_extract_target(path: &Path) -> Option<PathBuf> {
     let (archive, rel) = windfm_vfs::split_archive_path(path)?;
+    // 包文件本身（rel 为空）是磁盘上的普通文件，不需要解压
+    if rel.is_empty() {
+        return None;
+    }
     let pkg = archive.file_name()?;
     Some(
         std::env::temp_dir()
