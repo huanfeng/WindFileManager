@@ -33,6 +33,48 @@ pub enum KindFilter {
     Dirs,
 }
 
+/// 在哪里搜。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Scope {
+    /// 全盘：只有 Everything 能做。
+    #[default]
+    All,
+    /// 这些目录及其子目录；`files` 是另外逐个核对的单个文件或目录本身
+    /// （「仅搜标记项」里标记的文件）。
+    Paths {
+        dirs: Vec<PathBuf>,
+        files: Vec<PathBuf>,
+    },
+}
+
+impl Scope {
+    pub fn dirs(dirs: Vec<PathBuf>) -> Self {
+        Scope::Paths {
+            dirs,
+            files: Vec::new(),
+        }
+    }
+
+    /// 去掉重复的、以及落在另一个目录之下的目录：不然同一处会被搜两遍。
+    fn normalized(&self) -> Self {
+        match self {
+            Scope::All => Scope::All,
+            Scope::Paths { dirs, files } => {
+                let mut out: Vec<PathBuf> = Vec::new();
+                for d in dirs {
+                    if !dirs.iter().any(|o| o != d && d.starts_with(o)) && !out.contains(d) {
+                        out.push(d.clone());
+                    }
+                }
+                Scope::Paths {
+                    dirs: out,
+                    files: files.clone(),
+                }
+            }
+        }
+    }
+}
+
 /// 用哪条路搜。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -366,13 +408,13 @@ fn needs_meta(q: &Query) -> bool {
     q.size_min.is_some() || q.size_max.is_some() || q.modified_after.is_some() || !q.include_hidden
 }
 
-/// 搜。`scope` 为 `None` 表示全盘（只有 Everything 能做）。`source` 由调用方定（它知道
-/// 范围是不是网络位置、设置里是否允许借力 Everything）；选了 Everything 但它没在跑 /
-/// 没回应，在有范围时退回遍历。
+/// 搜。全盘（[`Scope::All`]）只有 Everything 能做。`source` 由调用方定（它知道范围是不是
+/// 网络位置、设置里是否允许借力 Everything）；选了 Everything 但它没在跑 / 没回应，
+/// 在有范围时退回遍历。
 ///
 /// 回调在**本线程**上被调用；最后一定以一条 [`Event::Done`] 收尾。
 pub fn run(
-    scope: Option<&Path>,
+    scope: &Scope,
     q: &Query,
     source: Source,
     cancel: &AtomicBool,
@@ -390,8 +432,17 @@ pub fn run(
             return;
         }
     };
-    if source == Source::Everything {
-        match everything_search(scope, q, &matcher) {
+    let scope = scope.normalized();
+    let ev_dirs = match &scope {
+        Scope::All => Some(None),
+        // 只有单个文件要核对：用不着问 Everything
+        Scope::Paths { dirs, files } if files.is_empty() && !dirs.is_empty() => {
+            Some(Some(dirs.as_slice()))
+        }
+        Scope::Paths { .. } => None,
+    };
+    if let (Source::Everything, Some(dirs)) = (source, ev_dirs) {
+        match everything_search(dirs, q, &matcher) {
             Some(hits) => {
                 let truncated = hits.len() >= q.max_hits;
                 let hits: Vec<Hit> = hits.into_iter().take(q.max_hits).collect();
@@ -406,7 +457,7 @@ pub fn run(
                 });
                 return;
             }
-            None if scope.is_none() => {
+            None if dirs.is_none() => {
                 sink(Event::Done {
                     source,
                     truncated: false,
@@ -419,7 +470,7 @@ pub fn run(
             None => {}
         }
     }
-    let Some(root) = scope else {
+    let Scope::Paths { dirs, files } = &scope else {
         sink(Event::Done {
             source: Source::Walk,
             truncated: false,
@@ -428,19 +479,58 @@ pub fn run(
         });
         return;
     };
-    walk(root, q, &matcher, cancel, sink);
+    walk(dirs, files, q, &matcher, cancel, sink);
 }
 
-fn walk(root: &Path, q: &Query, m: &Matcher, cancel: &AtomicBool, sink: &mut dyn FnMut(Event)) {
+/// 单独核对一个路径（「仅搜标记项」里标记的文件）：不往下走，只看它本身合不合条件。
+fn check_one(path: &Path, q: &Query, m: &Matcher, excludes: &[Vec<char>]) -> Option<Hit> {
+    let md = std::fs::metadata(path).ok()?;
+    let name = path.file_name()?.to_string_lossy();
+    let is_dir = md.is_dir();
+    if excluded(&name, excludes) || (is_dir && m.dir_excluded(&name)) {
+        return None;
+    }
+    if !q.include_hidden && is_hidden(&name, &md) {
+        return None;
+    }
+    if !m.name_matches(&name, is_dir) {
+        return None;
+    }
+    let size = if is_dir { 0 } else { md.len() };
+    let modified = md.modified().ok();
+    attrs_match(q, is_dir, size, modified).then(|| Hit {
+        path: path.to_path_buf(),
+        is_dir,
+        size,
+        modified,
+    })
+}
+
+fn walk(
+    roots: &[PathBuf],
+    files: &[PathBuf],
+    q: &Query,
+    m: &Matcher,
+    cancel: &AtomicBool,
+    sink: &mut dyn FnMut(Event),
+) {
     let excludes = compile_excludes(q);
     let meta_needed = needs_meta(q);
-    let mut batch: Vec<Hit> = Vec::new();
+    let mut batch: Vec<Hit> = files
+        .iter()
+        .filter_map(|f| check_one(f, q, m, &excludes))
+        .take(q.max_hits)
+        .collect();
     let mut last_flush = Instant::now();
-    let (mut dirs, mut entries, mut hits) = (0u64, 0u64, 0usize);
-    let mut truncated = false;
+    let (mut dirs, mut entries, mut hits) = (0u64, 0u64, batch.len());
+    let mut truncated = hits >= q.max_hits;
     let mut cancelled = false;
-    // 广度优先：浅层的结果先出来，用户多半要找的就在附近
-    let mut queue: VecDeque<(PathBuf, u32)> = VecDeque::from([(root.to_path_buf(), 0)]);
+    // 广度优先：浅层的结果先出来，用户多半要找的就在附近。几个范围目录一起排进队列
+    let mut queue: VecDeque<(PathBuf, u32)> = if truncated {
+        VecDeque::new()
+    } else {
+        roots.iter().map(|r| (r.clone(), 0)).collect()
+    };
     'outer: while let Some((dir, depth)) = queue.pop_front() {
         if cancel.load(Ordering::Relaxed) {
             cancelled = true;
@@ -524,7 +614,7 @@ fn walk(root: &Path, q: &Query, m: &Matcher, cancel: &AtomicBool, sink: &mut dyn
     sink(Event::Progress {
         dirs,
         entries,
-        current: root.to_path_buf(),
+        current: roots.first().cloned().unwrap_or_default(),
     });
     sink(Event::Done {
         source: Source::Walk,
@@ -534,9 +624,10 @@ fn walk(root: &Path, q: &Query, m: &Matcher, cancel: &AtomicBool, sink: &mut dyn
     });
 }
 
-/// 问 Everything，再按这里的口径补筛。`None` = 没在跑 / 没回应 / 非 Windows。
+/// 问 Everything，再按这里的口径补筛。`scope` 为 `None` 是全盘。
+/// 返回 `None` = 没在跑 / 没回应 / 非 Windows。
 #[cfg(windows)]
-fn everything_search(scope: Option<&Path>, q: &Query, m: &Matcher) -> Option<Vec<Hit>> {
+fn everything_search(scope: Option<&[PathBuf]>, q: &Query, m: &Matcher) -> Option<Vec<Hit>> {
     if !crate::everything::available() {
         return None;
     }
@@ -553,12 +644,17 @@ fn everything_search(scope: Option<&Path>, q: &Query, m: &Matcher) -> Option<Vec
     } as u32;
     let raw = crate::everything::search_raw(&search, want, EVERYTHING_TIMEOUT)?;
     let excludes = compile_excludes(q);
-    let base_depth = scope.map_or(0, |s| s.components().count());
     let mut out = Vec::new();
     for h in raw {
-        if scope.is_some_and(|s| !h.path.starts_with(s)) {
-            continue;
-        }
+        // 落在哪个范围目录下（全盘时没有）
+        let root: Option<&Path> = match scope {
+            None => None,
+            Some(dirs) => match dirs.iter().find(|d| h.path.starts_with(d)) {
+                Some(d) => Some(d),
+                None => continue,
+            },
+        };
+        let base_depth = root.map_or(0, |s| s.components().count());
         let name = h
             .path
             .file_name()
@@ -574,7 +670,7 @@ fn everything_search(scope: Option<&Path>, q: &Query, m: &Matcher) -> Option<Vec
             }
         }
         if !excludes.is_empty() || m.has_excludes() {
-            let rel = scope
+            let rel = root
                 .and_then(|s| h.path.strip_prefix(s).ok())
                 .unwrap_or(&h.path);
             let n = rel.components().count();
@@ -605,17 +701,22 @@ fn everything_search(scope: Option<&Path>, q: &Query, m: &Matcher) -> Option<Vec
 }
 
 #[cfg(not(windows))]
-fn everything_search(_: Option<&Path>, _: &Query, _: &Matcher) -> Option<Vec<Hit>> {
+fn everything_search(_: Option<&[PathBuf]>, _: &Query, _: &Matcher) -> Option<Vec<Hit>> {
     None
 }
 
 /// 拼 Everything 查询串。用户输入每个词整体加引号：不让 `|`、`!`、`<>` 这些查询语言
 /// 符号把范围之外的结果带出来（Windows 文件名不含 `"`）。引号里通配符照样生效。
 #[cfg(windows)]
-fn everything_query(scope: Option<&Path>, q: &Query) -> String {
+fn everything_query(scope: Option<&[PathBuf]>, q: &Query) -> String {
     let mut parts: Vec<String> = Vec::new();
-    if let Some(d) = scope {
-        parts.push(crate::everything::dir_term(d));
+    match scope {
+        Some([d]) => parts.push(crate::everything::dir_term(d)),
+        Some(dirs) if !dirs.is_empty() => {
+            let terms: Vec<String> = dirs.iter().map(|d| crate::everything::dir_term(d)).collect();
+            parts.push(format!("<{}>", terms.join("|")));
+        }
+        _ => {}
     }
     if q.case_sensitive {
         parts.push("case:".into());
@@ -669,7 +770,7 @@ mod tests {
         let mut got = Vec::new();
         let mut done = None;
         run(
-            Some(root),
+            &Scope::dirs(vec![root.to_path_buf()]),
             q,
             Source::Walk,
             &AtomicBool::new(false),
@@ -765,6 +866,37 @@ mod tests {
     }
 
     #[test]
+    fn 多个范围_嵌套去重_单个文件() {
+        let d = tmp("multi");
+        let scope = Scope::Paths {
+            dirs: vec![d.join("sub"), d.join("sub/deep"), d.join("node_modules")],
+            files: vec![d.join("Report-2026.txt"), d.join("missing.txt")],
+        };
+        let mut got = Vec::new();
+        run(
+            &scope,
+            &q("report other"),
+            Source::Walk,
+            &AtomicBool::new(false),
+            &mut |ev| {
+                if let Event::Hits(h) = ev {
+                    got.extend(h.into_iter().map(|h| h.path));
+                }
+            },
+        );
+        got.sort();
+        let mut want = vec![
+            d.join("Report-2026.txt"),
+            d.join("node_modules").join("pkg").join("report.js"),
+            d.join("sub").join("deep").join("other.txt"),
+            d.join("sub").join("report-old.md"),
+        ];
+        want.sort();
+        assert_eq!(got, want, "sub/deep 落在 sub 下，只搜一遍；不存在的文件跳过");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn 掩码拆分() {
         let m = Masks::parse(r#"*.rs "my file";main | target\ *.bak"#);
         assert_eq!(m.include, vec!["*.rs", "my file", "main"]);
@@ -823,7 +955,7 @@ mod tests {
         let d = tmp("cancel");
         let mut cancelled = false;
         run(
-            Some(&d),
+            &Scope::dirs(vec![d.clone()]),
             &q(""),
             Source::Walk,
             &AtomicBool::new(true),
@@ -868,7 +1000,7 @@ mod tests {
             let mut got = Vec::new();
             let mut src = None;
             run(
-                Some(&d),
+                &Scope::dirs(vec![d.clone()]),
                 q,
                 Source::Everything,
                 &AtomicBool::new(false),

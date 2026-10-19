@@ -28,7 +28,7 @@ use windui::style::Style;
 use windui::text::{TextEngine, TextStyle};
 
 use windfm_core::format::human_size;
-use windfm_size::search::{Event, Hit, KindFilter, MatchMode, Query, Source};
+use windfm_size::search::{Event, Hit, KindFilter, MatchMode, Query, Scope, Source};
 
 use crate::app::{AppCtx, UiMsg};
 
@@ -53,7 +53,10 @@ const HISTORY_MAX: usize = 20;
 /// 搜索窗的全部状态。表单信号常驻，窗口重开时条件与结果都还在。
 pub struct SearchState {
     pub query: Signal<String>,
-    pub in_scope: Signal<bool>,
+    /// 位置：一个或几个目录，`;` 分隔，相对路径按活动栏当前目录算。空 = 全盘。
+    pub location: Signal<String>,
+    /// 只在活动栏的标记项里搜（标记的目录往下搜，标记的文件逐个核对），不看位置。
+    pub only_marked: Signal<bool>,
     pub engine: Signal<usize>,
     /// 名字按正则匹配（否则是 TC 的掩码写法）。
     pub regex: Signal<bool>,
@@ -91,7 +94,8 @@ impl SearchState {
     pub fn new() -> Self {
         Self {
             query: signal(String::new()),
-            in_scope: signal(true),
+            location: signal(String::new()),
+            only_marked: signal(false),
             engine: signal(0),
             regex: signal(false),
             case: signal(false),
@@ -139,9 +143,10 @@ impl SearchState {
     /// 表单此刻的全部条件拼成一个键（范围按活动栏路径算，由调用方带进来）。
     fn form_key(&self, scope: &Path) -> String {
         format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.query.get().trim(),
-            self.in_scope.get(),
+            self.location.get().trim(),
+            self.only_marked.get(),
             self.engine.get(),
             self.regex.get(),
             self.case.get(),
@@ -212,6 +217,9 @@ impl Row {
 }
 
 pub fn open(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
+    // 每次打开，位置都从活动栏当前目录起（TC 也是这样）；要别处再改
+    let here = app.pane(app.active_pane()).borrow().path.clone();
+    app.search.location.set(here.display().to_string());
     // 面板上已经打了快速搜索的字再按 Ctrl+F：把那几个字带进来直接搜子树，
     // "当前目录里没有、那就往下找"一气呵成。
     let initial = app.pane(app.active_pane()).borrow().quick_search.clone();
@@ -296,6 +304,46 @@ fn build_query(st: &SearchState) -> Result<Query, String> {
     })
 }
 
+/// 拆位置输入：`;` 分隔，可带引号；相对路径按 `here` 补全。
+fn parse_location(s: &str, here: &Path) -> Vec<PathBuf> {
+    s.split([';', '；'])
+        .map(|p| p.trim().trim_matches('"').trim())
+        .filter(|p| !p.is_empty())
+        .map(|p| here.join(p))
+        .collect()
+}
+
+/// 由表单定这次搜哪里。
+fn resolve_scope(app: &AppCtx, here: &Path) -> Result<Scope, String> {
+    let st = &app.search;
+    if !st.only_marked.get() {
+        let dirs = parse_location(&st.location.get(), here);
+        return Ok(if dirs.is_empty() {
+            Scope::All
+        } else {
+            Scope::dirs(dirs)
+        });
+    }
+    let p = app.pane(app.active_pane()).borrow();
+    let names = p.sel.marked_in_order(&p.entries);
+    if names.is_empty() {
+        return Err("活动栏里没有标记项".into());
+    }
+    let (mut dirs, mut files) = (Vec::new(), Vec::new());
+    for n in names {
+        let Some(e) = p.entries.iter().find(|e| e.name == n) else {
+            continue;
+        };
+        let path = p.path.join(&e.name);
+        if matches!(e.kind, windfm_core::EntryKind::Dir) {
+            dirs.push(path);
+        } else {
+            files.push(path);
+        }
+    }
+    Ok(Scope::Paths { dirs, files })
+}
+
 /// 范围是否在网络位置上（UNC 路径或映射的网络盘）——Everything 一般不索引这些。
 fn is_remote(app: &AppCtx, p: &Path) -> bool {
     p.to_string_lossy().starts_with(r"\\")
@@ -307,13 +355,19 @@ fn is_remote(app: &AppCtx, p: &Path) -> bool {
 }
 
 /// 按引擎选项与范围定这次走哪条路。
-fn pick_source(app: &AppCtx, scope: Option<&Path>) -> Source {
+fn pick_source(app: &AppCtx, scope: &Scope) -> Source {
     match app.search.engine.get() {
         1 => Source::Everything,
         2 => Source::Walk,
         _ => {
             let allowed = app.config.borrow().size_everything;
-            if allowed && !scope.is_some_and(|s| is_remote(app, s)) {
+            let remote = match scope {
+                Scope::All => false,
+                Scope::Paths { dirs, files } => {
+                    dirs.iter().chain(files).any(|d| is_remote(app, d))
+                }
+            };
+            if allowed && !remote {
                 Source::Everything
             } else {
                 Source::Walk
@@ -342,11 +396,17 @@ pub fn start(app: &Rc<AppCtx>) {
             .set("输入文件名的一部分；也可以只按大小或修改时间找".into());
         return;
     }
-    st.remember(&q.pattern);
     let here = app.pane(app.active_pane()).borrow().path.clone();
+    let scope = match resolve_scope(app, &here) {
+        Ok(s) => s,
+        Err(e) => {
+            st.status.set(e);
+            return;
+        }
+    };
+    st.remember(&q.pattern);
     *st.last_key.borrow_mut() = st.form_key(&here);
-    let scope: Option<PathBuf> = st.in_scope.get().then_some(here);
-    let source = pick_source(app, scope.as_deref());
+    let source = pick_source(app, &scope);
     let gen = st.gen.get() + 1;
     st.gen.set(gen);
     let cancel = Arc::new(AtomicBool::new(false));
@@ -366,9 +426,22 @@ pub fn start(app: &Rc<AppCtx>) {
     std::thread::Builder::new()
         .name("windfm-search".into())
         .spawn(move || {
-            windfm_size::search::run(scope.as_deref(), &q, source, &cancel, &mut |ev| {
+            let mut sink = |ev| {
                 let _ = tx.send(UiMsg::Search { gen, ev });
-            });
+            };
+            // 位置是手打的，写错了要明说，别默默搜出零条（在后台查：网络路径可能要等）
+            if let Scope::Paths { dirs, .. } = &scope {
+                if let Some(d) = dirs.iter().find(|d| !d.is_dir()) {
+                    sink(Event::Done {
+                        source,
+                        truncated: false,
+                        cancelled: false,
+                        error: Some(format!("位置不是一个能进入的目录：{}", d.display())),
+                    });
+                    return;
+                }
+            }
+            windfm_size::search::run(&scope, &q, source, &cancel, &mut sink);
         })
         .ok();
 }
@@ -548,17 +621,35 @@ fn content(app: Rc<AppCtx>) -> Element {
         .child(action);
 
     let show_opts = st.show_opts;
+    let only_marked = st.only_marked;
+    let location_row = Element::row()
+        .width_match()
+        .spacing(8)
+        .cross(Align::Center)
+        .child(
+            Element::label("位置")
+                .font_size(12.5)
+                .fg_role(Role::TextMuted),
+        )
+        .child(
+            Element::text_input(
+                st.location,
+                "目录，多个用 ; 分隔；留空 = 全盘（需要 Everything）",
+            )
+            .weight(1.0)
+            .height(28)
+            .enabled_when(move || !only_marked.get()),
+        )
+        .child(location_buttons(&app));
     let scope_row = Element::row()
         .width_match()
         .spacing(8)
         .cross(Align::Center)
-        .child(Element::checkbox("只在活动栏当前目录及子目录", st.in_scope))
-        .child(
-            Element::leaf()
-                .widget(ScopeLabel { app: app.clone() })
-                .weight(1.0)
-                .height(20),
-        )
+        .child(Element::checkbox(
+            "仅搜活动栏的标记项（忽略位置）",
+            st.only_marked,
+        ))
+        .child(Element::flex_spacer())
         .child(
             Element::label("引擎")
                 .font_size(12.0)
@@ -620,10 +711,100 @@ fn content(app: Rc<AppCtx>) -> Element {
         .spacing(8)
         .bg_role(Role::Bg)
         .child(top)
+        .child(location_row)
         .child(scope_row)
         .child(options(st).visible_when(move || show_opts.get()))
         .child(results)
         .child(status)
+}
+
+/// 位置框右边的三个按钮：`>>` 选目录（可多选，追加）、驱动器（追加盘符）、当前目录（复位）。
+fn location_buttons(app: &Rc<AppCtx>) -> Element {
+    let loc = app.search.location;
+    let only_marked = app.search.only_marked;
+    let append = move |p: &Path| {
+        let cur = loc.get();
+        let add = p.display().to_string();
+        let has = cur
+            .split([';', '；'])
+            .any(|s| s.trim().trim_matches('"').eq_ignore_ascii_case(&add));
+        if has {
+            return;
+        }
+        let cur = cur.trim().trim_end_matches([';', '；']).trim().to_string();
+        loc.set(if cur.is_empty() {
+            add
+        } else {
+            format!("{cur}; {add}")
+        });
+    };
+    let app_pick = app.clone();
+    let pick = Element::button(">>")
+        .small()
+        .tooltip("选择目录追加到位置（可多选）")
+        .on_click(move |ctx| {
+            let start = app_pick.pane(app_pick.active_pane()).borrow().path.clone();
+            let dlg = windui::platform::PickDialog::new()
+                .title("选择搜索位置")
+                .directory(&start);
+            ctx.request_pick_folders(dlg, move |picked| {
+                for p in picked.unwrap_or_default() {
+                    append(&p);
+                }
+            });
+        })
+        .enabled_when(move || !only_marked.get());
+    let app_drv = app.clone();
+    let drives = Element::button("驱动器")
+        .small()
+        .on_click(move |ctx| {
+            let list = app_drv.drives.borrow().clone();
+            let fixed: Vec<PathBuf> = list
+                .iter()
+                .filter(|d| d.kind == windfm_shell::DriveKind::Fixed)
+                .map(|d| d.path.clone())
+                .collect();
+            let mut items = vec![MenuItem::run(
+                "所有本地硬盘",
+                move |_| {
+                    loc.set(
+                        fixed
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join("; "),
+                    )
+                },
+                false,
+            )];
+            items.push(MenuItem::separator());
+            for d in list {
+                let label = if d.label.is_empty() {
+                    d.path.display().to_string()
+                } else {
+                    format!("{}  {}", d.path.display(), d.label)
+                };
+                items.push(MenuItem::run(label, move |_| append(&d.path), false));
+            }
+            let bounds = ctx.bounds();
+            ctx.show_dropdown_menu(bounds, items);
+        })
+        .enabled_when(move || !only_marked.get());
+    let app_here = app.clone();
+    let here = Element::button("当前目录")
+        .small()
+        .tooltip("位置复位为活动栏当前目录")
+        .on_click(move |_| {
+            let p = app_here.pane(app_here.active_pane()).borrow().path.clone();
+            loc.set(p.display().to_string());
+        })
+        .enabled_when(move || !only_marked.get());
+    Element::row()
+        .spacing(6)
+        .cross(Align::Center)
+        .child(pick)
+        .child(drives)
+        .child(here)
 }
 
 /// 输入框旁的「历史」：点开列出搜过的词，选中即填回并搜索。
@@ -852,50 +1033,6 @@ impl Widget for HeaderProbe {
                 &ts,
             );
         }
-    }
-}
-
-/// 范围那一行的当前目录：每次绘制现取活动栏的路径——窗口非模态，开着时用户随时
-/// 会在主窗换目录、换活动栏，构建时取一次的文字很快就过时。
-struct ScopeLabel {
-    app: Rc<AppCtx>,
-}
-
-impl Widget for ScopeLabel {
-    fn measure(&self, avail: Size, _s: &Style, _t: &mut dyn TextEngine) -> Size {
-        Size::new(avail.w, 20)
-    }
-
-    fn paint(
-        &self,
-        bounds: Rect,
-        _content: Rect,
-        _focused: bool,
-        _enabled: bool,
-        canvas: &mut dyn Canvas,
-        _style: &Style,
-    ) {
-        let th = windui::theme::current();
-        let path = self
-            .app
-            .pane(self.app.active_pane())
-            .borrow()
-            .path
-            .display()
-            .to_string();
-        crate::panel::draw_cell_text_styled(
-            canvas,
-            Rect::new(
-                bounds.x - crate::panel::CELL_PAD,
-                bounds.y,
-                bounds.w,
-                bounds.h,
-            ),
-            &path,
-            th.palette.text_muted,
-            TextAlign::Start,
-            &TextStyle::new(12.0),
-        );
     }
 }
 
@@ -1193,6 +1330,20 @@ mod tests {
         st.size_min.set("2M".into());
         st.size_max.set("1M".into());
         assert!(build_query(&st).is_err(), "下限大于上限要报错");
+    }
+
+    #[test]
+    fn 位置拆分() {
+        let here = Path::new(r"D:\work");
+        assert_eq!(
+            parse_location(r#" C:\a ; "D:\b c";；sub "#, here),
+            vec![
+                PathBuf::from(r"C:\a"),
+                PathBuf::from(r"D:\b c"),
+                PathBuf::from(r"D:\work\sub"),
+            ]
+        );
+        assert!(parse_location("  ;  ", here).is_empty(), "空 = 全盘");
     }
 
     #[test]
