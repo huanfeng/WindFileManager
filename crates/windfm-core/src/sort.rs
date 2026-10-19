@@ -139,7 +139,10 @@ pub fn sort_entries(entries: &mut [Entry], spec: &SortSpec) {
     // 闭包要被调 n log n 次，一个十万条目的中文目录就是上百万次查拼音表加分配。
     // 纯 ASCII 的名字 `key` 直接借出原串，这条路上一个字节都不分配。
     let col = collation();
-    let keys: Vec<Cow<str>> = entries.iter().map(|e| col.key(&e.name)).collect();
+    let keys: Vec<Cow<str>> = entries
+        .iter()
+        .map(|e| col.key(last_segment(&e.name)))
+        .collect();
 
     let ents = &*entries;
     let mut order: Vec<u32> = (0..ents.len() as u32).collect();
@@ -172,6 +175,12 @@ fn script_class(name: &str) -> u8 {
 /// 两条目的先后。`ka` / `kb` 是各自名字的排序键（见 [`Collation::key`]）。
 ///
 /// [`Collation::key`]: crate::collate::Collation::key
+/// 按名字排时比的那一段：名字带路径（搜索结果送到面板时名字是完整路径）就只比最后
+/// 一段，与面板上先显示的文件名一致。普通名字里没有分隔符，原样返回。
+fn last_segment(name: &str) -> &str {
+    name.rfind(['\\', '/']).map_or(name, |i| &name[i + 1..])
+}
+
 fn cmp_entries(a: &Entry, b: &Entry, ka: &str, kb: &str, spec: &SortSpec) -> Ordering {
     // `..` 永远最前
     match (a.is_parent(), b.is_parent()) {
@@ -190,8 +199,8 @@ fn cmp_entries(a: &Entry, b: &Entry, ka: &str, kb: &str, spec: &SortSpec) -> Ord
     let both_dirs = a.is_dir_like() && b.is_dir_like();
     // 先分档再比键：档位用**原名**判，键里的汉字早就变成拉丁字母了
     let by_name = || {
-        script_class(&a.name)
-            .cmp(&script_class(&b.name))
+        script_class(last_segment(&a.name))
+            .cmp(&script_class(last_segment(&b.name)))
             .then_with(|| natural_cmp(ka, kb))
     };
     let primary = match spec.key {
@@ -392,6 +401,20 @@ mod tests {
         sort_entries(&mut v, &spec);
         // 降序把目录间的名字序也反过来了——这与 TC 一致（整列反转）。
         assert_eq!(names(&v), vec!["b", "a", "l.txt", "s.txt"]);
+    }
+
+    #[test]
+    fn 名字是完整路径时按文件名排() {
+        let mut v = vec![
+            file(r"D:\a\zeta.txt", 1),
+            file(r"C:\z\alpha.txt", 1),
+            file(r"D:\m\Beta.txt", 1),
+        ];
+        sort_entries(&mut v, &SortSpec::default());
+        assert_eq!(
+            names(&v),
+            vec![r"C:\z\alpha.txt", r"D:\m\Beta.txt", r"D:\a\zeta.txt"]
+        );
     }
 
     #[test]

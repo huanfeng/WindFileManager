@@ -880,7 +880,7 @@ fn spawn_loader(pane: usize, vfs: VfsRef, tx: Sender<UiMsg>) -> mpsc::Sender<Loa
                 }
                 let t0 = Instant::now();
                 let result = vfs.list(&req.path, req.show_hidden).map(|mut v| {
-                    if req.path.parent().is_some() {
+                    if has_parent_entry(&req.path) {
                         v.push(Entry::parent());
                     }
                     sort_entries(&mut v, &req.sort);
@@ -1642,10 +1642,11 @@ impl AppCtx {
     }
 
     /// 刷新所有"当前目录与 `dirs` 之一相同"的面板——操作完成后源与目标都可能变了。
+    /// 显示搜索结果的面板一律刷新：结果散在各处，哪个目录变了都可能有它的份。
     pub fn refresh_showing(&self, dirs: &[PathBuf]) {
         for i in 0..2 {
             let cur = self.pane(i).borrow().path.clone();
-            if dirs.iter().any(|d| same_dir(d, &cur)) {
+            if windfm_vfs::results::is_results(&cur) || dirs.iter().any(|d| same_dir(d, &cur)) {
                 self.refresh(i);
             }
         }
@@ -2290,7 +2291,7 @@ impl AppCtx {
         let show_hidden = self.show_hidden.get();
         let opts = self.config.borrow().match_opts();
         let result = self.vfs.list(&path, show_hidden).map(|mut v| {
-            if path.parent().is_some() {
+            if has_parent_entry(&path) {
                 v.push(Entry::parent());
             }
             sort_entries(&mut v, &sort);
@@ -2959,8 +2960,16 @@ fn load_colors(dir: &Path) -> windfm_core::colors::ColorsConfig {
     }
 }
 
-/// 标签标题：目录名，根目录用盘符 / `/`。
+/// 列表首行要不要 `..`：根目录没有上级；搜索结果的虚拟目录也没有（上级键改作后退）。
+fn has_parent_entry(p: &Path) -> bool {
+    p.parent().is_some() && !windfm_vfs::results::is_results(p)
+}
+
+/// 标签标题：目录名，根目录用盘符 / `/`，搜索结果用它的名字。
 pub(crate) fn tab_title(p: &Path) -> String {
+    if windfm_vfs::results::is_results(p) {
+        return windfm_vfs::results::label(p).unwrap_or_else(|| "搜索结果".into());
+    }
     match p.file_name() {
         Some(n) => n.to_string_lossy().into_owned(),
         None => {

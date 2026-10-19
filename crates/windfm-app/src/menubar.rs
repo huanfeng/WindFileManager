@@ -314,6 +314,14 @@ pub struct Crumb {
 
 /// 把路径拆成段：`D:\a\b` → `[D:, a, b]`；Unix `/usr/bin` → `[/, usr, bin]`。
 pub fn crumbs_of(path: &Path) -> Vec<Crumb> {
+    // 搜索结果的虚拟目录只有一段：它的名字（拆开是一串无意义的内部路径）
+    if windfm_vfs::results::is_results(path) {
+        let label = windfm_vfs::results::label(path).unwrap_or_else(|| "已失效".into());
+        return vec![Crumb {
+            label: format!("搜索结果：{label}"),
+            path: path.to_path_buf(),
+        }];
+    }
     let mut out = Vec::new();
     for anc in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
         let label = match anc.file_name() {

@@ -3,6 +3,7 @@
 
 pub mod archive;
 pub mod local;
+pub mod results;
 pub mod walk;
 
 use std::io::{self, Read, Write};

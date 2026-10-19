@@ -77,10 +77,12 @@ impl Entry {
 }
 
 /// 把文件名拆成 (主名, 扩展名)。规则：最后一个点之后是扩展名；点在开头（`.bashrc`）或
-/// 结尾（`name.`）都不算。
+/// 结尾（`name.`）都不算。名字带路径时（搜索结果送到面板，名字是完整路径）只看最后
+/// 一段：`D:\a.b\Makefile` 没有扩展名。
 pub fn split_ext(name: &str) -> (&str, &str) {
+    let base = name.rfind(['\\', '/']).map_or(0, |i| i + 1);
     match name.rfind('.') {
-        Some(i) if i > 0 && i + 1 < name.len() => (&name[..i], &name[i + 1..]),
+        Some(i) if i > base && i + 1 < name.len() => (&name[..i], &name[i + 1..]),
         _ => (name, ""),
     }
 }
@@ -130,6 +132,10 @@ mod tests {
         assert_eq!(split_ext(".bashrc"), (".bashrc", ""));
         assert_eq!(split_ext("name."), ("name.", ""));
         assert_eq!(split_ext("noext"), ("noext", ""));
+        // 名字是完整路径（搜索结果送到面板）：只看最后一段
+        assert_eq!(split_ext(r"D:\a.b\Makefile"), (r"D:\a.b\Makefile", ""));
+        assert_eq!(split_ext(r"D:\a.b\x.rs"), (r"D:\a.b\x", "rs"));
+        assert_eq!(split_ext(r"D:\a\.bashrc"), (r"D:\a\.bashrc", ""));
     }
 
     #[test]

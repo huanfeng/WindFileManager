@@ -51,6 +51,22 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
     } else {
         AppCtx::other(pane)
     };
+    // 搜索结果的虚拟目录：没有"这个目录"可往里放东西；上级 / 根改作后退（回到送来之前）
+    let in_results = |i: usize| windfm_vfs::results::is_results(&app.pane(i).borrow().path);
+    match cmd {
+        Command::Up | Command::Root if in_results(pane) => {
+            return dispatch(app, ctx, Command::Back, pane);
+        }
+        Command::MkDir | Command::NewFile | Command::ClipboardPaste if in_results(pane) => {
+            ctx.toast("搜索结果不是目录，不能在这里新建或粘贴");
+            return true;
+        }
+        Command::Copy | Command::Move if in_results(other) => {
+            ctx.toast("目标栏是搜索结果，不能往里复制 / 移动");
+            return true;
+        }
+        _ => {}
+    }
     match cmd {
         Command::Enter => activate(app, ctx, pane),
         Command::EnterArchive => enter_archive(app, ctx, pane),
@@ -326,10 +342,17 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
                 return true;
             }
             let cur = app.pane(pane).borrow().path.clone();
-            // 目标栏在压缩包里时放到本栏目录
+            // 目标栏在压缩包里时放到本栏目录；本栏是搜索结果时放到第一项旁边
             let mut dest_dir = app.pane(other).borrow().path.clone();
-            if windfm_vfs::split_archive_path(&dest_dir).is_some() {
+            if windfm_vfs::split_archive_path(&dest_dir).is_some()
+                || windfm_vfs::results::is_results(&dest_dir)
+            {
                 dest_dir = cur.clone();
+            }
+            if windfm_vfs::results::is_results(&dest_dir) {
+                dest_dir = targets[0]
+                    .parent()
+                    .map_or(dest_dir.clone(), |p| p.to_path_buf());
             }
             let name = if targets.len() == 1 {
                 let n = targets[0]
@@ -1459,6 +1482,10 @@ pub fn submit_transfer(
     sources: Vec<PathBuf>,
     dest: PathBuf,
 ) {
+    if windfm_vfs::results::is_results(&dest) {
+        app.toast_err("搜索结果不是目录，不能往里复制 / 移动");
+        return;
+    }
     app.remember_dest(&dest);
     // 提示发往主窗（`app.toast_*`）：从对话框里调到这儿时对话框正要关，它自己的提示会丢
     // 压缩包文件本身对外是普通文件（metadata 不报目录），但作为复制目标它就是"包根目录"：

@@ -901,6 +901,9 @@ impl Default for CompositeFs {
 
 impl Vfs for CompositeFs {
     fn list(&self, dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
+        if crate::results::is_results(dir) {
+            return crate::results::list(dir, show_hidden);
+        }
         // 列包根 = 进入压缩包，这是包文件本身唯一走 ArchiveFs 的操作
         if split_archive_path(dir).is_some() {
             self.archive.list(dir, show_hidden)

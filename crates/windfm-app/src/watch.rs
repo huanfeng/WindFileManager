@@ -94,6 +94,11 @@ impl PaneWatcher {
     /// 改盯 `dir`（不阻塞：建监视器在监视线程上做）。
     /// 压缩包内的路径盯包所在的目录：包文件一变（打包、包内删除）面板就重列。
     pub fn watch(&self, dir: &Path) {
+        // 搜索结果不是一个目录，没有可盯的；操作完成后由 refresh_showing 刷新
+        if windfm_vfs::results::is_results(dir) {
+            let _ = self.cmds.send(Cmd::Watch(None));
+            return;
+        }
         let outer = windfm_vfs::split_archive_path(dir)
             .and_then(|(a, _)| a.parent().map(|p| p.to_path_buf()));
         let dir = outer.unwrap_or_else(|| dir.to_path_buf());

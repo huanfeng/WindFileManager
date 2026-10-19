@@ -784,6 +784,38 @@ fn on_window_key(app: &Rc<AppCtx>, ev: &windui::event::KeyEvent) -> bool {
     }
 }
 
+/// 送到面板：全部结果（按列表此刻的顺序）登记成一个虚拟目录，在活动栏里打开。
+/// 有标记时只送标记的那些。返回是否送出。
+pub fn feed_to_panel(app: &Rc<AppCtx>) -> bool {
+    let st = &app.search;
+    let paths: Vec<PathBuf> = st.rows.with(|v| {
+        let marked: Vec<PathBuf> = v
+            .iter()
+            .filter(|r| r.marked)
+            .map(|r| r.hit.path.clone())
+            .collect();
+        if marked.is_empty() {
+            v.iter().map(|r| r.hit.path.clone()).collect()
+        } else {
+            marked
+        }
+    });
+    if paths.is_empty() {
+        return false;
+    }
+    let q = st.query.get();
+    let label = if q.trim().is_empty() {
+        "按条件".to_string()
+    } else {
+        q.trim().to_string()
+    };
+    let dir = windfm_vfs::results::register(label, paths);
+    let pane = app.active_pane();
+    app.navigate(pane, dir, None, true);
+    app.refocus_panel();
+    true
+}
+
 fn selected_row(app: &AppCtx) -> Option<Row> {
     let st = &app.search;
     st.rows.with(|v| v.get(st.sel.get()).cloned())
@@ -948,6 +980,8 @@ fn content(app: Rc<AppCtx>) -> Element {
         .child(result_header(app.clone()))
         .child(list);
 
+    let rows = st.rows;
+    let app_feed = app.clone();
     let status = Element::row()
         .width_match()
         .spacing(10)
@@ -964,6 +998,17 @@ fn content(app: Rc<AppCtx>) -> Element {
                 .max_lines(1)
                 .font_size(12.0)
                 .fg_role(Role::TextSubtle),
+        )
+        .child(
+            Element::button("送到面板")
+                .small()
+                .tooltip("把结果作为一个列表在活动栏打开，可直接复制、移动、删除、打包")
+                .on_click(move |ctx| {
+                    if feed_to_panel(&app_feed) {
+                        ctx.request_close();
+                    }
+                })
+                .enabled_when(move || rows.with(|v| !v.is_empty())),
         );
 
     Element::col()
@@ -1481,6 +1526,7 @@ impl ResultList {
         let (app_v, app_e) = (self.app.clone(), self.app.clone());
         let (rv, re) = (row.clone(), row.clone());
         let (app_all, app_none) = (self.app.clone(), self.app.clone());
+        let app_feed = self.app.clone();
         let many = |s: &str| {
             if n > 1 {
                 format!("{s}（{n} 项）")
@@ -1521,6 +1567,19 @@ impl ResultList {
             MenuItem::run(
                 many("复制名称"),
                 move |ctx| ctx.clipboard_set(&names),
+                false,
+            ),
+            MenuItem::run(
+                if marked_count(st) > 0 {
+                    "标记项送到面板"
+                } else {
+                    "全部送到面板"
+                },
+                move |ctx| {
+                    if feed_to_panel(&app_feed) {
+                        ctx.request_close();
+                    }
+                },
                 false,
             ),
             MenuItem::separator(),
@@ -1934,6 +1993,51 @@ mod tests {
         sort_by_column(&st, 2);
         assert_eq!(names(&st), vec!["a10", "a9", "b"], "按大小升序");
         assert_eq!(st.sort.get(), Some((2, false)));
+    }
+
+    #[test]
+    fn 送到面板_名字是完整路径_操作对象是真实文件() {
+        let (root, dir, app) = crate::app::test_fixture::app_in_temp("feed");
+        let mk = |p: &Path| {
+            Row::new(
+                Hit {
+                    path: p.to_path_buf(),
+                    is_dir: p.is_dir(),
+                    size: 0,
+                    modified: None,
+                },
+                "%Y-%m-%d",
+            )
+        };
+        app.search
+            .rows
+            .set(vec![mk(&dir.join("a.txt")), mk(&dir.join("sub"))]);
+        app.search.query.set("a sub".into());
+        assert!(feed_to_panel(&app));
+        // navigate 是异步读的；测试里没有事件循环，改用同步读取
+        let v = app
+            .pane(0)
+            .borrow()
+            .pending_path
+            .clone()
+            .expect("已发起导航");
+        assert!(windfm_vfs::results::is_results(&v));
+        app.pane(0).borrow_mut().path = v.clone();
+        app.load_initial(0);
+        let p = app.pane(0).borrow();
+        assert!(p.entries.iter().all(|e| !e.is_parent()), "没有 ..");
+        assert_eq!(p.entries.len(), 2);
+        let mut all: Vec<PathBuf> = p.entries.iter().map(|e| p.path.join(&e.name)).collect();
+        all.sort();
+        assert_eq!(all, vec![dir.join("a.txt"), dir.join("sub")]);
+        assert_eq!(crate::app::tab_title(&v), "a sub");
+        assert_eq!(
+            crate::menubar::crumbs_of(&v)[0].label,
+            "搜索结果：a sub",
+            "地址栏只一段"
+        );
+        drop(p);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

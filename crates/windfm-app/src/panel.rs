@@ -326,6 +326,49 @@ fn ellipsize(text: &str, max_w: i32, mut measure: impl FnMut(&str) -> i32) -> St
 /// 两段同色时直接走 [`draw_cell_text`]。这不只是省一次绘制：分两段画时第二段的 x
 /// 由第一段的实测宽度决定，而"逐段测量再拼接"与"整串一次排版"在带字距调整的字体
 /// 下会差出一两像素。同色时那点偏差白白引进来，不划算。
+/// 完整路径的最后一段。
+fn base_name(full: &str) -> &str {
+    full.rfind(['\\', '/']).map_or(full, |i| &full[i + 1..])
+}
+
+/// 搜索结果栏的名称格：名字是完整路径，原样画只看得到一串相同的前缀。改为先画文件名
+/// （照常分段着色；有扩展名列时只画主名），紧跟着用淡色画所在目录。
+fn draw_result_name(
+    canvas: &mut dyn Canvas,
+    cell: Rect,
+    full: &str,
+    stem_only: bool,
+    ext: &str,
+    (fg, ext_fg, dir_fg): (Color, Color, Color),
+) {
+    let base = base_name(full);
+    let dir = full[..full.len() - base.len()].trim_end_matches(['\\', '/']);
+    let text = if stem_only {
+        windfm_core::entry::split_ext(base).0
+    } else {
+        base
+    };
+    let w = (canvas.measure_text(text, &text_style()).w + PAD * 2).min(cell.w);
+    draw_split_name(
+        canvas,
+        Rect::new(cell.x, cell.y, w, cell.h),
+        text,
+        ext,
+        fg,
+        ext_fg,
+    );
+    let rest = cell.w - w;
+    if rest > PAD * 4 {
+        draw_cell_text(
+            canvas,
+            Rect::new(cell.x + w, cell.y, rest, cell.h),
+            dir,
+            dir_fg,
+            Align::Start,
+        );
+    }
+}
+
 fn draw_split_name(
     canvas: &mut dyn Canvas,
     cell: Rect,
@@ -1985,6 +2028,8 @@ impl Widget for Body {
             }
         }
         let has_ext_col = p.columns.iter().any(|c| c.id == ColumnId::Ext);
+        // 搜索结果：名字是完整路径，画成「文件名 + 淡色的所在目录」
+        let results = windfm_vfs::results::is_results(&p.path);
         let (date_fmt, size_fmt, zebra) = {
             let c = self.app.config.borrow();
             (c.date_format.clone(), c.size_format, c.zebra)
@@ -2110,7 +2155,13 @@ impl Widget for Body {
                     ),
                     None => draw_fallback_icon(canvas, ix, iy, icon_px, e, pal),
                 }
-                let text = if e.is_parent() { ".." } else { &e.name };
+                let text = if e.is_parent() {
+                    ".."
+                } else if results {
+                    base_name(&e.name)
+                } else {
+                    &e.name
+                };
                 if p.view == ViewMode::Icons {
                     let top = row.y + 6 + icon_px + 2;
                     let h = (row.bottom() - top - 4).max(0);
@@ -2154,6 +2205,19 @@ impl Widget for Body {
                             ),
                             None => draw_fallback_icon(canvas, ix, iy, ICON, e, pal),
                         }
+                        let text_cell = Rect::new(cx + ICON + PAD, y, cw - ICON - PAD, ROW_H);
+                        if results && !e.is_parent() {
+                            let split_ext = if has_ext_col { "" } else { e.ext() };
+                            draw_result_name(
+                                canvas,
+                                text_cell,
+                                &e.name,
+                                has_ext_col,
+                                split_ext,
+                                (fg, ext_fg, pal.text_subtle),
+                            );
+                            continue;
+                        }
                         let text = if e.is_parent() {
                             ".."
                         } else if has_ext_col {
@@ -2161,7 +2225,6 @@ impl Widget for Body {
                         } else {
                             &e.name
                         };
-                        let text_cell = Rect::new(cx + ICON + PAD, y, cw - ICON - PAD, ROW_H);
                         // 有独立的"扩展名"列时名称列只剩主名，后缀色归那一列管，
                         // 这里就没有可分的了（传空后缀 → 走单段快路）。
                         let split_ext = if has_ext_col { "" } else { e.ext() };

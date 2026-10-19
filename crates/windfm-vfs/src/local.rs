@@ -35,6 +35,37 @@ fn attrs_of(md: &fs::Metadata, name: &str) -> Attrs {
     }
 }
 
+/// 由不跟随链接的元数据（`symlink_metadata` / `DirEntry::metadata`）组一条 [`Entry`]。
+/// `name` 由调用方定：普通目录里是文件名，搜索结果里是完整路径。
+pub(crate) fn entry_of(path: &Path, name: String, md: &fs::Metadata) -> Option<Entry> {
+    let base = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let attrs = attrs_of(md, &base);
+    let ft = md.file_type();
+    let kind = if ft.is_symlink() {
+        let to_dir = fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false);
+        EntryKind::Symlink { to_dir }
+    } else if ft.is_dir() {
+        EntryKind::Dir
+    } else {
+        EntryKind::File
+    };
+    let size = match kind {
+        EntryKind::File | EntryKind::Symlink { to_dir: false } => Some(md.len()),
+        _ => None,
+    };
+    Some(Entry {
+        name,
+        kind,
+        size,
+        modified: md.modified().ok(),
+        created: md.created().ok(),
+        attrs,
+    })
+}
+
 impl Vfs for LocalFs {
     fn list(&self, dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
         let rd = fs::read_dir(dir)?;
@@ -49,31 +80,13 @@ impl Vfs for LocalFs {
             // DirEntry::metadata 不跟随符号链接：Windows 直接用目录枚举带回的数据，零额外
             // 系统调用；Unix 是 lstat。
             let Ok(md) = de.metadata() else { continue };
-            let attrs = attrs_of(&md, &name);
-            if !show_hidden && (attrs.hidden || attrs.system) {
+            let Some(e) = entry_of(&de.path(), name, &md) else {
+                continue;
+            };
+            if !show_hidden && (e.attrs.hidden || e.attrs.system) {
                 continue;
             }
-            let ft = md.file_type();
-            let kind = if ft.is_symlink() {
-                let to_dir = fs::metadata(de.path()).map(|m| m.is_dir()).unwrap_or(false);
-                EntryKind::Symlink { to_dir }
-            } else if ft.is_dir() {
-                EntryKind::Dir
-            } else {
-                EntryKind::File
-            };
-            let size = match kind {
-                EntryKind::File | EntryKind::Symlink { to_dir: false } => Some(md.len()),
-                _ => None,
-            };
-            out.push(Entry {
-                name,
-                kind,
-                size,
-                modified: md.modified().ok(),
-                created: md.created().ok(),
-                attrs,
-            });
+            out.push(e);
         }
         Ok(out)
     }
