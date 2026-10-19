@@ -19,10 +19,10 @@ use windui::style::Style;
 use windui::text::{TextEngine, TextStyle};
 
 use windfm_core::format::{format_size, format_time};
-use windfm_core::{name_matches, Entry, SelectionMode, SortKey, SortOrder};
+use windfm_core::{name_matches, Command, Entry, SelectionMode, SortKey, SortOrder};
 use windfm_shell::IconKey;
 
-use crate::app::AppCtx;
+use crate::app::{AppCtx, PREVIEW_PANE};
 use crate::commands;
 
 // 行高与视图几何都归 `view` 模块管；这里 re-export 是为了不动 tree.rs 等处的引用。
@@ -585,6 +585,10 @@ impl Widget for Header {
                 }
                 true
             }
+            // 列菜单改的是"这一栏"的列设置并写回会话，预览列表没有这回事
+            PointerKind::Down if p.button == MouseButton::Right && self.pane == PREVIEW_PANE => {
+                true
+            }
             PointerKind::Down if p.button == MouseButton::Right => {
                 let items = commands::columns_menu_items(&self.app, self.pane);
                 ctx.show_context_menu(p.pos, items);
@@ -712,6 +716,120 @@ impl Body {
             swallow_char: None,
             rubber: None,
         }
+    }
+
+    /// 画的是快速预览里的目录列表（[`PREVIEW_PANE`]），不是两栏之一。
+    ///
+    /// 列表本身的手感（光标、标记、框选、快速搜索、拖出）照旧；"这一栏"语义的事另走：
+    /// 不抢活动栏、Enter 在预览里往下翻、键位命令只放行一张白名单（见 [`Self::preview_key`]）。
+    fn is_preview(&self) -> bool {
+        self.pane == PREVIEW_PANE
+    }
+
+    /// 预览列表上按下了一个键位命令。
+    ///
+    /// 只放行两类：作用在预览列表**自身**的（标记、过滤、复制路径 / 剪贴板、F5/F6 到
+    /// 活动栏），与本就不看"哪一栏"的全局命令（开关预览、命令面板…）。其余一律不接：
+    /// 删除、改名这类若照常分发，下标会落到活动栏上，误伤的是用户此刻没在看的东西。
+    fn preview_key(&mut self, ctx: &mut EventCtx, cmd: Command) -> bool {
+        let app = self.app.clone();
+        match cmd {
+            Command::Enter => {
+                app.focus_pane.set(Some(PREVIEW_PANE));
+                crate::preview::open_cursor(&app);
+            }
+            Command::Up => {
+                app.focus_pane.set(Some(PREVIEW_PANE));
+                crate::preview::open_parent(&app);
+            }
+            Command::Refresh => crate::preview::refresh(&app),
+            Command::Mark
+            | Command::MarkNext
+            | Command::MarkAll
+            | Command::UnmarkAll
+            | Command::InvertMark
+            | Command::MarkSameExt
+            | Command::QuickFilter
+            | Command::CopyNames
+            | Command::CopyFullPaths
+            | Command::CopyDirPath
+            | Command::ClipboardCopy
+            | Command::Copy
+            | Command::Move
+            | Command::SortByName
+            | Command::SortByExt
+            | Command::SortBySize
+            | Command::SortByDate => return commands::dispatch(&app, ctx, cmd, PREVIEW_PANE),
+            Command::QuickView
+            | Command::SwitchPane
+            | Command::CommandPalette
+            | Command::SearchFiles
+            | Command::Settings
+            | Command::QueueWindow
+            | Command::Help
+            | Command::About
+            | Command::Quit => return commands::dispatch(&app, ctx, cmd, app.active.get()),
+            _ => return false,
+        }
+        ctx.mark_layout_dirty();
+        ctx.mark_dirty_all();
+        true
+    }
+
+    /// 预览列表的右键菜单：不给系统菜单那一大套——那些动作都默认"这一栏"，
+    /// 放在预览里语义不清。只给预览里说得通的几项。
+    fn preview_menu(&self, ctx: &mut EventCtx, pos: Point) {
+        use windui::event::MenuItem;
+        let app = &self.app;
+        let has_target = !app.pane(PREVIEW_PANE).borrow().target_paths().is_empty();
+        let item = |label: &str, cmd: Command, enabled: bool| {
+            let a = app.clone();
+            MenuItem::run(
+                label,
+                move |ctx| {
+                    commands::dispatch(&a, ctx, cmd, PREVIEW_PANE);
+                },
+                !enabled,
+            )
+        };
+        let a_open = app.clone();
+        let a_here = app.clone();
+        let items = vec![
+            MenuItem::run(
+                "打开\tEnter",
+                move |ctx| {
+                    a_open.focus_pane.set(Some(PREVIEW_PANE));
+                    crate::preview::open_cursor(&a_open);
+                    ctx.mark_layout_dirty();
+                    ctx.mark_dirty_all();
+                },
+                false,
+            ),
+            MenuItem::run(
+                "在活动栏打开此处",
+                move |ctx| {
+                    let (dir, name) = {
+                        let p = a_here.pane(PREVIEW_PANE).borrow();
+                        let name = p
+                            .cursor_entry()
+                            .filter(|e| !e.is_parent())
+                            .map(|e| e.name.clone());
+                        (p.path.clone(), name)
+                    };
+                    let act = a_here.active.get();
+                    a_here.navigate(act, dir, name, true);
+                    ctx.mark_layout_dirty();
+                    ctx.mark_dirty_all();
+                },
+                false,
+            ),
+            MenuItem::separator(),
+            item("复制到活动栏\tF5", Command::Copy, has_target),
+            item("复制到剪贴板\tCtrl+C", Command::ClipboardCopy, has_target),
+            item("复制完整路径", Command::CopyFullPaths, has_target),
+            item("复制名称", Command::CopyNames, has_target),
+        ];
+        ctx.show_context_menu(pos, items);
     }
 
     /// 这一栏当前的网格几何。宽度得由调用方给——paint 有 bounds，事件里得问 ctx。
@@ -1146,6 +1264,10 @@ impl Body {
     }
 
     fn context_menu(&self, ctx: &mut EventCtx, pos: Point) {
+        if self.is_preview() {
+            self.preview_menu(ctx, pos);
+            return;
+        }
         commands::open_context_menu(&self.app, ctx, self.pane, pos, false);
     }
 
@@ -1298,7 +1420,9 @@ impl Body {
                     row,
                     bounds
                 );
-                self.app.active.set(self.pane);
+                if !self.is_preview() {
+                    self.app.active.set(self.pane);
+                }
                 ctx.request_focus();
                 if let Some(r) = row {
                     let with_mods = p.mods.ctrl || p.mods.shift;
@@ -1342,7 +1466,11 @@ impl Body {
                     if p.click_count >= 2 && !with_mods {
                         self.press = None;
                         self.pending_select = None;
-                        commands::activate(&self.app, ctx, self.pane);
+                        if self.is_preview() {
+                            self.preview_key(ctx, Command::Enter);
+                        } else {
+                            commands::activate(&self.app, ctx, self.pane);
+                        }
                     } else {
                         let draggable = self
                             .app
@@ -1383,6 +1511,25 @@ impl Body {
                     ctx.capture();
                     self.app.update_status(self.pane);
                 }
+                ctx.mark_dirty();
+                true
+            }
+            PointerKind::Down if p.button == MouseButton::Right && self.is_preview() => {
+                // 预览里不走 TC 的右键标记 / 长按：右键就是菜单，按资源管理器的选法
+                ctx.request_focus();
+                let Some(r) = row else { return true };
+                {
+                    let mut ps = self.app.pane(self.pane).borrow_mut();
+                    let entries = std::mem::take(&mut ps.entries);
+                    if !ps.sel.is_marked(&entries[r].name) {
+                        ps.sel.clear();
+                        ps.sel.set(&entries[r], true);
+                    }
+                    ps.sel.cursor = r;
+                    ps.entries = entries;
+                }
+                self.app.update_status(self.pane);
+                self.preview_menu(ctx, p.pos);
                 ctx.mark_dirty();
                 true
             }
@@ -1561,6 +1708,12 @@ impl Body {
                     self.scroll_to_cursor(ctx);
                     ctx.mark_layout_dirty();
                     ctx.mark_dirty();
+                } else if self.is_preview() {
+                    // 回到"跟着面板光标走"，焦点也还给面板
+                    self.app.focus_pane.set(Some(self.app.active.get()));
+                    crate::preview::browse_reset(&self.app);
+                    ctx.mark_layout_dirty();
+                    ctx.mark_dirty_all();
                 }
                 return true;
             }
@@ -1622,6 +1775,13 @@ impl Body {
             return false;
         };
         let cmd = self.app.keymap.borrow().lookup(&chord);
+        if self.is_preview() {
+            let used = cmd.is_some_and(|c| self.preview_key(ctx, c));
+            if used && !ev.alt {
+                self.swallow_char = trailing_char(ev.key);
+            }
+            return used;
+        }
         let used = match cmd {
             Some(cmd) => commands::dispatch(&self.app, ctx, cmd, self.pane),
             None => {
@@ -1737,7 +1897,10 @@ impl Widget for Body {
                 ctx.mark_layout_dirty();
             }
         }
-        self.app.pane_nodes[self.pane].set(Some(ctx.id()));
+        // 预览列表不是落点：拖进来要放到哪个目录、能不能写（压缩包）都说不清
+        if !self.is_preview() {
+            self.app.pane_nodes[self.pane].set(Some(ctx.id()));
+        }
         let pending = {
             let mut p = self.app.pane(self.pane).borrow_mut();
             std::mem::replace(&mut p.ensure_visible, false)
@@ -1759,7 +1922,7 @@ impl Widget for Body {
         let th = windui::theme::current();
         let pal = &th.palette;
         // 焦点跟着 Tab 走到这里时，活动面板随之更新（Cell，不触发重绘循环）。
-        if focused && self.app.active.get() != self.pane {
+        if focused && !self.is_preview() && self.app.active.get() != self.pane {
             self.app.active.set(self.pane);
         }
         let p = self.app.pane(self.pane).borrow();
@@ -1804,7 +1967,9 @@ impl Widget for Body {
                 // 图标模式：输入框压在名字那两行上，与格子同宽
                 ViewMode::Icons => (cur.x, cur.y + 6 + crate::view::ICON_IMAGE, cur.w),
             };
-            self.app.name_cell[self.pane].set(nc);
+            if !self.is_preview() {
+                self.app.name_cell[self.pane].set(nc);
+            }
         }
         let has_ext_col = p.columns.iter().any(|c| c.id == ColumnId::Ext);
         let (date_fmt, size_fmt, zebra) = {

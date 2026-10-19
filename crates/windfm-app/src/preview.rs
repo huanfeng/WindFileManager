@@ -10,18 +10,13 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::sync::OnceLock;
 
-use windui::core::{EventCtx, Widget};
-use windui::event::{Event, Key, MouseButton, PointerKind};
-use windui::geometry::{Point, Rect, Size};
 use windui::prelude::*;
-use windui::render::{Canvas, Paint};
-use windui::style::Style;
-use windui::text::{TextEngine, TextStyle};
 
+use windfm_core::{sort_entries, Entry};
 use windfm_preview::{ImageSource, PreviewData, Registry, Source};
 use windfm_vfs::VfsRef;
 
-use crate::app::AppCtx;
+use crate::app::{AppCtx, PREVIEW_PANE};
 
 /// 预览面板的完整状态：内容之外还有"正在读"这种只有界面才关心的态。
 #[derive(Clone, Debug)]
@@ -32,6 +27,16 @@ pub enum Preview {
         title: String,
     },
     Data(PreviewData),
+    /// 目录或压缩包：后台读好的条目，UI 线程收到后灌进 [`PREVIEW_PANE`] 那一槽，
+    /// 随即换成 [`Preview::Dir`]（见 [`deliver`]）。
+    Entries {
+        path: PathBuf,
+        entries: Vec<Entry>,
+    },
+    /// 目录列表已在预览槽里，界面用面板的表头与正文画它。
+    Dir {
+        title: String,
+    },
 }
 
 thread_local! {
@@ -76,7 +81,7 @@ impl PreviewWorker {
                         r = newer;
                     }
                     let p = match &r.path {
-                        Some(p) => Preview::Data(make_preview(vfs.as_ref(), r.show_hidden, p)),
+                        Some(p) => make_preview(vfs.as_ref(), r.show_hidden, p),
                         None => Preview::Empty,
                     };
                     if !deliver(r.gen, p) {
@@ -119,7 +124,6 @@ pub fn maybe_refresh(app: &Rc<AppCtx>) {
 /// "预览里的目录"单开一套读取逻辑，压缩包内的条目也就自然跟着能翻。
 pub fn browse_to(app: &Rc<AppCtx>, path: PathBuf) {
     *app.preview_browse.borrow_mut() = Some(path);
-    app.preview_cursor.set(0);
     refresh(app);
 }
 
@@ -129,7 +133,6 @@ pub fn browse_reset(app: &Rc<AppCtx>) {
         return;
     }
     *app.preview_browse.borrow_mut() = None;
-    app.preview_cursor.set(0);
     refresh(app);
 }
 
@@ -151,6 +154,16 @@ pub fn refresh(app: &Rc<AppCtx>) {
     // 递增代号：滚动很快时会有多个请求在路上，回来的结果对不上号就丢掉。
     let gen = app.preview_gen.get().wrapping_add(1);
     app.preview_gen.set(gen);
+    // 在预览列表里一层层翻时不换"正在读取"：那会把列表控件拆掉重建，焦点跟着没了，
+    // 下一个键就无处可去；读一层目录很快，留着旧列表等新的到来看着也更稳。
+    let in_list = app.preview_browse.borrow().is_some()
+        && app
+            .preview
+            .with(|v| matches!(v.first(), Some(Preview::Dir { .. })));
+    if in_list {
+        app.preview_worker.request(gen, path, app.show_hidden.get());
+        return;
+    }
     // 先把标题换成新目标、正文写"正在读取…"。不换的话，慢的那一下看着像光标没动；
     // 换成空白又会在每次按方向键时闪一下。
     app.preview.set(vec![match &path {
@@ -171,17 +184,18 @@ fn is_archive_root(path: &Path) -> bool {
     windfm_vfs::split_archive_path(path).is_some_and(|(a, rel)| rel.is_empty() && a == path)
 }
 
-/// 把 vfs 包装成 provider 认得的 [`Source`]，跑一遍注册表。
-fn make_preview(vfs: &dyn windfm_vfs::Vfs, show_hidden: bool, path: &Path) -> PreviewData {
+/// 目录与压缩包出条目（交给面板控件画），其余文件把 vfs 包装成 provider 认得的
+/// [`Source`]、跑一遍注册表。
+fn make_preview(vfs: &dyn windfm_vfs::Vfs, show_hidden: bool, path: &Path) -> Preview {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let Ok(md) = vfs.metadata(path) else {
-        return PreviewData::Info {
+        return Preview::Data(PreviewData::Info {
             title: name,
             lines: vec!["无法读取".into()],
-        };
+        });
     };
     // 压缩包在 vfs 眼里是文件（metadata 报 is_dir=false），只有 list 会进到包里去。
     // 认不认得这是个包由这一层判断——provider 不该知道 vfs 的路径规则。
@@ -191,6 +205,24 @@ fn make_preview(vfs: &dyn windfm_vfs::Vfs, show_hidden: bool, path: &Path) -> Pr
         .and_then(windfm_vfs::archive_format)
         .filter(|_| is_archive_root(path))
         .map(|f| f.label());
+    if md.is_dir || fmt.is_some() {
+        return match vfs.list(path, show_hidden) {
+            Ok(mut entries) => {
+                // 带上 `..`：预览里也能一路退回上一层，与面板手感一致
+                if path.parent().is_some() {
+                    entries.push(Entry::parent());
+                }
+                Preview::Entries {
+                    path: path.to_path_buf(),
+                    entries,
+                }
+            }
+            Err(e) => Preview::Data(PreviewData::Info {
+                title: name,
+                lines: vec![format!("无法读取: {e}")],
+            }),
+        };
+    }
 
     let read_head = |limit: usize| -> std::io::Result<(Vec<u8>, bool)> {
         windfm_preview::read_head(vfs.open_read(path)?, limit)
@@ -206,7 +238,83 @@ fn make_preview(vfs: &dyn windfm_vfs::Vfs, show_hidden: bool, path: &Path) -> Pr
         read_head: &read_head,
         list: &list,
     };
-    registry().preview(&src)
+    Preview::Data(registry().preview(&src))
+}
+
+/// UI 线程收到后台的结果。目录条目在这里灌进预览槽、排好序，界面只拿到一个标题。
+pub fn deliver(app: &Rc<AppCtx>, p: Preview) {
+    let p = match p {
+        Preview::Entries { path, entries } => {
+            let title = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            load_entries(app, path, entries);
+            Preview::Dir { title }
+        }
+        other => other,
+    };
+    // 预览列表手里的焦点随控件重建而失效：新的仍是列表就由它认领（`focus_pane`），
+    // 换成了文件预览就交还活动栏，免得按键无处可去
+    if app.focus_pane.get() == Some(PREVIEW_PANE) && !matches!(p, Preview::Dir { .. }) {
+        app.focus_pane.set(Some(app.active.get()));
+    }
+    app.preview.set(vec![p]);
+}
+
+/// 换上新列表。光标的去处：退回上一层时落在刚出来的那个子目录上（面板也是这样，
+/// 否则一层层往回退每次都得重新找）；同一个目录重读时留在原名字上；否则从头开始。
+fn load_entries(app: &Rc<AppCtx>, path: PathBuf, mut entries: Vec<Entry>) {
+    let opts = app.config.borrow().match_opts();
+    {
+        let mut p = app.pane(PREVIEW_PANE).borrow_mut();
+        sort_entries(&mut entries, &p.sort);
+        let keep = if p.path == path {
+            p.cursor_entry().map(|e| e.name.clone())
+        } else {
+            p.path
+                .strip_prefix(&path)
+                .ok()
+                .and_then(|rest| rest.components().next())
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        };
+        if p.path != path {
+            p.sel.clear();
+            p.clear_quick_search();
+        }
+        p.path = path;
+        p.set_listing(entries, &opts);
+        p.sel.cursor = 0;
+        if let Some(n) = keep {
+            p.cursor_to_name(&n);
+        }
+        p.ensure_visible = true;
+    }
+    app.update_status(PREVIEW_PANE);
+}
+
+/// 在预览列表里打开光标那一项：`..` 回上一层，目录 / 压缩包进去，文件换成它的预览。
+pub fn open_cursor(app: &Rc<AppCtx>) {
+    let target = {
+        let p = app.pane(PREVIEW_PANE).borrow();
+        let Some(e) = p.cursor_entry() else { return };
+        if e.is_parent() {
+            p.path.parent().map(Path::to_path_buf)
+        } else {
+            Some(p.path.join(&e.name))
+        }
+    };
+    if let Some(t) = target {
+        browse_to(app, t);
+    }
+}
+
+/// 回上一层：列表里是父目录；文件预览里就是它所在的那张列表。
+pub fn open_parent(app: &Rc<AppCtx>) {
+    let parent = parent_of(app.preview_at.borrow().as_deref());
+    if let Some(p) = parent {
+        browse_to(app, p);
+    }
 }
 
 /// 注册 `image` crate 的位图解码器。windui 内置只有 PNG 与 SVG，JPEG/GIF/BMP/WebP/ICO/TIFF
@@ -253,237 +361,6 @@ impl windui::render::ImageDecoder for BitmapDecoder {
     }
 }
 
-/// 预览列表的一行高。比面板的行矮一点：预览栏本来就窄，行距紧凑些一屏能多看几行。
-const LIST_ROW_H: i32 = 20;
-
-/// 预览里的条目列表：能用方向键走、Enter 进下一层、Backspace 回上一层。
-///
-/// 为什么值得做成一个控件而不是一列静态文字：压缩包的用处就在于"里面有什么"，
-/// 而只列根层的预览，对任何一个按目录组织的包（源码包、插件包、备份）都等于没说。
-/// 进层复用同一条预览通道（[`browse_to`]），所以包内嵌套的目录、包内的文本文件，
-/// 都自然跟着能看。
-struct ListBody {
-    app: Rc<AppCtx>,
-    rows: Vec<windfm_preview::ListRow>,
-    /// 这些行所属的目录；拼完整路径要用。
-    base: Option<PathBuf>,
-    hover: Option<usize>,
-}
-
-impl ListBody {
-    fn new(app: Rc<AppCtx>, rows: Vec<windfm_preview::ListRow>) -> Self {
-        let base = app.preview_at.borrow().clone();
-        Self {
-            app,
-            rows,
-            base,
-            hover: None,
-        }
-    }
-
-    fn row_at(&self, bounds: Rect, pos: Point) -> Option<usize> {
-        row_index_at(bounds, pos, self.rows.len())
-    }
-
-    fn path_of(&self, i: usize) -> Option<PathBuf> {
-        let base = self.base.as_ref()?;
-        let row = self.rows.get(i)?;
-        Some(base.join(&row.name))
-    }
-
-    /// 光标落在第 i 行并请求重绘。
-    fn set_cursor(&self, ctx: &mut EventCtx, i: usize) {
-        if self.rows.is_empty() {
-            return;
-        }
-        self.app.preview_cursor.set(i.min(self.rows.len() - 1));
-        ctx.mark_dirty();
-    }
-
-    /// 进到第 i 行指向的东西里去。
-    fn enter(&self, ctx: &mut EventCtx, i: usize) {
-        let Some(p) = self.path_of(i) else { return };
-        browse_to(&self.app, p);
-        ctx.mark_layout_dirty();
-        ctx.mark_dirty_all();
-    }
-
-    /// 回上一层。已经在最外层时什么都不做——再往上就走出预览的范围了。
-    fn up(&self, ctx: &mut EventCtx) {
-        let Some(parent) = parent_of(self.base.as_deref()) else {
-            return;
-        };
-        browse_to(&self.app, parent);
-        ctx.mark_layout_dirty();
-        ctx.mark_dirty_all();
-    }
-}
-
-impl Widget for ListBody {
-    fn measure(&self, avail: Size, _style: &Style, _text: &mut dyn TextEngine) -> Size {
-        Size::new(
-            avail.w,
-            (self.rows.len() as i32 * LIST_ROW_H).max(LIST_ROW_H),
-        )
-    }
-
-    fn paint(
-        &self,
-        bounds: Rect,
-        _content: Rect,
-        focused: bool,
-        _enabled: bool,
-        canvas: &mut dyn Canvas,
-        _style: &Style,
-    ) {
-        let th = windui::theme::current();
-        let pal = &th.palette;
-        let cursor = self.app.preview_cursor.get();
-        let cull = canvas.cull_rect().unwrap_or(bounds);
-        let first = ((cull.y - bounds.y).max(0) / LIST_ROW_H) as usize;
-        let last = (((cull.bottom() - bounds.y) / LIST_ROW_H) as usize + 1).min(self.rows.len());
-        for i in first..last {
-            let r = &self.rows[i];
-            let y = bounds.y + i as i32 * LIST_ROW_H;
-            let row = Rect::new(bounds.x, y, bounds.w, LIST_ROW_H);
-            let bg = if i == cursor {
-                // 没有焦点时用中性淡底：预览栏常常不是焦点所在，一直亮着强调色
-                // 会让人以为按键会打到这儿
-                Some(if focused {
-                    pal.accent.scale_alpha(0.22)
-                } else {
-                    pal.text.scale_alpha(0.07)
-                })
-            } else if self.hover == Some(i) {
-                Some(pal.text.scale_alpha(0.05))
-            } else {
-                None
-            };
-            if let Some(c) = bg {
-                canvas.fill_round_rect(
-                    row.x as f32 + 2.0,
-                    row.y as f32,
-                    row.w as f32 - 4.0,
-                    row.h as f32,
-                    4.0,
-                    &Paint::fill(c),
-                );
-            }
-            let fg = if r.is_dir { pal.text } else { pal.text_muted };
-            let name_w = (row.w - 78 - 116 - 16).max(40);
-            draw_preview_text(
-                canvas,
-                Rect::new(row.x + 4, y, name_w, LIST_ROW_H),
-                &r.name,
-                pal.text,
-                Align::Start,
-            );
-            draw_preview_text(
-                canvas,
-                Rect::new(row.x + 4 + name_w, y, 78, LIST_ROW_H),
-                &r.size,
-                fg,
-                Align::End,
-            );
-            draw_preview_text(
-                canvas,
-                Rect::new(row.x + 4 + name_w + 78, y, 116, LIST_ROW_H),
-                &r.time,
-                pal.text_muted,
-                Align::End,
-            );
-        }
-    }
-
-    fn on_event(&mut self, ctx: &mut EventCtx, ev: &Event) -> bool {
-        match ev {
-            Event::Pointer(p) => {
-                let bounds = ctx.bounds();
-                match p.kind {
-                    PointerKind::Move => {
-                        let h = self.row_at(bounds, p.pos);
-                        if h != self.hover {
-                            self.hover = h;
-                            ctx.mark_dirty();
-                        }
-                        false
-                    }
-                    PointerKind::Leave => {
-                        if self.hover.take().is_some() {
-                            ctx.mark_dirty();
-                        }
-                        false
-                    }
-                    PointerKind::Down if p.button == MouseButton::Left => {
-                        let Some(i) = self.row_at(bounds, p.pos) else {
-                            return false;
-                        };
-                        // 先拿焦点：不拿的话方向键与 Enter 会继续打到面板上
-                        ctx.request_focus();
-                        self.set_cursor(ctx, i);
-                        if p.click_count >= 2 {
-                            self.enter(ctx, i);
-                        }
-                        true
-                    }
-                    _ => false,
-                }
-            }
-            Event::Key(k) if k.pressed => {
-                let cursor = self.app.preview_cursor.get();
-                match k.key {
-                    Key::Up => {
-                        self.set_cursor(ctx, cursor.saturating_sub(1));
-                        true
-                    }
-                    Key::Down => {
-                        self.set_cursor(ctx, cursor + 1);
-                        true
-                    }
-                    Key::Home => {
-                        self.set_cursor(ctx, 0);
-                        true
-                    }
-                    Key::End => {
-                        self.set_cursor(ctx, self.rows.len().saturating_sub(1));
-                        true
-                    }
-                    Key::Enter => {
-                        self.enter(ctx, cursor);
-                        true
-                    }
-                    Key::Backspace => {
-                        self.up(ctx);
-                        true
-                    }
-                    // Esc 回到"跟着面板光标"，而不是留在翻进去的那一层
-                    Key::Escape => {
-                        browse_reset(&self.app);
-                        ctx.mark_layout_dirty();
-                        ctx.mark_dirty_all();
-                        true
-                    }
-                    _ => false,
-                }
-            }
-            _ => false,
-        }
-    }
-
-    fn focusable(&self) -> bool {
-        true
-    }
-}
-
-/// 点在列表的第几行上。落在列表之外（含最后一行下方的空白）返回 `None`。
-fn row_index_at(bounds: Rect, pos: Point, n: usize) -> Option<usize> {
-    if pos.x < bounds.x || pos.x >= bounds.right() || pos.y < bounds.y {
-        return None;
-    }
-    let i = ((pos.y - bounds.y) / LIST_ROW_H) as usize;
-    (i < n).then_some(i)
-}
-
 /// 上一层是哪儿。没有上一层（已在盘符根、或压根没有当前路径）就返回 `None`。
 ///
 /// 压缩包内的路径在这里不必特殊对待：vfs 把 `C:\\a.zip\\sub\\x` 当普通路径看，
@@ -493,56 +370,60 @@ fn parent_of(base: Option<&Path>) -> Option<PathBuf> {
     base?.parent().map(|p| p.to_path_buf())
 }
 
-/// 预览列表里的一格文字：等宽小字，放不下就截断。
-fn draw_preview_text(
-    canvas: &mut dyn Canvas,
-    cell: Rect,
-    text: &str,
-    color: windui::geometry::Color,
-    align: Align,
-) {
-    if text.is_empty() || cell.w <= 0 {
-        return;
-    }
-    let ts = TextStyle::new(12.0);
-    // 排版矩形远宽于单元格，逼文字排成一行；右对齐时把矩形的**右**沿贴上去，
-    // 并让引擎也按右对齐画——两头都对上，文字才落在该在的地方。详见 panel 里
-    // 的 `line_rect`，那儿有一次把它们"统一"成左对齐而画丢整列的教训。
-    const WIDE: i32 = 1 << 16;
-    let line = match align {
-        Align::End => Rect::new(cell.x + cell.w - WIDE, cell.y, WIDE, cell.h),
-        _ => Rect::new(cell.x, cell.y, WIDE, cell.h),
-    };
-    canvas.save();
-    canvas.clip_rect(cell);
-    canvas.draw_text(text, line, color, align, &ts);
-    canvas.restore();
-}
-
 const MONO: &str = "Consolas";
 
-/// 预览面板通用外壳：标题 + 信息行 + 一个带边框的滚动区。
-fn shell(title: String, info: String, body: Element) -> Element {
+/// 预览面板通用外壳：标题行 + 信息行 + 正文。
+///
+/// 在预览里点进过别处（[`browse_to`]）时，标题前多一个"上一层"钮：目录列表里有 `..`
+/// 可点，点进去的文件预览可没有，不给个出口就只能 Esc 整个退回去。
+fn shell(app: &Rc<AppCtx>, title: String, info: Element, body: Element) -> Element {
     let th = windui::theme::current();
-    let mut col = Element::col().fill().spacing(6).padding(10);
-    col = col.child(
+    let mut head = Element::row().width_match().spacing(4).cross(Align::Center);
+    if app.preview_browse.borrow().is_some() {
+        if let Some(icon) = crate::svg_icons::content("arrow-up", th.palette.text_muted) {
+            let app_up = app.clone();
+            head = head.child(
+                Element::icon_button_content(icon)
+                    .size(24, 22)
+                    .corner(5.0)
+                    .focusable(false)
+                    .tooltip("上一层（Backspace）")
+                    .on_click(move |ctx| {
+                        open_parent(&app_up);
+                        ctx.mark_layout_dirty();
+                        ctx.mark_dirty_all();
+                    }),
+            );
+        }
+    }
+    head = head.child(
         Element::label(title)
             .font_size(th.metrics.font_md)
-            .width_match()
+            .weight(1.0)
             .max_lines(1)
             .truncate(Truncate::Middle),
     );
-    if !info.is_empty() {
-        col = col.child(
-            Element::label(info)
-                .fg_role(Role::TextMuted)
-                .font_size(th.metrics.font_sm)
-                .width_match()
-                .max_lines(1)
-                .truncate(Truncate::End),
-        );
+    Element::col()
+        .fill()
+        .spacing(6)
+        .padding(10)
+        .child(head)
+        .child(info)
+        .child(body)
+}
+
+/// 信息行：淡色小字一行。
+fn info_line(info: String) -> Element {
+    let th = windui::theme::current();
+    if info.is_empty() {
+        return Element::leaf().width(0).height(0);
     }
-    col.child(body)
+    Element::label(info)
+        .fg_role(Role::TextMuted)
+        .font_size(th.metrics.font_sm)
+        .width_match()
+        .max_lines(1)
+        .truncate(Truncate::End)
 }
 
 /// 等宽正文：文本与十六进制转储共用。
@@ -565,14 +446,41 @@ fn mono_view(text: String) -> Element {
         .corner(6.0)
 }
 
-fn scroll_box(inner: Element) -> Element {
-    Element::scroll()
-        .fill()
-        .weight(1.0)
-        .bg_role(Role::Surface)
-        .border_role(Role::Divider, 1)
-        .corner(6.0)
-        .child(inner)
+/// 目录 / 压缩包：直接用面板的表头与正文控件，数据在 [`PREVIEW_PANE`] 那一槽。
+///
+/// 于是图标、列、点表头排序、拖列宽、快速搜索、标记、框选、拖到另一栏或资源管理器，
+/// 全都和主列表一个手感——自己再写一张"差不多"的列表，只会在每个细节上都差一点。
+/// 信息行绑的是这一槽的状态信号，标记几项、过滤词都实时反映在上面。
+fn dir_view(app: &Rc<AppCtx>, title: String) -> Element {
+    let header = Element::leaf()
+        .widget(crate::panel::Header::new(app.clone(), PREVIEW_PANE))
+        .width_match();
+    let body = Element::scroll().fill().weight(1.0).child(
+        Element::leaf()
+            .widget(crate::panel::Body::new(app.clone(), PREVIEW_PANE))
+            .width_match()
+            .reactive(),
+    );
+    let th = windui::theme::current();
+    let info = Element::label_signal(app.status[PREVIEW_PANE])
+        .fg_role(Role::TextMuted)
+        .font_size(th.metrics.font_sm)
+        .width_match()
+        .max_lines(1)
+        .truncate(Truncate::End);
+    shell(
+        app,
+        title,
+        info,
+        Element::col()
+            .fill()
+            .weight(1.0)
+            .bg_role(Role::Surface)
+            .border_role(Role::Divider, 1)
+            .corner(6.0)
+            .child(header)
+            .child(body),
+    )
 }
 
 /// 供 `host_signal` 重建的元素。
@@ -583,20 +491,19 @@ pub fn build(app: &Rc<AppCtx>, p: Preview) -> Element {
             .padding(12)
             .child(Element::label("Ctrl+Q 快速预览：把光标移到文件上").fg_role(Role::TextMuted)),
         Preview::Loading { title } => shell(
+            app,
             title,
-            "正在读取…".into(),
-            Element::col().fill().padding(12).child(
-                Element::label("正在读取…")
-                    .fg_role(Role::TextMuted)
-                    .font_size(12.0),
-            ),
+            info_line("正在读取…".into()),
+            Element::col().fill(),
         ),
         Preview::Data(d) => build_data(app, d),
+        Preview::Dir { title } => dir_view(app, title),
+        // 后台的原始结果，`deliver` 已经换成了 `Dir`，到不了这里
+        Preview::Entries { .. } => Element::col().fill(),
     }
 }
 
 fn build_data(app: &Rc<AppCtx>, d: PreviewData) -> Element {
-    let th = windui::theme::current();
     match d {
         PreviewData::Text {
             title,
@@ -609,26 +516,21 @@ fn build_data(app: &Rc<AppCtx>, d: PreviewData) -> Element {
             } else {
                 info
             };
-            shell(title, info, mono_view(body))
+            shell(app, title, info_line(info), mono_view(body))
         }
-        PreviewData::Hex { title, info, rows } => shell(title, info, mono_view(rows.join("\n"))),
+        PreviewData::Hex { title, info, rows } => {
+            shell(app, title, info_line(info), mono_view(rows.join("\n")))
+        }
+        // 目录与压缩包在 `make_preview` 里就分走了；provider 万一还给出清单，按文字列出
         PreviewData::Listing {
-            title,
-            info,
-            rows,
-            more,
+            title, info, rows, ..
         } => {
-            let info = if more > 0 {
-                format!("{info} · 只列前 {} 项", rows.len())
-            } else {
-                info
-            };
-            let body = Element::col().width_match().child(
-                Element::leaf()
-                    .widget(ListBody::new(app.clone(), rows))
-                    .width_match(),
-            );
-            shell(title, info, scroll_box(body))
+            let text = rows
+                .iter()
+                .map(|r| format!("{}\t{}\t{}", r.name, r.size, r.time))
+                .collect::<Vec<_>>()
+                .join("\n");
+            shell(app, title, info_line(info), mono_view(text))
         }
         PreviewData::Image {
             title,
@@ -640,8 +542,9 @@ fn build_data(app: &Rc<AppCtx>, d: PreviewData) -> Element {
                 ImageSource::Bytes(b) => Element::image_bytes(&b.0),
             };
             shell(
+                app,
                 title,
-                info,
+                info_line(info),
                 img.fill()
                     .weight(1.0)
                     .bg_role(Role::Surface)
@@ -649,18 +552,13 @@ fn build_data(app: &Rc<AppCtx>, d: PreviewData) -> Element {
             )
         }
         PreviewData::Info { title, lines } => {
-            let mut col = Element::col().fill().spacing(6).padding(10);
-            col = col.child(
-                Element::label(title)
-                    .font_size(th.metrics.font_md)
-                    .width_match(),
-            );
+            let mut col = Element::col().width_match().spacing(6);
             for l in lines {
                 if !l.is_empty() {
                     col = col.child(Element::label(l).fg_role(Role::TextMuted));
                 }
             }
-            col
+            shell(app, title, info_line(String::new()), col)
         }
     }
 }
@@ -668,27 +566,6 @@ fn build_data(app: &Rc<AppCtx>, d: PreviewData) -> Element {
 #[cfg(test)]
 mod browse_tests {
     use super::*;
-
-    #[test]
-    fn 命中落在正确的行上() {
-        let b = Rect::new(100, 50, 400, 200);
-        assert_eq!(row_index_at(b, Point::new(110, 50), 5), Some(0));
-        assert_eq!(
-            row_index_at(b, Point::new(110, 50 + LIST_ROW_H), 5),
-            Some(1)
-        );
-        // 最后一行的下方是空白，不是最后一行
-        assert_eq!(
-            row_index_at(b, Point::new(110, 50 + LIST_ROW_H * 5), 5),
-            None
-        );
-        // 列表之外
-        assert_eq!(row_index_at(b, Point::new(99, 60), 5), None);
-        assert_eq!(row_index_at(b, Point::new(110, 49), 5), None);
-        assert_eq!(row_index_at(b, Point::new(501, 60), 5), None);
-        // 空列表点哪儿都不命中
-        assert_eq!(row_index_at(b, Point::new(110, 60), 0), None);
-    }
 
     #[test]
     fn 上一层一路退到压缩包外() {
@@ -701,6 +578,73 @@ mod browse_tests {
         assert!(p2.ends_with("pkg.zip"), "退到包本身：{p2:?}");
         let p3 = parent_of(Some(&p2)).unwrap();
         assert!(p3.ends_with("a"), "再退就出了包：{p3:?}");
+    }
+
+    /// 后台工的那一趟在测试里同步做：按预览此刻的目标读一遍，交给 `deliver`。
+    fn pump(app: &Rc<AppCtx>) {
+        let at = app.preview_at.borrow().clone().expect("预览有目标");
+        deliver(app, make_preview(app.vfs.as_ref(), false, &at));
+    }
+
+    #[test]
+    fn 预览目录进二级再退回落在原子目录上() {
+        let (root, dir, app) = crate::app::test_fixture::app_in_temp("pv-dir");
+        std::fs::write(dir.join("sub").join("inner.txt"), b"x").unwrap();
+        app.quick_view.set(true);
+        browse_to(&app, dir.clone());
+        pump(&app);
+        assert!(app.preview.with(|v| matches!(v[0], Preview::Dir { .. })));
+        {
+            let p = app.pane(PREVIEW_PANE).borrow();
+            assert_eq!(p.path, dir);
+            let names: Vec<_> = p.entries.iter().map(|e| e.name.as_str()).collect();
+            assert!(names.contains(&"sub") && names.contains(&"a.txt"), "{names:?}");
+        }
+
+        // Enter 进子目录
+        app.pane(PREVIEW_PANE).borrow_mut().cursor_to_name("sub");
+        open_cursor(&app);
+        // 在列表里翻时不换"正在读取"——那会拆掉列表控件、丢焦点
+        assert!(app.preview.with(|v| matches!(v[0], Preview::Dir { .. })));
+        pump(&app);
+        assert_eq!(app.pane(PREVIEW_PANE).borrow().path, dir.join("sub"));
+        assert!(app
+            .pane(PREVIEW_PANE)
+            .borrow()
+            .entries
+            .iter()
+            .any(|e| e.name == "inner.txt"));
+
+        // 回上一层：光标落在刚出来的 sub 上，而不是回到第一行
+        open_parent(&app);
+        pump(&app);
+        let p = app.pane(PREVIEW_PANE).borrow();
+        assert_eq!(p.path, dir);
+        assert_eq!(p.cursor_entry().map(|e| e.name.as_str()), Some("sub"));
+        drop(p);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn 从预览列表打开文件后焦点交还活动栏() {
+        let (root, dir, app) = crate::app::test_fixture::app_in_temp("pv-file");
+        app.quick_view.set(true);
+        browse_to(&app, dir.clone());
+        pump(&app);
+        app.pane(PREVIEW_PANE).borrow_mut().cursor_to_name("a.txt");
+        // 列表控件在 Enter 时会这样认领焦点
+        app.focus_pane.set(Some(PREVIEW_PANE));
+        open_cursor(&app);
+        pump(&app);
+        assert!(app
+            .preview
+            .with(|v| matches!(v[0], Preview::Data(PreviewData::Text { .. }))));
+        // 文件预览里没有列表认领焦点，留着 Some(PREVIEW_PANE) 按键就无处可去
+        assert_eq!(app.focus_pane.get(), Some(app.active.get()));
+        // 文件预览的"上一层"回到它所在的列表
+        open_parent(&app);
+        assert_eq!(app.preview_browse.borrow().as_deref(), Some(dir.as_path()));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

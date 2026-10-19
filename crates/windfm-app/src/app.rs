@@ -349,6 +349,14 @@ impl PaneState {
 
 pub type PaneRef = Rc<RefCell<PaneState>>;
 
+/// 快速预览里那张目录 / 压缩包列表的数据槽：排在两栏之后的第三个 [`PaneState`]。
+///
+/// 预览列表复用面板的正文与表头控件（图标、列、排序、快速搜索、拖出全都现成），
+/// 它们按下标取数据，于是给预览也排一个下标。这一槽不是"栏"：没有标签、地址栏、
+/// 目录监视，也永远不会成为活动栏——凡是"这一栏"语义的地方（激活、键位命令、
+/// 就地改名）面板控件都对它另走一条路，见 `panel::Body::is_preview`。
+pub const PREVIEW_PANE: usize = 2;
+
 /// 测试夹具：临时目录 + 真 VFS 的 `AppCtx`。放这里而不是各测试模块自己搭，
 /// 是因为构造它要凑齐配置、会话、通道三样，抄第二遍就会开始走样。
 #[cfg(test)]
@@ -1218,7 +1226,8 @@ pub struct TabLabel {
 pub struct AppCtx {
     /// 每栏**当前**标签的状态。所有控件只持有这一个 Rc，切换标签是把状态换进换出，
     /// 界面树不重建。
-    pub panes: [PaneRef; 2],
+    /// 两栏 + 预览列表（[`PREVIEW_PANE`]）。
+    pub panes: [PaneRef; 3],
     /// 每栏的标签槽：当前标签那一格是 `None`（它的状态在 `panes` 里）。
     pub tabs: [RefCell<Vec<Option<PaneState>>>; 2],
     pub cur_tab: [Cell<usize>; 2],
@@ -1255,7 +1264,8 @@ pub struct AppCtx {
     /// 占位路径每次都在新目录里，旧的这份不会被误认。
     pub archive_drag: RefCell<Option<(Vec<PathBuf>, Vec<PathBuf>)>>,
     pub addr: [Signal<String>; 2],
-    pub status: [Signal<String>; 2],
+    /// 两栏的状态行 + 预览列表的（它显示在预览里，不在底部）。
+    pub status: [Signal<String>; 3],
     pub ratio: Signal<f32>,
     pub show_hidden: Cell<bool>,
     pub single_layout: Signal<bool>,
@@ -1275,8 +1285,6 @@ pub struct AppCtx {
     /// `Some` 时预览显示它而不是面板光标指向的东西——这就是"在预览里往下翻"。
     /// 面板光标一动就清空，回到跟着光标走：那时用户的注意力已经回到面板上了。
     pub preview_browse: RefCell<Option<PathBuf>>,
-    /// 预览列表里的光标行。换一层就归零。
-    pub preview_cursor: Cell<usize>,
     pub preview_worker: crate::preview::PreviewWorker,
     /// 面板内拖放进行中的状态。
     pub drag: RefCell<Option<DragState>>,
@@ -1410,9 +1418,16 @@ impl AppCtx {
         };
         let pane0 = mk_pane(0, &mut slots[0]);
         let pane1 = mk_pane(1, &mut slots[1]);
+        // 预览列表的列与排序取右栏的作底：起初总得有一套，之后在预览里点表头改了就各管各的
+        let preview_pane = {
+            let p1 = pane1.borrow();
+            let mut st = PaneState::new(PathBuf::new(), p1.sort, p1.columns.clone());
+            st.view = crate::view::ViewMode::Details;
+            Rc::new(RefCell::new(st))
+        };
         let [s0, s1] = slots;
         let app = Rc::new(AppCtx {
-            panes: [pane0, pane1],
+            panes: [pane0, pane1, preview_pane],
             tabs: [RefCell::new(s0), RefCell::new(s1)],
             cur_tab: [Cell::new(curs[0]), Cell::new(curs[1])],
             tab_labels: [signal(Vec::new()), signal(Vec::new())],
@@ -1462,7 +1477,7 @@ impl AppCtx {
             clipboard: RefCell::new(Clipboard::default()),
             archive_drag: RefCell::new(None),
             addr: [signal(String::new()), signal(String::new())],
-            status: [signal(String::new()), signal(String::new())],
+            status: [signal(String::new()), signal(String::new()), signal(String::new())],
             ratio: signal(session.ratio.clamp(0.1, 0.9)),
             single_layout: signal(false),
             show_tree: signal(session.tree_show),
@@ -1475,7 +1490,6 @@ impl AppCtx {
             preview_gen: Cell::new(0),
             preview_at: RefCell::new(None),
             preview_browse: RefCell::new(None),
-            preview_cursor: Cell::new(0),
             preview_worker,
             drag: RefCell::new(None),
             tab_rects: Default::default(),
@@ -1512,7 +1526,7 @@ impl AppCtx {
     }
 
     pub fn pane(&self, idx: usize) -> &PaneRef {
-        &self.panes[idx.min(1)]
+        &self.panes[idx.min(PREVIEW_PANE)]
     }
 
     pub fn other(idx: usize) -> usize {
@@ -2365,7 +2379,8 @@ impl AppCtx {
             UiMsg::Preview { gen, preview } => {
                 // 代号对不上 = 光标早就挪开了，这是一份过期结果。
                 if gen == self.preview_gen.get() {
-                    self.preview.set(vec![preview]);
+                    crate::preview::deliver(self, preview);
+                    ctx.mark_layout_dirty();
                     ctx.mark_dirty_all();
                 }
             }

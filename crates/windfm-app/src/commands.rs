@@ -45,7 +45,12 @@ pub fn is_enabled(app: &Rc<AppCtx>, cmd: Command, pane: usize) -> bool {
 }
 
 pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize) -> bool {
-    let other = AppCtx::other(pane);
+    // 预览列表的"另一栏"是活动栏：从预览里 F5 复制，就是复制到正在操作的那一栏
+    let other = if pane == crate::app::PREVIEW_PANE {
+        app.active.get()
+    } else {
+        AppCtx::other(pane)
+    };
     match cmd {
         Command::Enter => activate(app, ctx, pane),
         Command::EnterArchive => enter_archive(app, ctx, pane),
