@@ -520,12 +520,6 @@ fn draw_preview_text(
 }
 
 const MONO: &str = "Consolas";
-/// 排进富文本的行数上限。
-///
-/// 24 KB 的文本头最多也就几百行，超出的部分本来就在"只显示前 24 KB"之外。封顶是
-/// 因为富文本要给每一行排版并留下可选区的碎片，行数无上限时一个超长单行文件（压
-/// 成一行的 minified js、日志）会把这一帧拖住。
-const MAX_LINES: usize = 600;
 
 /// 预览面板通用外壳：标题 + 信息行 + 一个带边框的滚动区。
 fn shell(title: String, info: String, body: Element) -> Element {
@@ -551,25 +545,24 @@ fn shell(title: String, info: String, body: Element) -> Element {
     col.child(body)
 }
 
-/// 等宽逐行内容的滚动区：文本与十六进制转储共用。
+/// 等宽正文：文本与十六进制转储共用。
 ///
-/// 用富文本而不是一行一个 label，是为了能**划选复制**——预览里看到一段路径、一个
-/// 错误码、一串哈希，最想做的事就是把它取走。label 拼出来的一列文字看着一样，却
-/// 一个字也选不中。富文本控件自带跨行选区、双击选词、三击选段、Ctrl+A / Ctrl+C，
-/// 右键菜单里也有复制。
-fn mono_scroll(lines: impl Iterator<Item = String>) -> Element {
-    let style = SpanStyle::new().family(MONO).size(12.5);
-    let mut doc = RichDoc::new();
-    for (n, line) in lines.enumerate() {
-        if n >= MAX_LINES {
-            doc = doc.para(Para::new().span("…", style.clone()));
-            break;
-        }
-        // 空行也要占一行高，给个空格撑住
-        let text = if line.is_empty() { " ".into() } else { line };
-        doc = doc.para(Para::new().span(text, style.clone()));
-    }
-    scroll_box(Element::rich(doc).width_match().padding(8))
+/// 用只读多行输入框，是为了能**选中复制**——预览里看到一段路径、一个错误码、一串
+/// 哈希，最想做的事就是把它取走。比起富文本，它多了一个看得见的光标：方向键走、
+/// Shift+方向键扩选、Home/End、PageUp/PageDown 都照编辑器的习惯来，不只是鼠标划选。
+/// 不折行：代码与日志按原样的列对齐才看得懂，长行横向滚动。
+fn mono_view(text: String) -> Element {
+    Element::text_input(signal(text), "")
+        .multiline()
+        .wrap(false)
+        .read_only()
+        // 输入框默认把光标放在文末并滚过去跟着——预览要从头看
+        .select_range(0, 0)
+        .font_family(MONO)
+        .font_size(12.5)
+        .fill()
+        .weight(1.0)
+        .corner(6.0)
 }
 
 fn scroll_box(inner: Element) -> Element {
@@ -616,13 +609,9 @@ fn build_data(app: &Rc<AppCtx>, d: PreviewData) -> Element {
             } else {
                 info
             };
-            shell(
-                title,
-                info,
-                mono_scroll(body.lines().map(|l| l.to_string())),
-            )
+            shell(title, info, mono_view(body))
         }
-        PreviewData::Hex { title, info, rows } => shell(title, info, mono_scroll(rows.into_iter())),
+        PreviewData::Hex { title, info, rows } => shell(title, info, mono_view(rows.join("\n"))),
         PreviewData::Listing {
             title,
             info,
