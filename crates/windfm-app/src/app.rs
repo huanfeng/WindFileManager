@@ -1506,7 +1506,7 @@ impl AppCtx {
             theme: RefCell::new(None),
             closed_tabs: [RefCell::new(Vec::new()), RefCell::new(Vec::new())],
             dest_history: RefCell::new(Vec::new()),
-            search: crate::search::SearchState::new(),
+            search: crate::search::SearchState::with_history(session.search_history.clone()),
             update,
             recent_dirs: RefCell::new(recent_dirs),
             inline_rename: signal(Vec::new()),
@@ -2846,6 +2846,7 @@ impl AppCtx {
             tree_ratio: self.tree_ratio.get(),
             window_w: window.0,
             window_h: window.1,
+            search_history: self.search.history.borrow().clone(),
             ..Session::default()
         };
         for i in 0..2 {

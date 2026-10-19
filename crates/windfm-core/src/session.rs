@@ -75,6 +75,8 @@ pub struct Session {
     pub tree_ratio: f32,
     pub window_w: i32,
     pub window_h: i32,
+    /// 搜索文件窗口里搜过的词，新的在前。
+    pub search_history: Vec<String>,
 }
 
 impl Default for Session {
@@ -89,6 +91,7 @@ impl Default for Session {
             tree_ratio: 0.2,
             window_w: 1100,
             window_h: 700,
+            search_history: Vec::new(),
         }
     }
 }

@@ -16,12 +16,10 @@ use std::time::{Duration, Instant, SystemTime};
 /// 名字怎么匹配。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MatchMode {
-    /// 空格分词，每个词都要出现在名字里（Everything 的默认口径）。
+    /// TC 的掩码写法（见 [`Masks::parse`]）：空格或 `;` 分隔的掩码**任一**命中即可；
+    /// 不带 `*` / `?` 的掩码按包含（等于 `*x*`），带的要匹配整个名字；`|` 之后是排除。
     #[default]
-    Contains,
-    /// 空格分词；带 `*` / `?` 的词要匹配**整个**名字，不带的照旧按包含。
-    /// 于是 `*.rs main` = 扩展名是 rs、名字里有 main。
-    Wildcard,
+    Mask,
     /// 整个输入是一条正则，在名字里查找（不要求整名匹配，需要的话自己写 `^…$`）。
     Regex,
 }
@@ -124,13 +122,16 @@ const EVERYTHING_TIMEOUT: Duration = Duration::from_secs(5);
 /// 名字匹配器：由 [`Query`] 编出来，正则写错在这一步报。
 pub struct Matcher {
     kind: MatcherKind,
+    /// 排除的目录名（`|` 后以 `\` 结尾的掩码）：不列、也不往下走。已按大小写要求预处理。
+    dir_excludes: Vec<Vec<char>>,
+    case_sensitive: bool,
 }
 
 enum MatcherKind {
-    /// 每个词（已按大小写要求预处理）。
-    Words {
-        words: Vec<Word>,
-        case_sensitive: bool,
+    /// 掩码：`include` 任一命中（空 = 都算命中），且不中 `exclude` 任一。
+    Masks {
+        include: Vec<Word>,
+        exclude: Vec<Vec<char>>,
     },
     Regex(regex::Regex),
 }
@@ -140,66 +141,143 @@ enum Word {
     Glob(Vec<char>),
 }
 
+/// 把 TC 掩码写法拆开。`|` 之前是要找的，之后是排除的；掩码之间用空格或 `;` 分隔，
+/// 引号括起来的整段算一个（名字里带空格时用）。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Masks {
+    pub include: Vec<String>,
+    /// 排除的文件掩码。按通配整名匹配，不带通配符就是名字恰好等于它。
+    pub exclude_files: Vec<String>,
+    /// 排除的目录（掩码以 `\` 或 `/` 结尾，已去掉结尾的斜杠）。
+    pub exclude_dirs: Vec<String>,
+}
+
+impl Masks {
+    pub fn parse(s: &str) -> Self {
+        let (inc, exc) = s.split_once('|').unwrap_or((s, ""));
+        let mut m = Masks {
+            include: split_masks(inc),
+            ..Default::default()
+        };
+        for e in split_masks(exc) {
+            match e.strip_suffix(['\\', '/']) {
+                Some(d) if !d.is_empty() => m.exclude_dirs.push(d.to_string()),
+                Some(_) => {}
+                None => m.exclude_files.push(e),
+            }
+        }
+        m
+    }
+}
+
+fn split_masks(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    for c in s.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            ' ' | '\t' | ';' if !quoted => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 impl Matcher {
     pub fn new(q: &Query) -> Result<Self, String> {
-        let kind = match q.mode {
+        let fold = |s: &str| {
+            if q.case_sensitive {
+                s.to_string()
+            } else {
+                s.to_lowercase()
+            }
+        };
+        let (kind, dir_excludes) = match q.mode {
             MatchMode::Regex => {
                 let re = regex::RegexBuilder::new(q.pattern.trim())
                     .case_insensitive(!q.case_sensitive)
                     .build()
                     .map_err(|e| format!("正则写得不对：{e}"))?;
-                MatcherKind::Regex(re)
+                (MatcherKind::Regex(re), Vec::new())
             }
-            mode => {
-                let fold = |s: &str| {
-                    if q.case_sensitive {
-                        s.to_string()
-                    } else {
-                        s.to_lowercase()
-                    }
-                };
-                let words = q
-                    .pattern
-                    .split_whitespace()
+            MatchMode::Mask => {
+                let m = Masks::parse(&q.pattern);
+                let include = m
+                    .include
+                    .iter()
                     .map(|w| {
                         let w = fold(w);
-                        if mode == MatchMode::Wildcard && w.contains(['*', '?']) {
+                        if w.contains(['*', '?']) {
                             Word::Glob(w.chars().collect())
                         } else {
                             Word::Contains(w)
                         }
                     })
                     .collect();
-                MatcherKind::Words {
-                    words,
-                    case_sensitive: q.case_sensitive,
-                }
+                let chars = |v: &[String]| v.iter().map(|e| fold(e).chars().collect()).collect();
+                (
+                    MatcherKind::Masks {
+                        include,
+                        exclude: chars(&m.exclude_files),
+                    },
+                    chars(&m.exclude_dirs),
+                )
             }
         };
-        Ok(Self { kind })
+        Ok(Self {
+            kind,
+            dir_excludes,
+            case_sensitive: q.case_sensitive,
+        })
     }
 
-    /// 名字是否满足。空的搜索词匹配一切（只按其他条件筛）。
-    pub fn name_matches(&self, name: &str) -> bool {
+    fn fold<'a>(&self, name: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.case_sensitive {
+            name.into()
+        } else {
+            name.to_lowercase().into()
+        }
+    }
+
+    /// 名字是否满足。空的搜索词匹配一切（只按其他条件筛）。排除的文件掩码只对文件
+    /// 起作用，排除的目录见 [`Matcher::dir_excluded`]。
+    pub fn name_matches(&self, name: &str, is_dir: bool) -> bool {
         match &self.kind {
             MatcherKind::Regex(re) => re.is_match(name),
-            MatcherKind::Words {
-                words,
-                case_sensitive,
-            } => {
-                let folded;
-                let name = if *case_sensitive {
-                    name
-                } else {
-                    folded = name.to_lowercase();
-                    &folded
-                };
-                words.iter().all(|w| match w {
-                    Word::Contains(s) => name.contains(s.as_str()),
-                    Word::Glob(p) => glob_match(p, &name.chars().collect::<Vec<_>>()),
-                })
+            MatcherKind::Masks { include, exclude } => {
+                let name = self.fold(name);
+                let chars: Vec<char> = name.chars().collect();
+                let hit = include.is_empty()
+                    || include.iter().any(|w| match w {
+                        Word::Contains(s) => name.contains(s.as_str()),
+                        Word::Glob(p) => glob_match(p, &chars),
+                    });
+                hit && (is_dir || !exclude.iter().any(|p| glob_match(p, &chars)))
             }
         }
+    }
+
+    /// 这个目录是否被 `|` 后的 `名字\` 排除：它本身不列，也不往下走。
+    pub fn dir_excluded(&self, name: &str) -> bool {
+        if self.dir_excludes.is_empty() {
+            return false;
+        }
+        let chars: Vec<char> = self.fold(name).chars().collect();
+        self.dir_excludes.iter().any(|p| glob_match(p, &chars))
+    }
+
+    /// 有没有 `|` 之后的排除：Everything 那条路据此多要一些结果再筛。
+    fn has_excludes(&self) -> bool {
+        !self.dir_excludes.is_empty()
+            || matches!(&self.kind, MatcherKind::Masks { exclude, .. } if !exclude.is_empty())
     }
 }
 
@@ -385,7 +463,10 @@ fn walk(root: &Path, q: &Query, m: &Matcher, cancel: &AtomicBool, sink: &mut dyn
                 continue;
             }
             let is_dir = ft.is_dir();
-            let meta = if meta_needed || m.name_matches(&name) {
+            if is_dir && m.dir_excluded(&name) {
+                continue;
+            }
+            let meta = if meta_needed || m.name_matches(&name, is_dir) {
                 e.metadata().ok()
             } else {
                 None
@@ -397,7 +478,7 @@ fn walk(root: &Path, q: &Query, m: &Matcher, cancel: &AtomicBool, sink: &mut dyn
             if is_dir && !ft.is_symlink() && q.max_depth.is_none_or(|d| depth + 1 < d) {
                 queue.push_back((e.path(), depth + 1));
             }
-            if !m.name_matches(&name) {
+            if !m.name_matches(&name, is_dir) {
                 continue;
             }
             let size = if is_dir {
@@ -461,7 +542,11 @@ fn everything_search(scope: Option<&Path>, q: &Query, m: &Matcher) -> Option<Vec
     }
     let search = everything_query(scope, q);
     // 名字以外的条件在这边筛，会筛掉一部分：多要一些，免得筛完不够数却报"完整"
-    let want = if needs_meta(q) || !q.excludes.is_empty() || q.max_depth.is_some() {
+    let want = if needs_meta(q)
+        || !q.excludes.is_empty()
+        || m.has_excludes()
+        || q.max_depth.is_some()
+    {
         (q.max_hits.saturating_mul(4)).min(50_000)
     } else {
         q.max_hits
@@ -480,7 +565,7 @@ fn everything_search(scope: Option<&Path>, q: &Query, m: &Matcher) -> Option<Vec
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         // 名字再核一遍：Everything 的通配 / 正则方言与这里不尽相同，以这里为准
-        if !m.name_matches(&name) {
+        if !m.name_matches(&name, h.is_dir) {
             continue;
         }
         if let Some(d) = q.max_depth {
@@ -488,14 +573,16 @@ fn everything_search(scope: Option<&Path>, q: &Query, m: &Matcher) -> Option<Vec
                 continue;
             }
         }
-        if !excludes.is_empty() {
+        if !excludes.is_empty() || m.has_excludes() {
             let rel = scope
                 .and_then(|s| h.path.strip_prefix(s).ok())
                 .unwrap_or(&h.path);
-            if rel
-                .components()
-                .any(|c| excluded(&c.as_os_str().to_string_lossy(), &excludes))
-            {
+            let n = rel.components().count();
+            // 路径上的每一层目录（命中本身是目录时连它一起）都不能落在排除里
+            if rel.components().enumerate().any(|(i, c)| {
+                let c = c.as_os_str().to_string_lossy();
+                excluded(&c, &excludes) || ((i + 1 < n || h.is_dir) && m.dir_excluded(&c))
+            }) {
                 continue;
             }
         }
@@ -545,18 +632,17 @@ fn everything_query(scope: Option<&Path>, q: &Query) -> String {
                 parts.push(format!("regex:\"{p}\""));
             }
         }
-        MatchMode::Contains | MatchMode::Wildcard => {
-            for w in q.pattern.split_whitespace() {
-                let w = w.replace('"', "");
-                // 包含模式下用户打的 `*` / `?` 只当普通字符：Everything 不认转义，干脆去掉
-                let w = if q.mode == MatchMode::Contains {
-                    w.replace(['*', '?'], "")
-                } else {
-                    w
-                };
-                if !w.is_empty() {
-                    parts.push(format!("\"{w}\""));
-                }
+        // 只送要找的那部分，几个掩码用 `<a|b>` 取「或」；排除在这边筛
+        MatchMode::Mask => {
+            let words: Vec<String> = Masks::parse(&q.pattern)
+                .include
+                .into_iter()
+                .map(|w| format!("\"{}\"", w.replace('"', "")))
+                .collect();
+            match words.len() {
+                0 => {}
+                1 => parts.extend(words),
+                _ => parts.push(format!("<{}>", words.join("|"))),
             }
         }
     }
@@ -608,13 +694,22 @@ mod tests {
     }
 
     #[test]
-    fn 包含_多词_不区分大小写() {
+    fn 包含_多掩码取或_不区分大小写() {
         let d = tmp("contains");
         assert_eq!(
             names(&d, &q("REPORT")).0,
             vec!["Report-2026.txt", "report-old.md", "report.js"]
         );
-        assert_eq!(names(&d, &q("report 2026")).0, vec!["Report-2026.txt"]);
+        assert_eq!(
+            names(&d, &q("2026 other")).0,
+            vec!["Report-2026.txt", "other.txt"],
+            "空格分隔取「或」"
+        );
+        assert_eq!(
+            names(&d, &q("2026;other")).0,
+            vec!["Report-2026.txt", "other.txt"],
+            "; 与空格同义"
+        );
         let cs = Query {
             case_sensitive: true,
             ..q("Report")
@@ -626,16 +721,15 @@ mod tests {
     #[test]
     fn 通配符与正则() {
         let d = tmp("glob");
-        let w = Query {
-            mode: MatchMode::Wildcard,
-            ..q("*.txt")
-        };
-        assert_eq!(names(&d, &w).0, vec!["Report-2026.txt", "other.txt"]);
-        let w2 = Query {
-            mode: MatchMode::Wildcard,
-            ..q("*.txt rep")
-        };
-        assert_eq!(names(&d, &w2).0, vec!["Report-2026.txt"]);
+        assert_eq!(
+            names(&d, &q("*.txt")).0,
+            vec!["Report-2026.txt", "other.txt"]
+        );
+        assert_eq!(
+            names(&d, &q("*.txt *.md")).0,
+            vec!["Report-2026.txt", "other.txt", "report-old.md"]
+        );
+        assert_eq!(names(&d, &q("rep*.txt")).0, vec!["Report-2026.txt"]);
         let r = Query {
             mode: MatchMode::Regex,
             ..q(r"^report-\w+\.md$")
@@ -647,6 +741,36 @@ mod tests {
         };
         assert!(Matcher::new(&bad).is_err());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn 竖线之后排除() {
+        let d = tmp("pipe");
+        assert_eq!(
+            names(&d, &q("report | *.js")).0,
+            vec!["Report-2026.txt", "report-old.md"],
+            "排除文件掩码"
+        );
+        assert_eq!(
+            names(&d, &q("report | node_modules\\")).0,
+            vec!["Report-2026.txt", "report-old.md"],
+            "以反斜杠结尾的排除目录及其下一切"
+        );
+        assert_eq!(
+            names(&d, &q(r"| sub\ node_modules\ *.txt")).0,
+            Vec::<String>::new(),
+            "只有排除：剩下的全被排掉"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn 掩码拆分() {
+        let m = Masks::parse(r#"*.rs "my file";main | target\ *.bak"#);
+        assert_eq!(m.include, vec!["*.rs", "my file", "main"]);
+        assert_eq!(m.exclude_dirs, vec!["target"]);
+        assert_eq!(m.exclude_files, vec!["*.bak"]);
+        assert_eq!(Masks::parse("  ;; "), Masks::default());
     }
 
     #[test]
@@ -777,6 +901,8 @@ mod tests {
             ..q("report")
         });
         assert_eq!(got, vec!["Report-2026.txt", "report-old.md"]);
+        let (got, _) = run_ev(&q(r"*.md *.js | node_modules\"));
+        assert_eq!(got, vec!["report-old.md"], "取或 + 排除目录");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -786,14 +912,13 @@ mod tests {
         let s = everything_query(
             None,
             &Query {
-                mode: MatchMode::Wildcard,
                 kind: KindFilter::Files,
                 case_sensitive: true,
-                ..q("*.rs a|b")
+                ..q("*.rs main | *.bak")
             },
         );
-        assert_eq!(s, "case: file: \"*.rs\" \"a|b\"");
+        assert_eq!(s, "case: file: <\"*.rs\"|\"main\">", "多个掩码取或，排除不送");
         let s = everything_query(None, &q("x*y"));
-        assert_eq!(s, "\"xy\"", "包含模式下 * 不当通配");
+        assert_eq!(s, "\"x*y\"");
     }
 }

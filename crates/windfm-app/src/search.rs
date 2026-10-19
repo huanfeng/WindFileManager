@@ -37,7 +37,6 @@ const MAX_HITS: usize = 5000;
 
 /// 引擎选项（与分段控件的顺序一致）。
 const ENGINES: [&str; 3] = ["自动", "Everything", "遍历"];
-const MODES: [&str; 3] = ["包含", "通配符", "正则"];
 const KINDS: [&str; 3] = ["全部", "文件", "目录"];
 /// 修改时间：不限 / 最近 N 天。
 const AGES: [(&str, u64); 5] = [
@@ -48,13 +47,16 @@ const AGES: [(&str, u64); 5] = [
     ("1 年", 365),
 ];
 const DEFAULT_EXCLUDES: &str = ".git, node_modules, $RECYCLE.BIN, System Volume Information";
+/// 搜索词历史留几条。
+const HISTORY_MAX: usize = 20;
 
 /// 搜索窗的全部状态。表单信号常驻，窗口重开时条件与结果都还在。
 pub struct SearchState {
     pub query: Signal<String>,
     pub in_scope: Signal<bool>,
     pub engine: Signal<usize>,
-    pub mode: Signal<usize>,
+    /// 名字按正则匹配（否则是 TC 的掩码写法）。
+    pub regex: Signal<bool>,
     pub case: Signal<bool>,
     pub kind: Signal<usize>,
     pub hidden: Signal<bool>,
@@ -81,6 +83,8 @@ pub struct SearchState {
     pub hits: RefCell<Vec<Hit>>,
     /// 上次开始搜索时的条件（[`SearchState::form_key`]）：Enter 时条件没变就改为定位。
     last_key: RefCell<String>,
+    /// 搜过的词，新的在前。随会话保存。
+    pub history: RefCell<Vec<String>>,
 }
 
 impl SearchState {
@@ -89,7 +93,7 @@ impl SearchState {
             query: signal(String::new()),
             in_scope: signal(true),
             engine: signal(0),
-            mode: signal(0),
+            regex: signal(false),
             case: signal(false),
             kind: signal(0),
             hidden: signal(true),
@@ -110,7 +114,26 @@ impl SearchState {
             progress: Cell::new((0, 0)),
             hits: RefCell::new(Vec::new()),
             last_key: RefCell::new(String::new()),
+            history: RefCell::new(Vec::new()),
         }
+    }
+
+    pub fn with_history(history: Vec<String>) -> Self {
+        let st = Self::new();
+        *st.history.borrow_mut() = history;
+        st
+    }
+
+    /// 把这个词记进历史：挪到最前，去重，限长。
+    fn remember(&self, word: &str) {
+        let word = word.trim();
+        if word.is_empty() {
+            return;
+        }
+        let mut h = self.history.borrow_mut();
+        h.retain(|w| w != word);
+        h.insert(0, word.to_string());
+        h.truncate(HISTORY_MAX);
     }
 
     /// 表单此刻的全部条件拼成一个键（范围按活动栏路径算，由调用方带进来）。
@@ -120,7 +143,7 @@ impl SearchState {
             self.query.get().trim(),
             self.in_scope.get(),
             self.engine.get(),
-            self.mode.get(),
+            self.regex.get(),
             self.case.get(),
             self.kind.get(),
             self.hidden.get(),
@@ -246,10 +269,10 @@ fn build_query(st: &SearchState) -> Result<Query, String> {
     let depth = st.depth.get().round() as u32;
     Ok(Query {
         pattern: st.query.get().trim().to_string(),
-        mode: match st.mode.get() {
-            1 => MatchMode::Wildcard,
-            2 => MatchMode::Regex,
-            _ => MatchMode::Contains,
+        mode: if st.regex.get() {
+            MatchMode::Regex
+        } else {
+            MatchMode::Mask
         },
         case_sensitive: st.case.get(),
         kind: match st.kind.get() {
@@ -319,6 +342,7 @@ pub fn start(app: &Rc<AppCtx>) {
             .set("输入文件名的一部分；也可以只按大小或修改时间找".into());
         return;
     }
+    st.remember(&q.pattern);
     let here = app.pane(app.active_pane()).borrow().path.clone();
     *st.last_key.borrow_mut() = st.form_key(&here);
     let scope: Option<PathBuf> = st.in_scope.get().then_some(here);
@@ -452,7 +476,7 @@ fn content(app: Rc<AppCtx>) -> Element {
 
     let app_enter = app.clone();
     let app_key = app.clone();
-    let input = Element::text_input(query, "文件名的一部分…（空格分词）")
+    let input = Element::text_input(query, r"名字的一部分或掩码：*.txt *.md   | 之后排除：*.bak temp\")
         .width_match()
         .autofocus()
         .on_submit(move |ctx| {
@@ -519,6 +543,8 @@ fn content(app: Rc<AppCtx>) -> Element {
         .spacing(8)
         .cross(Align::Center)
         .child(input.weight(1.0))
+        .child(history_button(&app))
+        .child(Element::checkbox("正则", st.regex))
         .child(action);
 
     let show_opts = st.show_opts;
@@ -600,6 +626,45 @@ fn content(app: Rc<AppCtx>) -> Element {
         .child(status)
 }
 
+/// 输入框旁的「历史」：点开列出搜过的词，选中即填回并搜索。
+fn history_button(app: &Rc<AppCtx>) -> Element {
+    let th = windui::theme::current();
+    let Some(icon) = crate::svg_icons::content("history", th.palette.text_muted) else {
+        return Element::leaf().width(0).height(0);
+    };
+    let app = app.clone();
+    Element::icon_button_content(icon)
+        .size(30, 28)
+        .corner(6.0)
+        .focusable(false)
+        .tooltip("搜索历史")
+        .on_click(move |ctx| {
+            let words = app.search.history.borrow().clone();
+            let items: Vec<MenuItem> = if words.is_empty() {
+                vec![MenuItem::run("（还没有搜索历史）", |_| {}, false).enabled(false)]
+            } else {
+                words
+                    .into_iter()
+                    .map(|w| {
+                        let app = app.clone();
+                        MenuItem::run(
+                            w.clone(),
+                            move |ctx| {
+                                app.search.query.set(w.clone());
+                                start(&app);
+                                ctx.mark_layout_dirty();
+                                ctx.mark_dirty_all();
+                            },
+                            false,
+                        )
+                    })
+                    .collect()
+            };
+            let bounds = ctx.bounds();
+            ctx.show_dropdown_menu(bounds, items);
+        })
+}
+
 /// 「更多选项」那一块：两列网格，每格「标签 + 控件」。
 fn options(st: &SearchState) -> Element {
     let label = |s: &str| {
@@ -632,7 +697,6 @@ fn options(st: &SearchState) -> Element {
             Element::row()
                 .spacing(10)
                 .cross(Align::Center)
-                .child(Element::segmented(MODES.to_vec(), st.mode).font_size(12.0))
                 .child(Element::checkbox("区分大小写", st.case)),
         ),
         cell(
@@ -1114,7 +1178,7 @@ mod tests {
     fn 表单拼查询() {
         let st = SearchState::new();
         st.query.set("  foo bar ".into());
-        st.mode.set(2);
+        st.regex.set(true);
         st.kind.set(1);
         st.excludes.set("a, b；c".into());
         st.depth.set(3.0);
@@ -1129,6 +1193,19 @@ mod tests {
         st.size_min.set("2M".into());
         st.size_max.set("1M".into());
         assert!(build_query(&st).is_err(), "下限大于上限要报错");
+    }
+
+    #[test]
+    fn 历史_新的在前_去重_限长() {
+        let st = SearchState::with_history(vec!["a".into(), "b".into()]);
+        st.remember(" b ");
+        st.remember("");
+        assert_eq!(*st.history.borrow(), vec!["b", "a"]);
+        for i in 0..30 {
+            st.remember(&i.to_string());
+        }
+        assert_eq!(st.history.borrow().len(), HISTORY_MAX);
+        assert_eq!(st.history.borrow()[0], "29");
     }
 
     #[test]
