@@ -102,6 +102,10 @@ pub struct SearchState {
     last_key: RefCell<String>,
     /// 搜过的词，新的在前。随会话保存。
     pub history: RefCell<Vec<String>>,
+    /// 结果按哪一列排（[`columns`] 的下标）、是否倒序；`None` = 发现顺序。
+    pub sort: Cell<Option<(usize, bool)>>,
+    /// Shift 范围选的起点。
+    anchor: Cell<usize>,
 }
 
 impl SearchState {
@@ -138,6 +142,8 @@ impl SearchState {
             hits: RefCell::new(Vec::new()),
             last_key: RefCell::new(String::new()),
             history: RefCell::new(Vec::new()),
+            sort: Cell::new(None),
+            anchor: Cell::new(0),
         }
     }
 
@@ -203,6 +209,8 @@ impl Default for SearchState {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
     pub hit: Hit,
+    /// 被标记（多选）。跟着行走，排序后不乱。
+    pub marked: bool,
     name: String,
     dir: String,
     size: String,
@@ -232,6 +240,7 @@ impl Row {
             .unwrap_or_default();
         Self {
             hit,
+            marked: false,
             name,
             dir,
             size,
@@ -252,12 +261,14 @@ pub fn open(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
         start(app);
     }
     let app2 = app.clone();
+    let app_key = app.clone();
     ctx.open_window(
         Window::new("搜索文件", 860, 600)
             .icon(crate::svg_icons::window_icon())
             .resizable(true)
             .centered(true)
             .single("windfm.search")
+            .on_shortcut(move |_sc, ev| on_window_key(&app_key, &ev))
             .content(move || content(app2)),
     );
 }
@@ -507,6 +518,7 @@ pub fn start(app: &Rc<AppCtx>) {
     st.hits.borrow_mut().clear();
     st.rows.set(Vec::new());
     st.sel.set(0);
+    st.anchor.set(0);
     st.running.set(true);
     st.current.set(String::new());
     st.status.set(match source {
@@ -550,6 +562,7 @@ pub fn on_event(app: &AppCtx, gen: u64, ev: Event) {
             let new: Vec<Row> = hits.iter().cloned().map(|h| Row::new(h, &fmt)).collect();
             st.hits.borrow_mut().extend(hits);
             st.rows.update(|v| v.extend(new));
+            resort(st);
             st.status.set(running_text(st, elapsed));
         }
         Event::Progress {
@@ -625,6 +638,152 @@ fn go_to(app: &Rc<AppCtx>, row: &Row) {
     app.navigate(pane, parent.to_path_buf(), Some(row.name.clone()), true);
 }
 
+/// 按列排：名称、所在目录（同目录再按名称）、大小、修改时间。稳定排序，相同的保持发现顺序。
+fn sort_rows(rows: &mut [Row], col: usize, desc: bool) {
+    use windfm_core::natural_cmp;
+    rows.sort_by(|a, b| {
+        let o = match col {
+            1 => natural_cmp(&a.dir, &b.dir).then_with(|| natural_cmp(&a.name, &b.name)),
+            2 => a.hit.size.cmp(&b.hit.size),
+            3 => a.hit.modified.cmp(&b.hit.modified),
+            _ => natural_cmp(&a.name, &b.name),
+        };
+        if desc {
+            o.reverse()
+        } else {
+            o
+        }
+    });
+}
+
+/// 按当前排序重排（没排序就不动），光标跟着原来那一项。
+fn resort(st: &SearchState) {
+    let Some((col, desc)) = st.sort.get() else {
+        return;
+    };
+    let cur = st
+        .rows
+        .with(|v| v.get(st.sel.get()).map(|r| r.hit.path.clone()));
+    st.rows.update(|v| sort_rows(v, col, desc));
+    if let Some(cur) = cur {
+        if let Some(i) = st.rows.with(|v| v.iter().position(|r| r.hit.path == cur)) {
+            st.sel.set(i);
+            st.anchor.set(i);
+        }
+    }
+}
+
+/// 点表头：换列从升序起（修改时间从新到旧起），同一列再点翻转。
+fn sort_by_column(st: &SearchState, col: usize) {
+    let next = match st.sort.get() {
+        Some((c, desc)) if c == col => (col, !desc),
+        _ => (col, col == 3),
+    };
+    st.sort.set(Some(next));
+    resort(st);
+}
+
+/// 要操作的那些项：有标记用标记，否则用光标所在的一项（与面板的 F5/F8 同一口径）。
+fn target_rows(st: &SearchState) -> Vec<Row> {
+    st.rows.with(|v| {
+        let marked: Vec<Row> = v.iter().filter(|r| r.marked).cloned().collect();
+        if marked.is_empty() {
+            v.get(st.sel.get()).cloned().into_iter().collect()
+        } else {
+            marked
+        }
+    })
+}
+
+fn marked_count(st: &SearchState) -> usize {
+    st.rows.with(|v| v.iter().filter(|r| r.marked).count())
+}
+
+/// 鼠标点到第 `i` 行：Ctrl 切换这一项的标记，Shift 从起点到这里整段标记，都不按就只移光标
+/// 并清掉标记（资源管理器的口径）。
+fn click_row(st: &SearchState, i: usize, ctrl: bool, shift: bool) {
+    if shift {
+        let a = st.anchor.get();
+        let (lo, hi) = (a.min(i), a.max(i));
+        st.rows.update(|v| {
+            for (k, r) in v.iter_mut().enumerate() {
+                r.marked = (lo..=hi).contains(&k);
+            }
+        });
+    } else if ctrl {
+        let sel = st.sel.get();
+        st.rows.update(|v| {
+            // 头一次 Ctrl+点：原先光标那项算作已选，一并标上
+            if !v.iter().any(|r| r.marked) && sel != i {
+                if let Some(r) = v.get_mut(sel) {
+                    r.marked = true;
+                }
+            }
+            if let Some(r) = v.get_mut(i) {
+                r.marked = !r.marked;
+            }
+        });
+        st.anchor.set(i);
+    } else {
+        if marked_count(st) > 0 {
+            st.rows
+                .update(|v| v.iter_mut().for_each(|r| r.marked = false));
+        }
+        st.anchor.set(i);
+    }
+    st.sel.set(i);
+}
+
+/// Insert：切换光标项的标记并下移一行（TC 的手感）。
+fn toggle_and_down(st: &SearchState) {
+    let n = st.rows.with(|v| v.len());
+    if n == 0 {
+        return;
+    }
+    let i = st.sel.get().min(n - 1);
+    st.rows.update(|v| v[i].marked = !v[i].marked);
+    let next = (i + 1).min(n - 1);
+    st.sel.set(next);
+    st.anchor.set(next);
+}
+
+/// 全部标记 / 全部取消。
+fn mark_all(st: &SearchState, on: bool) {
+    st.rows.update(|v| v.iter_mut().for_each(|r| r.marked = on));
+}
+
+/// 搜索窗口里没被控件消费的键：F3 查看、F4 编辑、Insert 标记。焦点多半在输入框里，
+/// 这几个键它不用，会冒泡到这里。
+fn on_window_key(app: &Rc<AppCtx>, ev: &windui::event::KeyEvent) -> bool {
+    if !ev.pressed {
+        return false;
+    }
+    let st = &app.search;
+    match ev.key {
+        Key::F(3) | Key::F(4) => {
+            let Some(row) = selected_row(app) else {
+                return true;
+            };
+            if row.hit.is_dir {
+                st.status
+                    .set("目录没法查看 / 编辑；Enter 到活动栏里去看".into());
+                return true;
+            }
+            if let Err(e) =
+                crate::commands::view_or_edit_disk(app, &row.hit.path, ev.key == Key::F(4))
+            {
+                st.status.set(format!("打不开：{e}"));
+            }
+            true
+        }
+        Key::Insert => {
+            toggle_and_down(st);
+            true
+        }
+        _ => false,
+    }
+}
+
 fn selected_row(app: &AppCtx) -> Option<Row> {
     let st = &app.search;
     st.rows.with(|v| v.get(st.sel.get()).cloned())
@@ -665,14 +824,22 @@ fn content(app: Rc<AppCtx>) -> Element {
     .on_nav_key(move |ctx, ev| {
         let st = &app_key.search;
         let n = st.rows.with(|v| v.len());
+        let step = |to: usize, shift: bool| {
+            if shift {
+                click_row(st, to, false, true);
+            } else {
+                st.sel.set(to);
+                st.anchor.set(to);
+            }
+        };
         match ev.key {
             Key::Down if n > 0 => {
-                st.sel.set((st.sel.get() + 1).min(n - 1));
+                step((st.sel.get() + 1).min(n - 1), ev.shift);
                 ctx.mark_dirty_all();
                 true
             }
-            Key::Up => {
-                st.sel.set(st.sel.get().saturating_sub(1));
+            Key::Up if n > 0 => {
+                step(st.sel.get().saturating_sub(1), ev.shift);
                 ctx.mark_dirty_all();
                 true
             }
@@ -778,7 +945,7 @@ fn content(app: Rc<AppCtx>) -> Element {
         .bg_role(Role::Surface)
         .border_role(Role::Divider, 1)
         .corner(6.0)
-        .child(result_header())
+        .child(result_header(app.clone()))
         .child(list);
 
     let status = Element::row()
@@ -1140,7 +1307,7 @@ fn columns(x: i32, w: i32) -> [(i32, i32); 4] {
     [name, dir, size, time]
 }
 
-fn result_header() -> Element {
+fn result_header(app: Rc<AppCtx>) -> Element {
     let h = |s: &str| {
         Element::label(s)
             .font_size(12.0)
@@ -1153,14 +1320,45 @@ fn result_header() -> Element {
         .cross(Align::Center)
         .border_role(Role::Divider, 1)
         .border_edges(Edges::BOTTOM)
-        .child(Element::leaf().widget(HeaderProbe).width_match().height(28))
+        .child(
+            Element::leaf()
+                .widget(HeaderProbe { app })
+                .width_match()
+                .height(28),
+        )
         .child(h(""))
 }
 
-/// 表头：与行同一套列宽计算画出来，免得两边各算各的对不齐。
-struct HeaderProbe;
+/// 表头：与行同一套列宽计算画出来，免得两边各算各的对不齐。点一列按它排序。
+struct HeaderProbe {
+    app: Rc<AppCtx>,
+}
 
 impl Widget for HeaderProbe {
+    fn on_event(&mut self, ctx: &mut EventCtx, ev: &UiEvent) -> bool {
+        let UiEvent::Pointer(p) = ev else {
+            return false;
+        };
+        if p.kind != PointerKind::Down || p.button != MouseButton::Left {
+            return false;
+        }
+        let b = ctx.bounds();
+        let Some(col) = columns(b.x, b.w)
+            .iter()
+            .position(|(x, w)| p.pos.x >= *x && p.pos.x < x + w)
+        else {
+            return false;
+        };
+        sort_by_column(&self.app.search, col);
+        ctx.mark_layout_dirty();
+        ctx.mark_dirty_all();
+        true
+    }
+
+    fn cursor(&self) -> CursorShape {
+        CursorShape::Hand
+    }
+
     fn measure(&self, avail: Size, _s: &Style, _t: &mut dyn TextEngine) -> Size {
         Size::new(avail.w, 28)
     }
@@ -1177,12 +1375,21 @@ impl Widget for HeaderProbe {
         let th = windui::theme::current();
         let ts = TextStyle::new(12.0);
         let cols = columns(bounds.x, bounds.w);
-        for ((x, cw), (text, align)) in cols.iter().zip([
-            ("名称", TextAlign::Start),
-            ("所在目录", TextAlign::Start),
-            ("大小", TextAlign::End),
-            ("修改时间", TextAlign::Start),
-        ]) {
+        let sort = self.app.search.sort.get();
+        for (k, ((x, cw), (text, align))) in cols
+            .iter()
+            .zip([
+                ("名称", TextAlign::Start),
+                ("所在目录", TextAlign::Start),
+                ("大小", TextAlign::End),
+                ("修改时间", TextAlign::Start),
+            ])
+            .enumerate()
+        {
+            let text = match sort {
+                Some((c, desc)) if c == k => format!("{text} {}", if desc { "▼" } else { "▲" }),
+                _ => text.to_string(),
+            };
             let x = if *x == bounds.x {
                 x + PAD_L + ICON + 6
             } else {
@@ -1191,7 +1398,7 @@ impl Widget for HeaderProbe {
             crate::panel::draw_cell_text_styled(
                 canvas,
                 Rect::new(x - crate::panel::CELL_PAD, bounds.y, *cw, bounds.h),
-                text,
+                &text,
                 th.palette.text_muted,
                 align,
                 &ts,
@@ -1255,11 +1462,33 @@ impl ResultList {
     }
 
     fn context_menu(&self, ctx: &mut EventCtx, row: Row, pos: Point) {
+        let st = &self.app.search;
+        let targets = target_rows(st);
+        let n = targets.len();
         let app = self.app.clone();
         let r1 = row.clone();
         let r2 = row.clone();
-        let full = row.hit.path.display().to_string();
-        let name = row.name.clone();
+        let paths = targets
+            .iter()
+            .map(|r| r.hit.path.display().to_string())
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        let names = targets
+            .iter()
+            .map(|r| r.name.clone())
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        let (app_v, app_e) = (self.app.clone(), self.app.clone());
+        let (rv, re) = (row.clone(), row.clone());
+        let (app_all, app_none) = (self.app.clone(), self.app.clone());
+        let many = |s: &str| {
+            if n > 1 {
+                format!("{s}（{n} 项）")
+            } else {
+                s.to_string()
+            }
+        };
+        let file = !row.hit.is_dir;
         let items = vec![
             MenuItem::run("在活动栏中定位", move |_| go_to(&app, &r1), false),
             MenuItem::run(
@@ -1271,9 +1500,37 @@ impl ResultList {
                 },
                 false,
             ),
+            MenuItem::run(
+                "查看\tF3",
+                move |ctx| crate::commands::view_or_edit(&app_v, ctx, &rv.hit.path, false),
+                false,
+            )
+            .enabled(file),
+            MenuItem::run(
+                "编辑\tF4",
+                move |ctx| crate::commands::view_or_edit(&app_e, ctx, &re.hit.path, true),
+                false,
+            )
+            .enabled(file),
             MenuItem::separator(),
-            MenuItem::run("复制完整路径", move |ctx| ctx.clipboard_set(&full), false),
-            MenuItem::run("复制名称", move |ctx| ctx.clipboard_set(&name), false),
+            MenuItem::run(
+                many("复制完整路径"),
+                move |ctx| ctx.clipboard_set(&paths),
+                false,
+            ),
+            MenuItem::run(
+                many("复制名称"),
+                move |ctx| ctx.clipboard_set(&names),
+                false,
+            ),
+            MenuItem::separator(),
+            MenuItem::run("全部标记", move |_| mark_all(&app_all.search, true), false),
+            MenuItem::run(
+                "取消标记",
+                move |_| mark_all(&app_none.search, false),
+                false,
+            )
+            .enabled(marked_count(st) > 0),
         ];
         ctx.show_context_menu(pos, items);
     }
@@ -1343,6 +1600,15 @@ impl Widget for ResultList {
             for (i, r) in rows.iter().enumerate().take(last).skip(first) {
                 let y = bounds.y + i as i32 * ROW_H;
                 let line = Rect::new(bounds.x, y, bounds.w, ROW_H);
+                if r.marked {
+                    canvas.fill_rect(
+                        line.x as f32,
+                        line.y as f32,
+                        line.w as f32,
+                        line.h as f32,
+                        &Paint::fill(pal.accent.scale_alpha(0.10)),
+                    );
+                }
                 if i == sel {
                     canvas.fill_round_rect(
                         line.x as f32 + 2.0,
@@ -1384,7 +1650,7 @@ impl Widget for ResultList {
                     canvas,
                     cell(name_x, nx + nw - name_x),
                     &r.name,
-                    pal.text,
+                    if r.marked { pal.accent } else { pal.text },
                     TextAlign::Start,
                     &ts,
                 );
@@ -1438,15 +1704,30 @@ impl Widget for ResultList {
                 let Some(i) = self.row_at(ctx, p.pos) else {
                     return false;
                 };
-                self.app.search.sel.set(i);
+                let st = &self.app.search;
+                if p.button == MouseButton::Right {
+                    // 右键点在已标记的行上：对整组操作；点在别处：只对这一行
+                    let on_marked = st.rows.with(|v| v.get(i).is_some_and(|r| r.marked));
+                    if !on_marked {
+                        click_row(st, i, false, false);
+                    } else {
+                        st.sel.set(i);
+                    }
+                } else {
+                    click_row(st, i, p.mods.ctrl, p.mods.shift);
+                }
                 self.seen_sel = i;
-                ctx.mark_dirty();
+                ctx.mark_dirty_all();
                 let Some(row) = selected_row(&self.app) else {
                     return true;
                 };
                 if p.button == MouseButton::Right {
                     self.context_menu(ctx, row, p.pos);
-                } else if p.button == MouseButton::Left && p.click_count >= 2 {
+                } else if p.button == MouseButton::Left
+                    && p.click_count >= 2
+                    && !p.mods.ctrl
+                    && !p.mods.shift
+                {
                     go_to(&self.app, &row);
                 }
                 true
@@ -1584,6 +1865,75 @@ mod tests {
             }]),
         );
         assert_eq!(app.search.rows.with(|v| v.len()), 1);
+    }
+
+    fn rows_of(names: &[(&str, u64)]) -> Vec<Row> {
+        names
+            .iter()
+            .enumerate()
+            .map(|(k, (n, size))| {
+                Row::new(
+                    Hit {
+                        path: PathBuf::from(format!("d{k}")).join(n),
+                        is_dir: false,
+                        size: *size,
+                        modified: None,
+                    },
+                    "%Y-%m-%d",
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn 点选_ctrl_shift_insert() {
+        let st = SearchState::new();
+        st.rows
+            .set(rows_of(&[("a", 1), ("b", 2), ("c", 3), ("d", 4)]));
+        let marked = |st: &SearchState| -> Vec<String> {
+            st.rows.with(|v| {
+                v.iter()
+                    .filter(|r| r.marked)
+                    .map(|r| r.name.clone())
+                    .collect()
+            })
+        };
+        click_row(&st, 1, false, false);
+        assert!(marked(&st).is_empty());
+        assert_eq!(target_rows(&st).len(), 1, "没标记时操作光标项");
+        click_row(&st, 3, true, false);
+        assert_eq!(
+            marked(&st),
+            vec!["b", "d"],
+            "头一次 Ctrl+点把原光标项一并标上"
+        );
+        click_row(&st, 0, false, true);
+        assert_eq!(marked(&st), vec!["a", "b", "c", "d"], "Shift 从起点 d 到 a");
+        click_row(&st, 2, false, false);
+        assert!(marked(&st).is_empty(), "普通点击清标记");
+        toggle_and_down(&st);
+        toggle_and_down(&st);
+        assert_eq!(marked(&st), vec!["c", "d"]);
+        assert_eq!(st.sel.get(), 3, "到底不越界");
+        assert_eq!(target_rows(&st).len(), 2);
+    }
+
+    #[test]
+    fn 表头排序_光标跟着走() {
+        let st = SearchState::new();
+        st.rows.set(rows_of(&[("b", 30), ("a10", 10), ("a9", 20)]));
+        st.sel.set(0); // b
+        sort_by_column(&st, 0);
+        let names = |st: &SearchState| -> Vec<String> {
+            st.rows.with(|v| v.iter().map(|r| r.name.clone()).collect())
+        };
+        assert_eq!(names(&st), vec!["a9", "a10", "b"], "自然序");
+        assert_eq!(st.sel.get(), 2, "光标还在 b 上");
+        sort_by_column(&st, 0);
+        assert_eq!(names(&st), vec!["b", "a10", "a9"], "再点翻转");
+        sort_by_column(&st, 2);
+        assert_eq!(names(&st), vec!["a10", "a9", "b"], "按大小升序");
+        assert_eq!(st.sort.get(), Some((2, false)));
     }
 
     #[test]

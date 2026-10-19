@@ -602,30 +602,7 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
             let Some(path) = app.pane(pane).borrow().cursor_path() else {
                 return true;
             };
-            let path = match materialize(app, ctx, &path) {
-                Some(p) => p,
-                None => return true,
-            };
-            let cfg = app.config.borrow();
-            let tool = if cmd == Command::View {
-                cfg.viewer.clone()
-            } else {
-                cfg.editor.clone()
-            };
-            drop(cfg);
-            let r = if tool.trim().is_empty() {
-                if cmd == Command::Edit {
-                    open_with_default_editor(&path)
-                } else {
-                    windfm_shell::open_default(&path)
-                }
-            } else {
-                let arg = format!("\"{}\"", path.display());
-                windfm_shell::run_tool(&tool, &arg, path.parent().unwrap_or(&path))
-            };
-            if let Err(e) = r {
-                ctx.toast_err(e);
-            }
+            view_or_edit(app, ctx, &path, cmd == Command::Edit);
         }
         Command::QuickView => {
             let on = !app.quick_view.get();
@@ -838,6 +815,37 @@ fn go_up(app: &Rc<AppCtx>, pane: usize) {
     };
     if let Some(parent) = parent {
         app.navigate(pane, parent, name, true);
+    }
+}
+
+/// F3 / F4：用配置的查看器 / 编辑器打开（没配就交给系统）。压缩包里的先解到临时目录。
+pub fn view_or_edit(app: &Rc<AppCtx>, ctx: &mut EventCtx, path: &Path, edit: bool) {
+    let Some(path) = materialize(app, ctx, path) else {
+        return;
+    };
+    if let Err(e) = view_or_edit_disk(app, &path, edit) {
+        ctx.toast_err(e);
+    }
+}
+
+/// [`view_or_edit`] 去掉解压那一步：`path` 必须是磁盘上的真实文件（搜索结果就是）。
+pub fn view_or_edit_disk(app: &AppCtx, path: &Path, edit: bool) -> Result<(), String> {
+    let cfg = app.config.borrow();
+    let tool = if edit {
+        cfg.editor.clone()
+    } else {
+        cfg.viewer.clone()
+    };
+    drop(cfg);
+    if tool.trim().is_empty() {
+        if edit {
+            open_with_default_editor(path)
+        } else {
+            windfm_shell::open_default(path)
+        }
+    } else {
+        let arg = format!("\"{}\"", path.display());
+        windfm_shell::run_tool(&tool, &arg, path.parent().unwrap_or(path))
     }
 }
 
