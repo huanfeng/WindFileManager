@@ -2647,6 +2647,7 @@ impl AppCtx {
                     }
                 }
                 self.refresh_showing(&dirs);
+                crate::preview::reload_if_showing(self, &dirs, kind);
             }
         }
     }
@@ -2997,6 +2998,11 @@ impl AppCtx {
     ) -> Option<(usize, Option<usize>, Rect)> {
         for i in 0..2 {
             if self.single_layout.get() && i != self.active.get() {
+                continue;
+            }
+            // 被预览盖住的那一栏：它的列表节点隐藏着，布局停在上次可见时的位置——恰好
+            // 就是预览此刻所在的那块。不跳过的话，落在预览上会被当成放进那一栏的目录
+            if self.preview_pane() == Some(i) {
                 continue;
             }
             let Some(id) = self.pane_nodes[i].get() else {

@@ -156,12 +156,16 @@ pub fn refresh(app: &Rc<AppCtx>) {
     // 递增代号：滚动很快时会有多个请求在路上，回来的结果对不上号就丢掉。
     let gen = app.preview_gen.get().wrapping_add(1);
     app.preview_gen.set(gen);
-    // 在预览列表里一层层翻时不换"正在读取"：那会把列表控件拆掉重建，焦点跟着没了，
-    // 下一个键就无处可去；读一层目录很快，留着旧列表等新的到来看着也更稳。
-    let in_list = app.preview_browse.borrow().is_some()
-        && app
-            .preview
-            .with(|v| matches!(v.first(), Some(Preview::Dir { .. })));
+    // 列表还在屏幕上时不换"正在读取"：那会把列表控件拆掉重建，焦点跟着没了，下一个键
+    // 就无处可去。两种情况：在预览列表里一层层翻；同一个目录重读（Ctrl+R、显示隐藏
+    // 文件、操作完成后）。读一层目录很快，留着旧列表等新的到来看着也更稳。
+    let showing_list = app
+        .preview
+        .with(|v| matches!(v.first(), Some(Preview::Dir { .. })));
+    let same_dir = path
+        .as_deref()
+        .is_some_and(|p| app.pane(PREVIEW_PANE).borrow().path == p);
+    let in_list = showing_list && (app.preview_browse.borrow().is_some() || same_dir);
     if in_list {
         app.preview_worker.request(gen, path, app.show_hidden.get());
         return;
@@ -300,6 +304,25 @@ fn load_entries(app: &Rc<AppCtx>, path: PathBuf, mut entries: Vec<Entry>) {
         p.ensure_visible = true;
     }
     app.update_status(PREVIEW_PANE);
+}
+
+/// 复制 / 移动 / 删除完成：预览列表看的目录在动过的之列，就清掉标记重读一遍。
+/// 不跟上的话，移走的文件还列着、标记也还在，再按一次 F5 操作的就是不存在的路径。
+pub fn reload_if_showing(app: &Rc<AppCtx>, dirs: &[PathBuf], kind: windfm_ops::JobKind) {
+    if !app
+        .preview
+        .with(|v| matches!(v.first(), Some(Preview::Dir { .. })))
+    {
+        return;
+    }
+    let path = app.pane(PREVIEW_PANE).borrow().path.clone();
+    if !dirs.iter().any(|d| crate::app::same_dir(d, &path)) {
+        return;
+    }
+    if matches!(kind, windfm_ops::JobKind::Copy | windfm_ops::JobKind::Move) {
+        app.pane(PREVIEW_PANE).borrow_mut().sel.clear();
+    }
+    refresh(app);
 }
 
 /// 在预览列表里打开光标那一项：`..` 回上一层，目录 / 压缩包进去，文件换成它的预览。
@@ -655,18 +678,17 @@ fn resolve_relative(doc: &Path, url: &str) -> Option<PathBuf> {
     let rel = Path::new(&decoded);
     let base = doc.parent()?;
     // 逐段拼，`..` 当场退一层：压缩包里的路径不能交给 canonicalize（磁盘上没有它）
-    let mut out = if rel.is_absolute() {
-        PathBuf::new()
-    } else {
-        base.to_path_buf()
-    };
+    let mut out = base.to_path_buf();
     for c in rel.components() {
         match c {
             std::path::Component::ParentDir => {
                 out.pop();
             }
             std::path::Component::CurDir => {}
-            other => out.push(other.as_os_str()),
+            std::path::Component::Normal(s) => out.push(s),
+            // 绝对路径、盘符、UNC（`//主机/共享`）一律不认：来路不明的文档里写个
+            // `\\某台机器\共享`，光是预览去读它的属性，系统就会向那台机器发起 SMB 认证
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
         }
     }
     Some(out)
@@ -893,6 +915,38 @@ mod browse_tests {
     }
 
     #[test]
+    fn 操作完成后预览列表清标记重读_且不拆列表() {
+        let (root, dir, app) = crate::app::test_fixture::app_in_temp("pv-reload");
+        app.quick_view.set(true);
+        browse_to(&app, dir.clone());
+        pump(&app);
+        {
+            let mut p = app.pane(PREVIEW_PANE).borrow_mut();
+            let e = p.entries.iter().find(|e| e.name == "a.txt").cloned().unwrap();
+            p.sel.set(&e, true);
+        }
+        // 在别处把 a.txt 移走了
+        std::fs::remove_file(dir.join("a.txt")).unwrap();
+        reload_if_showing(&app, std::slice::from_ref(&dir), windfm_ops::JobKind::Move);
+        assert!(
+            !app.pane(PREVIEW_PANE).borrow().sel.is_marked("a.txt"),
+            "移动完成后标记要清掉"
+        );
+        // 同一目录重读：列表留在屏幕上，不换"正在读取"（那会拆控件、丢焦点）
+        assert!(app.preview.with(|v| matches!(v[0], Preview::Dir { .. })));
+        pump(&app);
+        assert!(!app
+            .pane(PREVIEW_PANE)
+            .borrow()
+            .entries
+            .iter()
+            .any(|e| e.name == "a.txt"));
+        // 别的目录动了不关它的事
+        reload_if_showing(&app, &[root.join("elsewhere")], windfm_ops::JobKind::Copy);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn 从预览列表打开文件后焦点交还活动栏() {
         let (root, dir, app) = crate::app::test_fixture::app_in_temp("pv-file");
         app.quick_view.set(true);
@@ -947,6 +1001,15 @@ mod browse_tests {
             Some(PathBuf::from(r"C:\a\pkg.zip\doc\img\y.png"))
         );
         assert_eq!(resolve_relative(doc, "#only-anchor"), None);
+        // 只认相对文档的路径：绝对路径、根路径、UNC 都不碰
+        for bad in [
+            "//attacker/share/x.md",
+            r"\\attacker\share\x.md",
+            r"C:\Windows\win.ini",
+            "/etc/passwd",
+        ] {
+            assert_eq!(resolve_relative(doc, bad), None, "{bad}");
+        }
     }
 
     #[test]

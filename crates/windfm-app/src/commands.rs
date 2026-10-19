@@ -663,6 +663,7 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
             let v = !app.show_hidden.get();
             app.show_hidden.set(v);
             app.refresh_both();
+            crate::preview::refresh(app);
             app.refresh_chrome();
             ctx.toast(if v {
                 "显示隐藏文件"
@@ -893,6 +894,16 @@ fn materialize(app: &Rc<AppCtx>, ctx: &mut EventCtx, path: &Path) -> Option<Path
 /// 给要真实文件的地方（外部程序、系统播放器）一个磁盘路径：压缩包里的先解到临时目录，
 /// 其余原样返回。不弹提示，由调用方决定怎么告诉用户。
 pub(crate) fn extract_for_open(app: &Rc<AppCtx>, path: &Path) -> std::io::Result<PathBuf> {
+    extract_with(&*app.vfs, path)
+}
+
+/// 这个路径要不要先解压（在压缩包**内**）。
+pub(crate) fn needs_extract(path: &Path) -> bool {
+    temp_extract_target(path).is_some()
+}
+
+/// [`extract_for_open`] 的本体，只要 vfs：可以搬到后台线程上跑。
+pub(crate) fn extract_with(vfs: &dyn windfm_vfs::Vfs, path: &Path) -> std::io::Result<PathBuf> {
     // 不在压缩包里的就是磁盘上的普通文件，原样交出去。（此前这里对 split_archive_path
     // 用 `?`，普通文件反而被当成失败——所有 Enter / 双击 / F3 / F4 打开都断在这。）
     let Some(out) = temp_extract_target(path) else {
@@ -901,7 +912,7 @@ pub(crate) fn extract_for_open(app: &Rc<AppCtx>, path: &Path) -> std::io::Result
     if let Some(p) = out.parent() {
         std::fs::create_dir_all(p)?;
     }
-    let mut r = app.vfs.open_read(path)?;
+    let mut r = vfs.open_read(path)?;
     let mut w = std::fs::File::create(&out)?;
     std::io::copy(&mut r, &mut w)?;
     Ok(out)
@@ -1337,6 +1348,11 @@ pub fn drop_internal(app: &Rc<AppCtx>, ctx: &mut EventCtx, d: crate::app::DragSt
 
 /// 外部程序把文件拖进某一栏：落进该栏当前目录，按着 Shift 是移动。
 pub fn drop_external(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize, paths: &[PathBuf]) {
+    // 这一栏正被预览盖着：落点看着是预览，放进被盖住的目录用户根本看不见
+    if app.preview_pane() == Some(pane) {
+        ctx.toast("预览里不能放入文件；先关掉预览（Ctrl+Q）或拖到另一栏");
+        return;
+    }
     let dest = app.pane(pane).borrow().path.clone();
     if std::env::var_os("WINDFM_TRACE").is_some() {
         eprintln!(

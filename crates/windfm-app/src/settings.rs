@@ -556,7 +556,8 @@ impl SettingsUi {
         // 运行期状态先跟上配置：reload_config 会重建工具栏，开关类按钮的开关态读的是
         // 这些信号，后同步会让"显示隐藏文件"那颗图标慢一拍
         app.show_hidden.set(cfg.show_hidden);
-        for i in 0..2 {
+        // 含预览列表那一槽：它也按这个排
+        for i in 0..=crate::app::PREVIEW_PANE {
             app.pane(i).borrow_mut().sort.dirs_first = cfg.dirs_first;
         }
         // 着色规则在 colors.toml 里，不在 config.toml：这里只管那个总开关，
@@ -577,6 +578,7 @@ impl SettingsUi {
         self.mark_clean();
         let note = app.reload_config();
         app.refresh_both();
+        crate::preview::refresh(app);
         if !old_renderer.eq_ignore_ascii_case(&cfg.renderer) || old_titlebar != cfg.titlebar {
             app.toast("渲染后端 / 标题栏的改动下次启动生效");
         } else {

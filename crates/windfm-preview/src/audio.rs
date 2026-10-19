@@ -12,10 +12,10 @@ use lofty::probe::Probe;
 
 use crate::{ImageBytes, PreviewData, Provider, Source};
 
-/// 读多少字节去解析。时长与码率有的格式要扫到文件尾（MP4 的 moov 常在末尾，VBR MP3
-/// 要数帧），只读个头部会算错；而音频文件绝大多数在几十 MB 以内，读进内存也就一次
-/// 顺序读。超过上限的只解析前面这一段，信息行会标明。
-pub const AUDIO_LIMIT: usize = 64 * 1024 * 1024;
+/// 压缩包里的音频读多少字节去解析（磁盘上的文件不受此限，见 `preview`）。只读头部的话
+/// 时长与码率可能不准（MP4 的 moov 常在末尾，VBR MP3 要数帧），信息行会标明；
+/// 换来的是在包里按方向键扫过时，每停一下不必现解几十 MB。
+pub const ARCHIVE_LIMIT: usize = 8 * 1024 * 1024;
 
 const EXTS: &[&str] = &[
     "mp3", "flac", "wav", "ogg", "oga", "opus", "m4a", "m4b", "aac", "wma", "aiff", "aif", "ape",
@@ -39,10 +39,22 @@ impl Provider for AudioProvider {
     }
 
     fn preview(&self, src: &Source) -> Option<PreviewData> {
-        let (data, truncated) = (src.read_head)(AUDIO_LIMIT).ok()?;
-        let probe = Probe::new(Cursor::new(data)).guess_file_type().ok()?;
+        // 磁盘上的文件直接交给 lofty：它要 Read + Seek，只读标签与需要的那几段，
+        // 一首几百 MB 的无损也只碰几 KB。这是对"provider 只经回调取字节"的一处例外——
+        // 回调只给得出一段头部，而按方向键扫一目录的音乐时，每停一下都整段读进内存
+        // 太重了。压缩包里的条目没有可 seek 的文件，才退回读头部。
+        let (file, truncated) = if src.in_archive {
+            let (data, truncated) = (src.read_head)(ARCHIVE_LIMIT).ok()?;
+            let probe = Probe::new(Cursor::new(data)).guess_file_type().ok()?;
+            (probe.read().ok()?, truncated)
+        } else {
+            let f = std::fs::File::open(src.path).ok()?;
+            let probe = Probe::new(std::io::BufReader::new(f))
+                .guess_file_type()
+                .ok()?;
+            (probe.read().ok()?, false)
+        };
         // 解析失败（扩展名是 mp3、内容不是）就让给后面的十六进制
-        let file = probe.read().ok()?;
         let props = file.properties();
 
         let mut info = vec![format_name(file.file_type())];
@@ -68,7 +80,7 @@ impl Provider for AudioProvider {
         }
         info.push(windfm_core::format::human_size(src.size));
         if truncated {
-            info.push("只解析了前 64 MB".into());
+            info.push("只解析了前 8 MB，时长可能不准".into());
         }
 
         let mut fields = Vec::new();
@@ -167,7 +179,9 @@ mod tests {
 
     #[test]
     fn wav的时长采样率声道都进信息行() {
-        let f = Fake::file("a.wav", &wav(2));
+        // 压缩包里的条目：走读头部那条路
+        let mut f = Fake::file("a.wav", &wav(2));
+        f.in_archive = true;
         let data = f.with(|s| AudioProvider.preview(s)).unwrap();
         let PreviewData::Audio { info, duration, .. } = data else {
             panic!("应当是音频");
@@ -178,9 +192,26 @@ mod tests {
     }
 
     #[test]
+    fn 磁盘上的文件直接按路径解析() {
+        let p = std::env::temp_dir().join(format!("windfm-audio-{}.wav", std::process::id()));
+        std::fs::write(&p, wav(3)).unwrap();
+        // 字节给空的：证明没走读头部，而是自己开的文件
+        let f = Fake::file(p.to_str().unwrap(), b"");
+        let data = f.with(|s| AudioProvider.preview(s));
+        let _ = std::fs::remove_file(&p);
+        let Some(PreviewData::Audio { duration, .. }) = data else {
+            panic!("应当是音频：{data:?}");
+        };
+        assert_eq!(duration, Some(Duration::from_secs(3)));
+    }
+
+    #[test]
     fn 扩展名是音频但内容不是_让给后面的预览() {
-        let f = Fake::file("fake.mp3", b"definitely not audio");
+        let mut f = Fake::file("fake.mp3", b"definitely not audio");
+        f.in_archive = true;
         assert!(f.with(|s| AudioProvider.preview(s)).is_none());
+        // 磁盘上不存在的文件也一样让出去，不 panic
+        assert!(Fake::file("no-such.mp3", b"").with(|s| AudioProvider.preview(s)).is_none());
     }
 
     #[test]

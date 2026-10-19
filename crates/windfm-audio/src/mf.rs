@@ -103,7 +103,10 @@ impl Player for MfPlayer {
     }
 
     fn is_playing(&self) -> bool {
-        unsafe { !self.engine.IsPaused().as_bool() && !self.engine.IsEnded().as_bool() }
+        // 出错后引擎仍报"没暂停、没放完"（HTML 媒体元素的语义），得自己排除，
+        // 不然界面以为还在放，按钮一直是暂停样、进度条每帧重画
+        self.error().is_none()
+            && unsafe { !self.engine.IsPaused().as_bool() && !self.engine.IsEnded().as_bool() }
     }
 
     fn position(&self) -> Duration {
@@ -167,9 +170,10 @@ mod tests {
     #[test]
     #[ignore]
     fn 真机播放_时长与进度() {
-        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        // 与 UI 线程一致：windui 的 UI 线程是 STA（OLE 拖放、TSF 要求的）
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
         let rate = 8000u32;
         let data_len = rate * 2 * 2;
@@ -187,7 +191,8 @@ mod tests {
         v.extend_from_slice(b"data");
         v.extend_from_slice(&data_len.to_le_bytes());
         v.resize(v.len() + data_len as usize, 0);
-        let path = std::env::temp_dir().join(format!("windfm-audio-{}.wav", std::process::id()));
+        // 名字里带 `#`、`%`、空格：引擎吃的是 URL，这几个字符最容易被当成片段 / 转义
+        let path = std::env::temp_dir().join(format!("windfm audio #1 50% {}.wav", std::process::id()));
         std::fs::write(&path, v).unwrap();
 
         let mut p = MfPlayer::open(&path).expect("打开");

@@ -443,6 +443,8 @@ impl<'s> Renderer<'s> {
             }
             Tag::Table(aligns) => {
                 self.close_doc();
+                // 列表项里一上来就是表格：编号不该跑进第一个表头格里
+                self.pending_marker = None;
                 self.table = Some(Table {
                     aligns: aligns
                         .iter()
@@ -486,6 +488,8 @@ impl<'s> Renderer<'s> {
             TagEnd::Heading(level) => {
                 self.flush();
                 self.heading = None;
+                // 空标题（单独一个 `#`）没出段落，间距要在这里作废，不然落到下一段头上
+                self.para_spacing = None;
                 // 一、二级标题下面画一道线，和 GitHub 的观感一致，长文档里好找段落
                 if matches!(level, HeadingLevel::H1 | HeadingLevel::H2) {
                     self.divider();
@@ -559,8 +563,11 @@ impl<'s> Renderer<'s> {
                         format!("[图片: {}]", alt.trim())
                     };
                     let style = self.text_style().fg(RichColor::Accent);
+                    // 链接里的图片（README 顶上那排徽章 `[![ci](badge.svg)](actions)`）：
+                    // 点了要去的是链接，不是那张徽章图
+                    let id = image_span_id(self.link.as_deref(), &url);
                     let p = self.take_para();
-                    self.para = Some(p.span_id(format!("{IMAGE_PREFIX}{url}"), label, style));
+                    self.para = Some(p.span_id(id, label, style));
                 }
             }
             _ => {}
@@ -570,6 +577,14 @@ impl<'s> Renderer<'s> {
     fn finish(mut self) -> Vec<MdBlock> {
         self.close_doc();
         self.blocks
+    }
+}
+
+/// 图片片段的 id：在链接里就走链接，否则是图片本身。
+fn image_span_id(link: Option<&str>, img: &str) -> String {
+    match link {
+        Some(href) => format!("{LINK_PREFIX}{href}"),
+        None => format!("{IMAGE_PREFIX}{img}"),
     }
 }
 
@@ -660,6 +675,38 @@ mod tests {
         assert_eq!(parse_link_id("别的"), None);
         let t = plain("看 [这里](https://x.y) 和 ![logo](a.png)\n");
         assert!(t.contains("这里") && t.contains("[图片: logo]"), "{t}");
+    }
+
+    #[test]
+    fn 链接里的图片点了走链接() {
+        let blocks = render("[![ci](badge.svg)](https://ci.example)
+", &MdStyle::default());
+        let MdBlock::Rich(doc) = &blocks[0] else {
+            panic!("应当是富文本");
+        };
+        assert!(doc.plain_text().contains("[图片: ci]"));
+        // 片段 id 不对外公开，选 id 的规则单独钉住
+        assert_eq!(
+            parse_link_id(&image_span_id(Some("https://ci.example"), "badge.svg")),
+            Some(LinkTarget::Link("https://ci.example"))
+        );
+        assert_eq!(
+            parse_link_id(&image_span_id(None, "a.png")),
+            Some(LinkTarget::Image("a.png"))
+        );
+    }
+
+    #[test]
+    fn 列表项以表格开头_编号不进表格() {
+        let blocks = render("- | a | b |
+  |---|---|
+  | 1 | 2 |
+", &MdStyle::default());
+        let MdBlock::Table(t) = blocks.iter().find(|b| matches!(b, MdBlock::Table(_))).expect("应当解析出表格") else {
+            unreachable!()
+        };
+        let head = MdBlock::Table(t.clone()).plain_text();
+        assert!(head.starts_with("a	b"), "编号不该跑进表头：{head:?}");
     }
 
     #[test]

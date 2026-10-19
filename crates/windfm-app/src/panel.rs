@@ -742,7 +742,21 @@ impl Body {
                 app.focus_pane.set(Some(PREVIEW_PANE));
                 crate::preview::open_parent(&app);
             }
-            Command::Refresh => crate::preview::refresh(&app),
+            Command::Refresh => {
+                // 同一目录重读不拆列表；万一换成了别的内容，`deliver` 会把焦点交还活动栏
+                app.focus_pane.set(Some(PREVIEW_PANE));
+                crate::preview::refresh(&app);
+            }
+            // 空格在面板上是"标记并算容量"；预览列表不算容量，只标记。不接的话空格
+            // 会落进快速搜索，光标跳去第一个带空格的名字
+            Command::MarkAndCalcSize => {
+                return commands::dispatch(&app, ctx, Command::Mark, PREVIEW_PANE)
+            }
+            Command::QuickView => {
+                // 关掉预览就拆掉了这个列表：焦点得先指好去处，不然按键无处可去
+                app.focus_pane.set(Some(app.active.get()));
+                return commands::dispatch(&app, ctx, cmd, app.active.get());
+            }
             Command::Mark
             | Command::MarkNext
             | Command::MarkAll
@@ -760,8 +774,7 @@ impl Body {
             | Command::SortByExt
             | Command::SortBySize
             | Command::SortByDate => return commands::dispatch(&app, ctx, cmd, PREVIEW_PANE),
-            Command::QuickView
-            | Command::SwitchPane
+            Command::SwitchPane
             | Command::CommandPalette
             | Command::SearchFiles
             | Command::Settings

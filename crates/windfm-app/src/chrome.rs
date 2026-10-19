@@ -523,6 +523,7 @@ pub fn pane_nav_button(app: &Rc<AppCtx>, pane: usize, cmd: Command) -> Element {
         .tooltip(cmd_tip(app, cmd, ""))
         .on_click(move |ctx| {
             app_run.activate_pane(pane);
+            ctx.mark_layout_dirty();
             if cmd == Command::HistoryMenu {
                 commands::history_dropdown(&app_run, ctx, pane);
             } else {
@@ -1279,6 +1280,7 @@ impl Widget for DriveBar {
                 // 按目标给菜单：盘符上是"去哪儿打开 + 属性"，空白处与下拉钮上是驱动器列表。
                 // 此前这里根本没接右键（走 `_ => false`），点了毫无反应。
                 self.app.activate_pane(self.pane);
+                ctx.mark_layout_dirty();
                 match self.hit_at(p.pos) {
                     Some(DriveHit::Drive(i)) => {
                         let path = self.app.drives.borrow().get(i).map(|d| d.path.clone());
@@ -1305,6 +1307,7 @@ impl Widget for DriveBar {
                 if pressed.is_some() && hit == pressed {
                     let idx = self.pane;
                     self.app.activate_pane(idx);
+                    ctx.mark_layout_dirty();
                     match hit {
                         Some(DriveHit::Drive(i)) => {
                             let path = self.app.drives.borrow().get(i).map(|d| d.path.clone());

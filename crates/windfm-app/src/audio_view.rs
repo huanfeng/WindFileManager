@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use windui::core::{EventCtx, Widget};
@@ -100,6 +101,8 @@ struct AudioBar {
     drag: Option<f32>,
     /// 打开失败的原因：留着显示，不再每帧重试。
     failed: Option<String>,
+    /// 压缩包里的音频正在后台解到临时目录；解完从这里拿到磁盘路径。
+    preparing: Option<mpsc::Receiver<Result<PathBuf, String>>>,
 }
 
 impl AudioBar {
@@ -110,6 +113,7 @@ impl AudioBar {
             hint,
             drag: None,
             failed: None,
+            preparing: None,
         }
     }
 
@@ -143,19 +147,28 @@ impl AudioBar {
 
     /// 播放 / 暂停。头一次按才打开播放器。
     fn toggle(&mut self) {
+        if self.preparing.is_some() {
+            return;
+        }
         if !self.mine() {
             stop(&self.app);
-            match open(&self.app, &self.path) {
-                Ok(player) => {
-                    *self.app.audio.borrow_mut() = Some(AudioSession {
-                        path: self.path.clone(),
-                        player,
-                    });
-                }
-                Err(e) => {
-                    self.failed = Some(e);
-                    return;
-                }
+            if crate::commands::needs_extract(&self.path) {
+                // 压缩包里的先解到临时目录。放在后台：一首几十 MB 的无损在 7z 里
+                // 现解要好几秒，在 UI 线程上做就是整个窗口冻住
+                let (tx, rx) = mpsc::channel();
+                let vfs = self.app.vfs.clone();
+                let path = self.path.clone();
+                std::thread::spawn(move || {
+                    let r = crate::commands::extract_with(&*vfs, &path)
+                        .map_err(|e| format!("解压失败：{e}"));
+                    let _ = tx.send(r);
+                });
+                self.preparing = Some(rx);
+                self.failed = None;
+                return;
+            }
+            if !self.start(self.path.clone()) {
+                return;
             }
         }
         let mut a = self.app.audio.borrow_mut();
@@ -170,9 +183,31 @@ impl AudioBar {
         }
     }
 
+    /// 用磁盘上的 `real` 打开播放器并开始放。失败记进 `failed`，返回是否成了。
+    fn start(&mut self, real: PathBuf) -> bool {
+        match open(&self.app, &real) {
+            Ok(player) => {
+                *self.app.audio.borrow_mut() = Some(AudioSession {
+                    path: self.path.clone(),
+                    player,
+                });
+                // 上次失败的说明不能一直挂着：这次已经打开了
+                self.failed = None;
+                true
+            }
+            Err(e) => {
+                self.failed = Some(e);
+                false
+            }
+        }
+    }
+
     fn seek_to(&mut self, frac: f32) {
         let (_, dur, _) = self.status();
         let Some(d) = dur else { return };
+        if self.preparing.is_some() {
+            return;
+        }
         if !self.mine() {
             // 还没放过：先打开再跳，跳完不自动放（与拖动进度条的预期一致）
             self.toggle();
@@ -200,11 +235,10 @@ impl AudioBar {
     }
 }
 
-/// 交给配置里选的后端打开。压缩包里的先解到临时目录——系统播放器只认磁盘上的文件。
-fn open(app: &Rc<AppCtx>, path: &Path) -> Result<Box<dyn windfm_audio::Player>, String> {
-    let real = crate::commands::extract_for_open(app, path).map_err(|e| format!("解压失败：{e}"))?;
+/// 交给配置里选的后端打开。`real` 得是磁盘上的文件——系统播放器不认压缩包内的路径。
+fn open(app: &Rc<AppCtx>, real: &Path) -> Result<Box<dyn windfm_audio::Player>, String> {
     let kind = windfm_audio::BackendKind::from_id(&app.config.borrow().audio_backend);
-    windfm_audio::backend(kind).open(&real)
+    windfm_audio::backend(kind).open(real)
 }
 
 impl Widget for AudioBar {
@@ -213,6 +247,29 @@ impl Widget for AudioBar {
     }
 
     fn on_update(&mut self, ctx: &mut EventCtx) {
+        // 后台解压的结果到了：开播放器接着放
+        if let Some(rx) = &self.preparing {
+            match rx.try_recv() {
+                Ok(r) => {
+                    self.preparing = None;
+                    match r {
+                        Ok(real) => {
+                            if self.start(real) {
+                                self.toggle();
+                            }
+                        }
+                        Err(e) => self.failed = Some(e),
+                    }
+                    ctx.mark_dirty();
+                }
+                Err(mpsc::TryRecvError::Empty) => windui::anim::request_repaint(),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.preparing = None;
+                    self.failed = Some("解压线程意外退出".into());
+                    ctx.mark_dirty();
+                }
+            }
+        }
         // 在放就每帧重画一次进度；停着时不续帧，不白占 CPU
         if self.status().2 {
             windui::anim::request_repaint();
@@ -264,6 +321,11 @@ impl Widget for AudioBar {
 
         // 出错了：进度条的位置写原因
         let ts = TextStyle::new(12.0);
+        if self.preparing.is_some() {
+            let line = Rect::new(track.x, bounds.y, bounds.right() - track.x, bounds.h);
+            canvas.draw_text("正在从压缩包解压…", line, pal.text_muted, Align::Start, &ts);
+            return;
+        }
         if let Some(e) = self.error() {
             let line = Rect::new(track.x, bounds.y, bounds.right() - track.x, bounds.h);
             canvas.draw_text(&e, line, pal.danger, Align::Start, &ts);
