@@ -326,11 +326,6 @@ fn ellipsize(text: &str, max_w: i32, mut measure: impl FnMut(&str) -> i32) -> St
 /// 两段同色时直接走 [`draw_cell_text`]。这不只是省一次绘制：分两段画时第二段的 x
 /// 由第一段的实测宽度决定，而"逐段测量再拼接"与"整串一次排版"在带字距调整的字体
 /// 下会差出一两像素。同色时那点偏差白白引进来，不划算。
-/// 完整路径的最后一段。
-fn base_name(full: &str) -> &str {
-    full.rfind(['\\', '/']).map_or(full, |i| &full[i + 1..])
-}
-
 /// 搜索结果栏的名称格：名字是完整路径，原样画只看得到一串相同的前缀。改为先画文件名
 /// （照常分段着色；有扩展名列时只画主名），紧跟着用淡色画所在目录。
 fn draw_result_name(
@@ -341,7 +336,7 @@ fn draw_result_name(
     ext: &str,
     (fg, ext_fg, dir_fg): (Color, Color, Color),
 ) {
-    let base = base_name(full);
+    let base = windfm_core::last_segment(full);
     let dir = full[..full.len() - base.len()].trim_end_matches(['\\', '/']);
     let text = if stem_only {
         windfm_core::entry::split_ext(base).0
@@ -1007,7 +1002,7 @@ impl Body {
                 let start = p.sel.cursor;
                 (0..n)
                     .map(|k| (start + k) % n)
-                    .find(|&i| name_matches(&p.entries[i].name, q, &opts))
+                    .find(|&i| name_matches(p.entries[i].display_name(), q, &opts))
             }
         };
         if let Some(i) = hit {
@@ -1122,7 +1117,7 @@ impl Body {
                 if e.is_parent() {
                     "上级目录".to_string()
                 } else {
-                    e.name.clone()
+                    e.display_name().to_string()
                 }
             }
             _ => ps
@@ -2158,7 +2153,7 @@ impl Widget for Body {
                 let text = if e.is_parent() {
                     ".."
                 } else if results {
-                    base_name(&e.name)
+                    e.display_name()
                 } else {
                     &e.name
                 };

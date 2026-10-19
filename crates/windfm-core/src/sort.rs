@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 use serde::{Deserialize, Serialize};
 
 use crate::collate::collation;
-use crate::entry::Entry;
+use crate::entry::{last_segment, Entry};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -175,12 +175,6 @@ fn script_class(name: &str) -> u8 {
 /// 两条目的先后。`ka` / `kb` 是各自名字的排序键（见 [`Collation::key`]）。
 ///
 /// [`Collation::key`]: crate::collate::Collation::key
-/// 按名字排时比的那一段：名字带路径（搜索结果送到面板时名字是完整路径）就只比最后
-/// 一段，与面板上先显示的文件名一致。普通名字里没有分隔符，原样返回。
-fn last_segment(name: &str) -> &str {
-    name.rfind(['\\', '/']).map_or(name, |i| &name[i + 1..])
-}
-
 fn cmp_entries(a: &Entry, b: &Entry, ka: &str, kb: &str, spec: &SortSpec) -> Ordering {
     // `..` 永远最前
     match (a.is_parent(), b.is_parent()) {

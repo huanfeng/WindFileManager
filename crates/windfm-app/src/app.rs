@@ -277,7 +277,7 @@ impl PaneState {
         let any = self
             .all_entries
             .iter()
-            .any(|e| !e.is_parent() && name_matches(&e.name, &probe, opts));
+            .any(|e| !e.is_parent() && name_matches(e.display_name(), &probe, opts));
         if !any {
             return false;
         }
@@ -318,7 +318,7 @@ impl PaneState {
         self.entries = self
             .all_entries
             .iter()
-            .filter(|e| e.is_parent() || name_matches(&e.name, q, opts))
+            .filter(|e| e.is_parent() || name_matches(e.display_name(), q, opts))
             .cloned()
             .collect();
         let first_match = self
@@ -1532,6 +1532,22 @@ impl AppCtx {
         self.addr[idx].set(path.to_string_lossy().into_owned());
     }
 
+    /// 这一栏"所在的真实目录"：一般就是当前路径；显示搜索结果时没有这样的目录，取光标项
+    /// 所在的目录（没有光标项就取第一项的）。外部工具的 %P / %T、打开终端、解包 / 打包
+    /// 的目标这类必须落到磁盘上的地方用它。
+    pub fn work_dir(&self, idx: usize) -> PathBuf {
+        let p = self.pane(idx).borrow();
+        if !windfm_vfs::results::is_results(&p.path) {
+            return p.path.clone();
+        }
+        let item = p
+            .cursor_entry()
+            .or_else(|| p.entries.first())
+            .map(|e| PathBuf::from(&e.name));
+        item.and_then(|i| i.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| p.path.clone())
+    }
+
     pub fn pane(&self, idx: usize) -> &PaneRef {
         &self.panes[idx.min(PREVIEW_PANE)]
     }
@@ -2340,8 +2356,11 @@ impl AppCtx {
                             if changed {
                                 p.clear_quick_search();
                                 // 记进全局历史：在读成功之后记，打不开的路径不会混进去；
-                                // 切标签、同目录刷新路径没变，也不会被误记
-                                self.recent_dirs.borrow_mut().touch(&path);
+                                // 切标签、同目录刷新路径没变，也不会被误记。搜索结果不记：
+                                // 它只在本次运行有效，重启后编号会重复
+                                if !windfm_vfs::results::is_results(&path) {
+                                    self.recent_dirs.borrow_mut().touch(&path);
+                                }
                             }
                             p.set_listing(entries, &opts);
                             let pending = p.pending_cursor.take();
@@ -2417,7 +2436,8 @@ impl AppCtx {
                         .borrow()
                         .iter()
                         .any(|d| path.starts_with(&d.path));
-                    if gone && !path.exists() {
+                    // 搜索结果不在任何盘上，本来就"不存在"，不能当成盘被拔掉
+                    if gone && !path.exists() && !windfm_vfs::results::is_results(&path) {
                         if let Some(f) = &fallback {
                             self.navigate(pane, f.clone(), None, true);
                         }

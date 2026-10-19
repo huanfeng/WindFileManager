@@ -56,12 +56,16 @@ impl Scope {
     }
 
     /// 去掉重复的、以及落在另一个目录之下的目录：不然同一处会被搜两遍。
+    /// 规范化后去重：手打的位置可能大小写与磁盘上不同、带 `.` / `..`，而 Everything 返回
+    /// 的是真实路径，按前缀归属时对不上就全被丢掉（遍历那条路却正常，两边结果不一致）。
+    /// 会碰磁盘（取真实大小写），只在搜索线程上调。
     fn normalized(&self) -> Self {
         match self {
             Scope::All => Scope::All,
             Scope::Paths { dirs, files } => {
+                let dirs: Vec<PathBuf> = dirs.iter().map(|d| canonical_dir(d)).collect();
                 let mut out: Vec<PathBuf> = Vec::new();
-                for d in dirs {
+                for d in &dirs {
                     if !dirs.iter().any(|o| o != d && d.starts_with(o)) && !out.contains(d) {
                         out.push(d.clone());
                     }
@@ -73,6 +77,36 @@ impl Scope {
             }
         }
     }
+}
+
+/// 目录的规范写法：本地盘取磁盘上的真实大小写并消掉 `.` / `..`；取不到（不存在、没权限）
+/// 或是网络路径时只在字面上消掉 `.` / `..`——映射盘 canonicalize 出来是 UNC，换了写法
+/// 反而与 Everything 索引里的盘符路径对不上。
+fn canonical_dir(p: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        #[cfg(windows)]
+        {
+            let s = c.to_string_lossy();
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                if !rest.starts_with(r"UNC\") {
+                    return PathBuf::from(rest);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        return c;
+    }
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c.as_os_str()),
+        }
+    }
+    out
 }
 
 /// 按属性筛：每一项 `None` = 不限，`Some(true)` = 必须有，`Some(false)` = 必须没有。
@@ -503,8 +537,9 @@ pub fn run(
     };
     if let (Source::Everything, Some(dirs)) = (source, ev_dirs) {
         match everything_search(dirs, q, &matcher) {
-            Some(hits) => {
-                let truncated = hits.len() >= q.max_hits;
+            Some((hits, full)) => {
+                // 筛完够数，或 Everything 交满了（筛掉一部分后不够数，也还有没取到的）
+                let truncated = hits.len() >= q.max_hits || full;
                 let hits: Vec<Hit> = hits.into_iter().take(q.max_hits).collect();
                 for chunk in hits.chunks(BATCH_MAX * 8) {
                     sink(Event::Hits(chunk.to_vec()));
@@ -688,7 +723,12 @@ fn walk(
 /// 问 Everything，再按这里的口径补筛。`scope` 为 `None` 是全盘。
 /// 返回 `None` = 没在跑 / 没回应 / 非 Windows。
 #[cfg(windows)]
-fn everything_search(scope: Option<&[PathBuf]>, q: &Query, m: &Matcher) -> Option<Vec<Hit>> {
+/// 返回 (命中, Everything 是否交满了要的条数——满了就说明还有没取到的)。
+fn everything_search(
+    scope: Option<&[PathBuf]>,
+    q: &Query,
+    m: &Matcher,
+) -> Option<(Vec<Hit>, bool)> {
     if !crate::everything::available() {
         return None;
     }
@@ -701,6 +741,7 @@ fn everything_search(scope: Option<&[PathBuf]>, q: &Query, m: &Matcher) -> Optio
             q.max_hits
         } as u32;
     let raw = crate::everything::search_raw(&search, want, EVERYTHING_TIMEOUT)?;
+    let full = raw.len() >= want as usize;
     let excludes = compile_excludes(q);
     let mut out = Vec::new();
     for h in raw {
@@ -756,11 +797,11 @@ fn everything_search(scope: Option<&[PathBuf]>, q: &Query, m: &Matcher) -> Optio
             modified,
         });
     }
-    Some(out)
+    Some((out, full))
 }
 
 #[cfg(not(windows))]
-fn everything_search(_: Option<&[PathBuf]>, _: &Query, _: &Matcher) -> Option<Vec<Hit>> {
+fn everything_search(_: Option<&[PathBuf]>, _: &Query, _: &Matcher) -> Option<(Vec<Hit>, bool)> {
     None
 }
 
@@ -958,6 +999,23 @@ mod tests {
             got, want,
             "sub/deep 落在 sub 下，只搜一遍；不存在的文件跳过"
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn 位置规范化_大小写与点点() {
+        let d = tmp("canon");
+        let sub = d.join("sub");
+        assert_eq!(canonical_dir(&d.join("sub").join("deep").join("..")), sub);
+        #[cfg(windows)]
+        assert_eq!(canonical_dir(&d.join("SUB")), sub, "取磁盘上的真实大小写");
+        assert_eq!(
+            canonical_dir(Path::new(r"\\no-such-host\share\a\..\b")),
+            PathBuf::from(r"\\no-such-host\share\b"),
+            "取不到时只在字面上消掉 .."
+        );
+        let scope = Scope::dirs(vec![d.join("SUB"), d.join("sub").join(".")]).normalized();
+        assert_eq!(scope, Scope::dirs(vec![sub]), "同一目录只搜一遍");
         let _ = std::fs::remove_dir_all(&d);
     }
 

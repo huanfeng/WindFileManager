@@ -58,6 +58,12 @@ impl Entry {
         self.kind == EntryKind::Parent
     }
 
+    /// 给人看、给人匹配的名字：[`last_segment`] of `name`。普通目录里就是 `name`；
+    /// 搜索结果送到面板时 `name` 是完整路径，这里只取文件名。
+    pub fn display_name(&self) -> &str {
+        last_segment(&self.name)
+    }
+
     /// 扩展名（不含点，原大小写）。目录与以点开头的隐藏文件（`.gitignore`）返回空——
     /// 后者按 Unix 惯例整个名字就是文件名，不是"空主名 + gitignore 扩展名"。
     pub fn ext(&self) -> &str {
@@ -74,6 +80,12 @@ impl Entry {
         }
         split_ext(&self.name).0
     }
+}
+
+/// 路径的最后一段。名字里没有分隔符（普通条目）就原样返回；搜索结果送到面板时条目名是
+/// 完整路径，显示、排序、匹配、改名都只看这一段。
+pub fn last_segment(name: &str) -> &str {
+    name.rfind(['\\', '/']).map_or(name, |i| &name[i + 1..])
 }
 
 /// 把文件名拆成 (主名, 扩展名)。规则：最后一个点之后是扩展名；点在开头（`.bashrc`）或

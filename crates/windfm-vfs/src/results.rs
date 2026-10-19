@@ -68,9 +68,34 @@ pub fn label(p: &Path) -> Option<String> {
     g.as_ref()?.get(&id).map(|s| s.label.clone())
 }
 
+/// 在面板里改了名：把登记的路径换成新的，否则重列时这一项就因"已经不在"而消失了。
+/// 改的是目录时，登记在它下面的路径一并换前缀。
+pub fn rename(dir: &Path, from: &Path, to: &Path) {
+    let Some(id) = id_of(dir) else {
+        return;
+    };
+    let mut g = SETS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(set) = g.as_mut().and_then(|m| m.get_mut(&id)) else {
+        return;
+    };
+    for p in &mut set.paths {
+        if let Ok(rest) = p.strip_prefix(from) {
+            // `join("")` 会在末尾多一个分隔符（`c.txt\`），文件就读不到了
+            *p = if rest.as_os_str().is_empty() {
+                to.to_path_buf()
+            } else {
+                to.join(rest)
+            };
+        }
+    }
+}
+
 /// 列出：逐个重新读元数据，已经不在的（删掉了、挪走了）不列。顺序保持登记时的顺序，
 /// 面板再按自己的排序排。
-pub(crate) fn list(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
+///
+/// 不按面板的「显示隐藏」再筛：要不要隐藏项，搜索时已经按搜索窗的条件定过了，
+/// 送到面板后再丢掉一部分只会让人对不上数。
+pub(crate) fn list(dir: &Path, _show_hidden: bool) -> io::Result<Vec<Entry>> {
     let paths = {
         let g = SETS.lock().unwrap_or_else(|e| e.into_inner());
         id_of(dir)
@@ -85,13 +110,9 @@ pub(crate) fn list(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
             continue;
         };
         let name = p.to_string_lossy().into_owned();
-        let Some(e) = crate::local::entry_of(&p, name, &md) else {
-            continue;
-        };
-        if !show_hidden && (e.attrs.hidden || e.attrs.system) {
-            continue;
+        if let Some(e) = crate::local::entry_of(&p, name, &md) {
+            out.push(e);
         }
-        out.push(e);
     }
     Ok(out)
 }
@@ -122,6 +143,17 @@ mod tests {
             "join 完整路径即得真实路径"
         );
         assert!(list(Path::new(r"\\?\WindFM-Results\999999"), true).is_err());
+
+        // 改名：登记的路径跟着换，目录改名连带其下的项
+        std::fs::rename(d.join("sub"), d.join("sub2")).unwrap();
+        rename(&v, &d.join("sub"), &d.join("sub2"));
+        let es = list(&v, true).unwrap();
+        assert_eq!(es.len(), 2);
+        assert_eq!(es[1].name, d.join("sub2").to_string_lossy());
+        std::fs::rename(d.join("a.txt"), d.join("b.txt")).unwrap();
+        rename(&v, &d.join("a.txt"), &d.join("b.txt"));
+        let es = list(&v, true).unwrap();
+        assert_eq!(es[0].name, d.join("b.txt").to_string_lossy(), "文件改名");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

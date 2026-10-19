@@ -134,7 +134,15 @@ pub fn show_shell_menu(
             Ok(Pidl(pidl))
         };
 
-        // 取 IContextMenu：有条目走父文件夹的 GetUIObjectOf，没条目走文件夹自己的视图对象
+        // 取 IContextMenu：有条目走父文件夹的 GetUIObjectOf，没条目走文件夹自己的视图对象。
+        // GetUIObjectOf 只认同一文件夹下的子项：跨目录的条目会被当成第一项那个目录里的
+        // 同名文件，菜单动作就落到了别的文件上，宁可不弹。
+        if items
+            .iter()
+            .any(|p| p.parent() != items.first().and_then(|f| f.parent()))
+        {
+            return Err("所选的项不在同一个目录里，系统菜单无法处理".into());
+        }
         let pidls: Vec<Pidl> = items.iter().map(|p| parse(p)).collect::<Result<_, _>>()?;
         let menu: IContextMenu = if pidls.is_empty() {
             let dir_pidl = parse(dir)?;

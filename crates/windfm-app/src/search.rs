@@ -166,7 +166,14 @@ impl SearchState {
     }
 
     /// 表单此刻的全部条件拼成一个键（范围按活动栏路径算，由调用方带进来）。
-    fn form_key(&self, scope: &Path) -> String {
+    /// `here` 只在它影响范围时才进键（仅搜标记项、位置里有相对路径）：否则 Enter 定位
+    /// 让活动栏换了目录，下一次 Enter 就因"条件变了"而重搜，结果全没了。
+    fn form_key(&self, here: &Path) -> String {
+        let scope = if self.only_marked.get() {
+            here.display().to_string()
+        } else {
+            format!("{:?}", parse_location(&self.location.get(), here))
+        };
         [
             self.query.get().trim().to_string(),
             self.location.get().trim().to_string(),
@@ -186,7 +193,7 @@ impl SearchState {
             format!("{:?}", self.attrs.map(|a| a.get())),
             self.excludes.get(),
             self.depth.get().to_string(),
-            scope.display().to_string(),
+            scope,
         ]
         .join("|")
     }
@@ -250,9 +257,11 @@ impl Row {
 }
 
 pub fn open(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
-    // 每次打开，位置都从活动栏当前目录起（TC 也是这样）；要别处再改
-    let here = app.pane(app.active_pane()).borrow().path.clone();
-    app.search.location.set(here.display().to_string());
+    // 每次打开，位置都从活动栏当前目录起（TC 也是这样）；要别处再改。活动栏正显示
+    // 搜索结果时它不是目录，位置沿用上一次的
+    if let Some(here) = real_dir(app) {
+        app.search.location.set(here.display().to_string());
+    }
     // 面板上已经打了快速搜索的字再按 Ctrl+F：把那几个字带进来直接搜子树，
     // "当前目录里没有、那就往下找"一气呵成。
     let initial = app.pane(app.active_pane()).borrow().quick_search.clone();
@@ -407,19 +416,54 @@ fn build_query(st: &SearchState) -> Result<Query, String> {
 }
 
 /// 拆位置输入：`;` 分隔，可带引号；相对路径按 `here` 补全。
-fn parse_location(s: &str, here: &Path) -> Vec<PathBuf> {
-    s.split([';', '；'])
-        .map(|p| p.trim().trim_matches('"').trim())
-        .filter(|p| !p.is_empty())
-        .map(|p| here.join(p))
+fn parse_location(s: &str, here: &Path) -> Result<Vec<PathBuf>, String> {
+    let results = windfm_vfs::results::is_results(here);
+    split_location(s)
+        .into_iter()
+        .map(|p| {
+            let p = PathBuf::from(p);
+            if results && p.is_relative() {
+                Err(format!(
+                    "活动栏正显示搜索结果，相对路径「{}」没有基准目录",
+                    p.display()
+                ))
+            } else {
+                Ok(here.join(p))
+            }
+        })
         .collect()
+}
+
+/// 按 `;` 拆位置，引号里的 `;` 不算（目录名里可以有分号）。
+fn split_location(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    for c in s.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            ';' | '；' if !quoted => out.push(std::mem::take(&mut cur)),
+            c => cur.push(c),
+        }
+    }
+    out.push(cur);
+    out.into_iter()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+/// 活动栏当前目录；正显示搜索结果（不是真实目录）时为 `None`。
+fn real_dir(app: &AppCtx) -> Option<PathBuf> {
+    let p = app.pane(app.active_pane()).borrow().path.clone();
+    (!windfm_vfs::results::is_results(&p)).then_some(p)
 }
 
 /// 由表单定这次搜哪里。
 fn resolve_scope(app: &AppCtx, here: &Path) -> Result<Scope, String> {
     let st = &app.search;
     if !st.only_marked.get() {
-        let dirs = parse_location(&st.location.get(), here);
+        let dirs = parse_location(&st.location.get(), here)?;
         return Ok(if dirs.is_empty() {
             Scope::All
         } else {
@@ -661,15 +705,17 @@ fn resort(st: &SearchState) {
     let Some((col, desc)) = st.sort.get() else {
         return;
     };
-    let cur = st
-        .rows
-        .with(|v| v.get(st.sel.get()).map(|r| r.hit.path.clone()));
+    // 光标与 Shift 范围选的起点各自按路径跟着原来那一项走（边搜边出时这里每批都会进来，
+    // 起点要是被改成光标，两次 Shift+点之间来一批结果，范围就错了）
+    let path_at = |i: usize| st.rows.with(|v| v.get(i).map(|r| r.hit.path.clone()));
+    let (cur, anchor) = (path_at(st.sel.get()), path_at(st.anchor.get()));
     st.rows.update(|v| sort_rows(v, col, desc));
-    if let Some(cur) = cur {
-        if let Some(i) = st.rows.with(|v| v.iter().position(|r| r.hit.path == cur)) {
-            st.sel.set(i);
-            st.anchor.set(i);
-        }
+    let index_of = |p: &PathBuf| st.rows.with(|v| v.iter().position(|r| &r.hit.path == p));
+    if let Some(i) = cur.as_ref().and_then(index_of) {
+        st.sel.set(i);
+    }
+    if let Some(i) = anchor.as_ref().and_then(index_of) {
+        st.anchor.set(i);
     }
 }
 
@@ -1031,12 +1077,18 @@ fn location_buttons(app: &Rc<AppCtx>) -> Element {
     let append = move |p: &Path| {
         let cur = loc.get();
         let add = p.display().to_string();
-        let has = cur
-            .split([';', '；'])
-            .any(|s| s.trim().trim_matches('"').eq_ignore_ascii_case(&add));
+        let has = split_location(&cur)
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(&add));
         if has {
             return;
         }
+        // 目录名里带分号就加引号，免得被拆成两段
+        let add = if add.contains([';', '；']) {
+            format!("\"{add}\"")
+        } else {
+            add
+        };
         let cur = cur.trim().trim_end_matches([';', '；']).trim().to_string();
         loc.set(if cur.is_empty() {
             add
@@ -1049,10 +1101,10 @@ fn location_buttons(app: &Rc<AppCtx>) -> Element {
         .small()
         .tooltip("选择目录追加到位置（可多选）")
         .on_click(move |ctx| {
-            let start = app_pick.pane(app_pick.active_pane()).borrow().path.clone();
-            let dlg = windui::platform::PickDialog::new()
-                .title("选择搜索位置")
-                .directory(&start);
+            let mut dlg = windui::platform::PickDialog::new().title("选择搜索位置");
+            if let Some(start) = real_dir(&app_pick) {
+                dlg = dlg.directory(&start);
+            }
             ctx.request_pick_folders(dlg, move |picked| {
                 for p in picked.unwrap_or_default() {
                     append(&p);
@@ -1100,9 +1152,12 @@ fn location_buttons(app: &Rc<AppCtx>) -> Element {
     let here = Element::button("当前目录")
         .small()
         .tooltip("位置复位为活动栏当前目录")
-        .on_click(move |_| {
-            let p = app_here.pane(app_here.active_pane()).borrow().path.clone();
-            loc.set(p.display().to_string());
+        .on_click(move |_| match real_dir(&app_here) {
+            Some(p) => loc.set(p.display().to_string()),
+            None => app_here
+                .search
+                .status
+                .set("活动栏正显示搜索结果，没有当前目录".into()),
         })
         .enabled_when(move || !only_marked.get());
     Element::row()
@@ -1872,14 +1927,26 @@ mod tests {
     fn 位置拆分() {
         let here = Path::new(r"D:\work");
         assert_eq!(
-            parse_location(r#" C:\a ; "D:\b c";；sub "#, here),
+            parse_location(r#" C:\a ; "D:\b;c";；sub "#, here).unwrap(),
             vec![
                 PathBuf::from(r"C:\a"),
-                PathBuf::from(r"D:\b c"),
+                PathBuf::from(r"D:\b;c"),
                 PathBuf::from(r"D:\work\sub"),
             ]
         );
-        assert!(parse_location("  ;  ", here).is_empty(), "空 = 全盘");
+        assert!(
+            parse_location("  ;  ", here).unwrap().is_empty(),
+            "空 = 全盘"
+        );
+        let res = windfm_vfs::results::register("x", Vec::new());
+        assert!(
+            parse_location("sub", &res).is_err(),
+            "搜索结果里没有相对路径的基准"
+        );
+        assert_eq!(
+            parse_location(r"C:\a", &res).unwrap(),
+            vec![PathBuf::from(r"C:\a")]
+        );
     }
 
     #[test]
@@ -2037,7 +2104,51 @@ mod tests {
             "地址栏只一段"
         );
         drop(p);
+
+        // 没有自己的目录：需要真实目录的地方取光标项所在目录
+        assert_eq!(app.work_dir(0), dir);
+
+        // 改名只给文件名，落在原文件旁边；登记表跟着换，重列后还在
+        let old = dir.join("a.txt").to_string_lossy().into_owned();
+        crate::commands::do_rename(&app, 0, &old, "c.txt");
+        assert!(dir.join("c.txt").is_file() && !dir.join("a.txt").exists());
+        app.load_initial(0);
+        let p = app.pane(0).borrow();
+        let c = dir.join("c.txt").to_string_lossy().into_owned();
+        assert!(
+            p.entries.iter().any(|e| e.name == c),
+            "改名后的项还在结果里：{:?}",
+            p.entries.iter().map(|e| &e.name).collect::<Vec<_>>()
+        );
+        // 快速搜索按文件名匹配，不按路径前缀
+        let opts = app.config.borrow().match_opts();
+        let hits: Vec<&str> = p
+            .entries
+            .iter()
+            .filter(|e| windfm_core::name_matches(e.display_name(), "c", &opts))
+            .map(|e| e.display_name())
+            .collect();
+        assert_eq!(hits, vec!["c.txt"]);
+        drop(p);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn 定位换了活动栏目录_不算条件变了() {
+        let st = SearchState::new();
+        st.query.set("x".into());
+        st.location.set(r"C:\data".into());
+        assert_eq!(
+            st.form_key(Path::new(r"D:\a")),
+            st.form_key(Path::new(r"D:\b")),
+            "位置是绝对路径时与活动栏无关"
+        );
+        st.location.set("sub".into());
+        assert_ne!(
+            st.form_key(Path::new(r"D:\a")),
+            st.form_key(Path::new(r"D:\b")),
+            "相对路径的范围随活动栏变"
+        );
     }
 
     #[test]

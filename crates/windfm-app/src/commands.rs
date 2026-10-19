@@ -341,18 +341,12 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
                 ctx.toast("没有可操作的文件");
                 return true;
             }
-            let cur = app.pane(pane).borrow().path.clone();
-            // 目标栏在压缩包里时放到本栏目录；本栏是搜索结果时放到第一项旁边
-            let mut dest_dir = app.pane(other).borrow().path.clone();
-            if windfm_vfs::split_archive_path(&dest_dir).is_some()
-                || windfm_vfs::results::is_results(&dest_dir)
-            {
+            // 搜索结果栏没有自己的目录：以光标项所在目录为准（见 work_dir）
+            let cur = app.work_dir(pane);
+            // 目标栏在压缩包里时放到本栏目录
+            let mut dest_dir = app.work_dir(other);
+            if windfm_vfs::split_archive_path(&dest_dir).is_some() {
                 dest_dir = cur.clone();
-            }
-            if windfm_vfs::results::is_results(&dest_dir) {
-                dest_dir = targets[0]
-                    .parent()
-                    .map_or(dest_dir.clone(), |p| p.to_path_buf());
             }
             let name = if targets.len() == 1 {
                 let n = targets[0]
@@ -399,9 +393,9 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
                 ctx.toast("光标处或标记的项里没有压缩包");
                 return true;
             }
-            let mut dest = app.pane(other).borrow().path.clone();
+            let mut dest = app.work_dir(other);
             if windfm_vfs::split_archive_path(&dest).is_some() {
-                dest = app.pane(pane).borrow().path.clone();
+                dest = app.work_dir(pane);
             }
             let hint = format!("解包 {} 个压缩包到目录：", archives.len());
             let text = dest.to_string_lossy().into_owned();
@@ -487,7 +481,9 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
             // 就地改：输入框直接盖在那一行的名字上，不弹框。压缩包内的条目改名也一样
             // 走这条路（提交时由 vfs 分流）。
             let (x, y, w) = app.name_cell[pane].get();
-            app.rename_text.set(name.clone());
+            // 搜索结果里条目名是完整路径：只编辑文件名那一段（do_rename 认得出来）
+            app.rename_text
+                .set(windfm_core::last_segment(&name).to_string());
             app.inline_rename.set(vec![crate::app::InlineRename {
                 pane,
                 old: name,
@@ -511,10 +507,11 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
                 .cursor_entry()
                 .map(|e| e.is_dir_like())
                 .unwrap_or(false);
+            let shown = windfm_core::last_segment(&name).to_string();
             let select = if is_dir {
                 None
             } else {
-                windfm_core::stem_range(&name)
+                windfm_core::stem_range(&shown)
             };
             crate::ui::open_input_select(
                 app,
@@ -522,7 +519,7 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
                 InputKind::Rename { old: name.clone() },
                 "重命名",
                 "新名称：",
-                &name,
+                &shown,
                 select,
             );
         }
@@ -640,13 +637,13 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
                 .pane(pane)
                 .borrow()
                 .cursor_path()
-                .unwrap_or_else(|| app.pane(pane).borrow().path.clone());
+                .unwrap_or_else(|| app.work_dir(pane));
             if let Err(e) = windfm_shell::show_properties(&path) {
                 ctx.toast_err(e);
             }
         }
         Command::OpenTerminal => {
-            let dir = app.pane(pane).borrow().path.clone();
+            let dir = app.work_dir(pane);
             let term = app.config.borrow().terminal.clone();
             if let Err(e) = windfm_shell::open_terminal(&dir, &term) {
                 ctx.toast_err(e);
@@ -1093,6 +1090,24 @@ fn shell_menu(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize, pos: Point, bac
     } else {
         app.pane(pane).borrow().target_paths()
     };
+    // 搜索结果：Shell 菜单按第一项的父目录去解释其余各项，跨目录时会把别的项错认成
+    // 那个目录里的同名文件（删错、改错属性）。只有全在同一目录时才用系统菜单，
+    // 父目录取那个真实目录；空白处（虚拟目录本身）也没有系统菜单可言。
+    let dir = if windfm_vfs::results::is_results(&dir) {
+        let parent = targets
+            .first()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf);
+        match parent {
+            Some(par) if targets.iter().all(|t| t.parent() == Some(par.as_path())) => par,
+            _ => {
+                windfm_menu(app, ctx, pane, pos, background);
+                return;
+            }
+        }
+    } else {
+        dir
+    };
     let mut extra: Vec<(u32, String)> = Vec::new();
     if background {
         extra.push((X_NEW_FILE, "新建文件\tShift+F4".into()));
@@ -1241,9 +1256,9 @@ fn type_into_panel(app: &Rc<AppCtx>, ctx: &mut EventCtx, c: char, pane: usize) {
         } else {
             let n = p.entries.len();
             let start = p.sel.cursor;
-            let hit = (0..n)
-                .map(|k| (start + k) % n)
-                .find(|&i| windfm_core::name_matches(&p.entries[i].name, &p.quick_search, &opts));
+            let hit = (0..n).map(|k| (start + k) % n).find(|&i| {
+                windfm_core::name_matches(p.entries[i].display_name(), &p.quick_search, &opts)
+            });
             if let Some(i) = hit {
                 p.sel.cursor = i;
                 p.ensure_visible = true;
@@ -1714,7 +1729,9 @@ pub fn go_to_text(app: &Rc<AppCtx>, _ctx: &mut EventCtx, pane: usize, text: &str
 /// 改名并把光标 / 标记跟过去。就地编辑与对话框两条路都走这里。
 pub fn do_rename(app: &Rc<AppCtx>, pane: usize, old: &str, text: &str) {
     let text = text.trim();
-    if text.is_empty() || text == old {
+    // `old` 是条目名：普通目录里是文件名；搜索结果里是完整路径，用户只改了最后一段
+    let old_base = windfm_core::last_segment(old);
+    if text.is_empty() || text == old_base {
         return;
     }
     if text.contains(['/', '\\']) {
@@ -1722,7 +1739,17 @@ pub fn do_rename(app: &Rc<AppCtx>, pane: usize, old: &str, text: &str) {
         return;
     }
     let dir = app.pane(pane).borrow().path.clone();
-    match app.vfs.rename(&dir.join(old), &dir.join(text)) {
+    let from = dir.join(old);
+    let to = from
+        .parent()
+        .map_or_else(|| dir.join(text), |p| p.join(text));
+    // 改名后的条目名：与 `old` 同一种写法（文件名 / 完整路径）
+    let new_name = if old_base.len() == old.len() {
+        text.to_string()
+    } else {
+        to.to_string_lossy().into_owned()
+    };
+    match app.vfs.rename(&from, &to) {
         Ok(()) => {
             // 标记跟着改名
             let mut p = app.pane(pane).borrow_mut();
@@ -1731,13 +1758,17 @@ pub fn do_rename(app: &Rc<AppCtx>, pane: usize, old: &str, text: &str) {
                 if p.sel.is_marked(old) {
                     p.sel.set(e, false);
                     let mut renamed = e.clone();
-                    renamed.name = text.to_string();
+                    renamed.name = new_name.clone();
                     p.sel.set(&renamed, true);
                 }
             }
             p.entries = entries;
             drop(p);
-            app.navigate(pane, dir, Some(text.to_string()), false);
+            // 搜索结果登记的是旧路径：改名后要换成新路径，否则重列时这一项就消失了
+            if windfm_vfs::results::is_results(&dir) {
+                windfm_vfs::results::rename(&dir, &from, &to);
+            }
+            app.navigate(pane, dir, Some(new_name), false);
         }
         Err(e) => app.toast_err(format!("重命名失败: {e}")),
     }
@@ -2024,24 +2055,29 @@ fn set_view(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize, mode: crate::view
 fn hotdirs_menu(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize) {
     let mut items = Vec::new();
     let cur = app.pane(pane).borrow().path.clone();
+    // 搜索结果不是一个能记下来的目录（重启就失效）
+    let can_add = !windfm_vfs::results::is_results(&cur);
     {
         let app2 = app.clone();
         let cur2 = cur.clone();
-        items.push(MenuItem::run(
-            "添加当前目录",
-            move |ctx| {
-                let title = cur2
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| cur2.to_string_lossy().into_owned());
-                app2.hotdirs
-                    .borrow_mut()
-                    .push(HotDir::dir(&title, &cur2.to_string_lossy()));
-                app2.save_hotdirs();
-                ctx.toast_ok("已加入常用目录");
-            },
-            false,
-        ));
+        items.push(
+            MenuItem::run(
+                "添加当前目录",
+                move |ctx| {
+                    let title = cur2
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| cur2.to_string_lossy().into_owned());
+                    app2.hotdirs
+                        .borrow_mut()
+                        .push(HotDir::dir(&title, &cur2.to_string_lossy()));
+                    app2.save_hotdirs();
+                    ctx.toast_ok("已加入常用目录");
+                },
+                false,
+            )
+            .enabled(can_add),
+        );
         let app3 = app.clone();
         let cur3 = cur.clone();
         let exists = app
@@ -2300,6 +2336,8 @@ pub fn expand_placeholders(app: &Rc<AppCtx>, pane: usize, tpl: &str) -> String {
         } else {
             p.path.join(&name).to_string_lossy().into_owned()
         };
+        // 搜索结果里条目名是完整路径：%N 只要文件名
+        let name = windfm_core::last_segment(&name).to_string();
         let selected = p
             .target_paths()
             .iter()
@@ -2307,8 +2345,8 @@ pub fn expand_placeholders(app: &Rc<AppCtx>, pane: usize, tpl: &str) -> String {
             .collect::<Vec<_>>()
             .join(" ");
         Placeholders {
-            src: p.path.to_string_lossy().into_owned(),
-            target: app.pane(other).borrow().path.to_string_lossy().into_owned(),
+            src: app.work_dir(pane).to_string_lossy().into_owned(),
+            target: app.work_dir(other).to_string_lossy().into_owned(),
             name,
             full,
             selected,
