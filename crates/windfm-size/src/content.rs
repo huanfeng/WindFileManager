@@ -61,6 +61,8 @@ pub struct Found {
 const CHUNK: usize = 1 << 20;
 /// 文本模式每块之间保留的已解码文字（字节）：比这短的命中跨块也找得到。
 const OVERLAP: usize = 4096;
+/// 重叠区之前再多留的上文：只给 `\b`、`^` 判断边界用，不从这里开始找。
+const CONTEXT: usize = 256;
 /// 片段最多多少个字符。
 const SNIPPET: usize = 160;
 /// Office 包里单个 XML 最多读多大：再大多半不是正文。
@@ -71,6 +73,9 @@ pub struct ContentMatcher {
     invert: bool,
     encoding: TextEncoding,
     office: bool,
+    /// 二进制文件里要不要也按 UTF-16 找：只在要找的文字全是 ASCII 时。任意两个 ASCII 字节
+    /// 按 UTF-16 解出来就是一个汉字（`-N` 即「中」），找中文时几乎每个 exe 都会"命中"。
+    utf16_in_binary: bool,
 }
 
 enum Kind {
@@ -100,6 +105,8 @@ impl ContentMatcher {
             let re = regex::RegexBuilder::new(&pat)
                 .case_insensitive(!q.case_sensitive)
                 .multi_line(true)
+                // Windows 换行：`$` 也要在 `\r\n` 前成立
+                .crlf(true)
                 .build()
                 .map_err(|e| format!("查找文本的正则写得不对：{e}"))?;
             Kind::Text(re)
@@ -109,6 +116,7 @@ impl ContentMatcher {
             invert: q.invert,
             encoding: q.encoding,
             office: q.office,
+            utf16_in_binary: q.text.is_ascii(),
         })
     }
 
@@ -146,7 +154,7 @@ impl ContentMatcher {
         cancel: &AtomicBool,
     ) -> Result<Option<Found>, ()> {
         let mut chunk = read_chunk(&mut f)?;
-        let mut streams: Vec<Stream> = pick_encodings(&chunk, self.encoding)
+        let mut streams: Vec<Stream> = pick_encodings(&chunk, self.encoding, self.utf16_in_binary)
             .into_iter()
             .map(|(enc, skip)| Stream::new(enc, skip))
             .collect();
@@ -185,22 +193,32 @@ impl ContentMatcher {
             if !office_text_part(part.name()) || part.size() > OFFICE_PART_MAX {
                 continue;
             }
-            let mut xml = String::new();
-            if part.read_to_string(&mut xml).is_err() {
+            // 头里自报的大小可以伪造（zip 炸弹）：按实际解出的字节数限长，超了就跳过
+            let mut raw = Vec::new();
+            if (&mut part)
+                .take(OFFICE_PART_MAX + 1)
+                .read_to_end(&mut raw)
+                .is_err()
+                || raw.len() as u64 > OFFICE_PART_MAX
+            {
                 continue;
             }
+            let xml = String::from_utf8_lossy(&raw);
             let text = xml_text(&xml);
             if let Some(m) = re.find(&text) {
-                return Some(Ok(Some(found_at(&text, m.start(), m.end(), 0))));
+                return Some(Ok(Some(found_at(&text, m.start(), m.end(), 0, false))));
             }
         }
         Some(Ok(None))
     }
 }
 
-/// 读满一块（或读到文件尾）。
+/// 读满一块（或读到文件尾）。小文件不必为它备满一整块。
 fn read_chunk(f: &mut File) -> Result<Vec<u8>, ()> {
-    let mut buf = Vec::with_capacity(CHUNK);
+    let cap = f.metadata().map_or(CHUNK, |m| {
+        usize::try_from(m.len()).unwrap_or(CHUNK).min(CHUNK)
+    });
+    let mut buf = Vec::with_capacity(cap);
     f.take(CHUNK as u64).read_to_end(&mut buf).map_err(|_| ())?;
     Ok(buf)
 }
@@ -243,18 +261,33 @@ fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
         .filter(|c| !c.is_whitespace() && !matches!(c, ',' | '-' | ':'))
         .collect();
     let bad = || format!("十六进制写成 4D 5A 90 这样：「{}」看不懂", s.trim());
-    if digits.is_empty() || !digits.len().is_multiple_of(2) {
+    // 先认字符再两两切：混进中文之类的多字节字符时按字节切会切在字符中间
+    if digits.is_empty()
+        || !digits.len().is_multiple_of(2)
+        || !digits.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return Err(bad());
     }
-    (0..digits.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&digits[i..i + 2], 16).map_err(|_| bad()))
+    digits
+        .as_bytes()
+        .chunks(2)
+        .map(|p| {
+            let hex = |b: u8| (b as char).to_digit(16).unwrap_or(0) as u8;
+            Ok(hex(p[0]) << 4 | hex(p[1]))
+        })
         .collect()
 }
 
-/// 这个文件该用哪几种编码去解，各自先跳过几个字节。只有含 NUL 的（二进制、无 BOM 的
-/// UTF-16）才试多种；其中 UTF-16 奇偶两种对齐都试——二进制里的 UTF-16 串不一定落在偶数偏移上。
-fn pick_encodings(head: &[u8], want: TextEncoding) -> Vec<(&'static Encoding, usize)> {
+/// 这个文件该用哪几种编码去解，各自先跳过几个字节。
+///
+/// 含 NUL 的先看是不是没有 BOM 的 UTF-16 文本（NUL 几乎全落在同一种奇偶位上）；否则当二进制，
+/// 按 UTF-8 与 ANSI 找，要找的是 ASCII 文字时再按 UTF-16 奇偶两种对齐找（见
+/// [`ContentMatcher::utf16_in_binary`]）——二进制里的 UTF-16 串不一定落在偶数偏移上。
+fn pick_encodings(
+    head: &[u8],
+    want: TextEncoding,
+    utf16_in_binary: bool,
+) -> Vec<(&'static Encoding, usize)> {
     let bom = if head.starts_with(&[0xEF, 0xBB, 0xBF]) {
         Some(UTF_8)
     } else if head.starts_with(&[0xFF, 0xFE]) {
@@ -277,7 +310,15 @@ fn pick_encodings(head: &[u8], want: TextEncoding) -> Vec<(&'static Encoding, us
             if let Some(e) = bom {
                 one(e)
             } else if head.contains(&0) {
-                let mut v = vec![(UTF_8, 0), (UTF_16LE, 0), (UTF_16LE, 1)];
+                // 看着像 UTF-16 文本也只是猜的（也可能是满是 UTF-16 串的二进制）：
+                // 再按 UTF-8 找一遍兜住里面的 ASCII，UTF-8 解码不会凭空拼出汉字
+                if let Some(e) = utf16_text(head) {
+                    return vec![(e, 0), (UTF_8, 0)];
+                }
+                let mut v = vec![(UTF_8, 0)];
+                if utf16_in_binary {
+                    v.extend([(UTF_16LE, 0), (UTF_16LE, 1)]);
+                }
                 if ansi() != UTF_8 {
                     v.push((ansi(), 0));
                 }
@@ -288,6 +329,31 @@ fn pick_encodings(head: &[u8], want: TextEncoding) -> Vec<(&'static Encoding, us
                 one(ansi())
             }
         }
+    }
+}
+
+/// 没有 BOM 的 UTF-16 文本：空格、换行这些 ASCII 字符的另一半是 NUL，所以 NUL 几乎全落在
+/// 同一种奇偶位上（小端在奇数位）；二进制文件的 NUL 两种位置都多。看头 64 KiB。
+fn utf16_text(head: &[u8]) -> Option<&'static Encoding> {
+    let head = &head[..head.len().min(64 << 10)];
+    let (mut odd, mut even) = (0usize, 0usize);
+    for (i, b) in head.iter().enumerate() {
+        if *b == 0 {
+            if i % 2 == 1 {
+                odd += 1;
+            } else {
+                even += 1;
+            }
+        }
+    }
+    // 「一」(U+4E00) 这类字的低字节也是 0，另一种位置上偶尔也有，只要差得足够悬殊
+    let clear = |a: usize, b: usize| a >= 8 && a > b.saturating_mul(4);
+    if clear(odd, even) {
+        Some(UTF_16LE)
+    } else if clear(even, odd) {
+        Some(UTF_16BE)
+    } else {
+        None
     }
 }
 
@@ -338,6 +404,10 @@ struct Stream {
     lines_before: u32,
     /// 还要跳过的开头字节（错开对齐的那一路 UTF-16）。
     skip: usize,
+    /// 从 `buf` 的哪里开始找：前面那段是留给 `\b`、`^` 看上文的，已经找过了。
+    scan_from: usize,
+    /// 开头已丢掉过文字：命中行的开头可能不在 `buf` 里了，片段前补省略号。
+    trimmed: bool,
 }
 
 impl Stream {
@@ -347,6 +417,8 @@ impl Stream {
             buf: String::new(),
             lines_before: 0,
             skip,
+            scan_from: 0,
+            trimmed: false,
         }
     }
 
@@ -359,34 +431,57 @@ impl Stream {
             .unwrap_or(chunk.len() * 3 + 16);
         self.buf.reserve(need);
         let _ = self.decoder.decode_to_string(chunk, &mut self.buf, last);
-        if let Some(m) = re.find(&self.buf) {
-            return Some(found_at(&self.buf, m.start(), m.end(), self.lines_before));
+        // find_at 判断 `\b`、`^` 时会看起点之前的字符，所以留着的上文不会被当成文本开头
+        if let Some(m) = re.find_at(&self.buf, self.scan_from) {
+            return Some(found_at(
+                &self.buf,
+                m.start(),
+                m.end(),
+                self.lines_before,
+                self.trimmed,
+            ));
         }
-        // 没找到：只留末尾一小段，跨块的命中下一轮还找得到
-        if self.buf.len() > OVERLAP {
-            let mut cut = self.buf.len() - OVERLAP;
-            while !self.buf.is_char_boundary(cut) {
-                cut += 1;
-            }
-            self.lines_before += self.buf[..cut].matches('\n').count() as u32;
+        // 没找到：只留末尾一小段（重叠区 + 一点上文），跨块的命中下一轮还找得到
+        if self.buf.len() > OVERLAP + CONTEXT {
+            let floor = |s: &str, mut i: usize| {
+                while !s.is_char_boundary(i) {
+                    i -= 1;
+                }
+                i
+            };
+            let cut = floor(&self.buf, self.buf.len() - OVERLAP - CONTEXT);
+            let dropped = self.buf[..cut].matches('\n').count();
+            self.lines_before = self
+                .lines_before
+                .saturating_add(u32::try_from(dropped).unwrap_or(u32::MAX));
             self.buf.drain(..cut);
+            self.trimmed = true;
+            self.scan_from = floor(&self.buf, self.buf.len() - OVERLAP);
+        } else {
+            self.scan_from = 0;
         }
         None
     }
 }
 
-/// 由命中处做出 [`Found`]：行号与那一行的片段。`lines_before` 是 `text` 之前已有的换行数。
-fn found_at(text: &str, start: usize, end: usize, lines_before: u32) -> Found {
-    let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+/// 由命中处做出 [`Found`]：行号与那一行的片段。`lines_before` 是 `text` 之前已有的换行数；
+/// `trimmed` = `text` 开头之前还有被丢掉的文字（命中行的开头可能已不在这里）。
+fn found_at(text: &str, start: usize, end: usize, lines_before: u32, trimmed: bool) -> Found {
+    let nl = text[..start].rfind('\n');
+    let line_start = nl.map_or(0, |i| i + 1);
     let line_end = text[end..].find('\n').map_or(text.len(), |i| end + i);
-    let line = lines_before + text[..start].matches('\n').count() as u32 + 1;
+    let here = u32::try_from(text[..start].matches('\n').count()).unwrap_or(u32::MAX);
+    let mut snip = snippet(
+        &text[line_start..line_end],
+        start - line_start,
+        end - line_start,
+    );
+    if trimmed && nl.is_none() && !snip.starts_with('…') {
+        snip.insert(0, '…');
+    }
     Found {
-        line,
-        text: snippet(
-            &text[line_start..line_end],
-            start - line_start,
-            end - line_start,
-        ),
+        line: lines_before.saturating_add(here).saturating_add(1),
+        text: snip,
     }
 }
 
@@ -699,6 +794,84 @@ mod tests {
         assert!(
             check(&p, &q("hello")).is_none(),
             "不开选项时按字节找，压缩过的找不到"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn 十六进制混进中文不崩() {
+        for bad in ["中文", "a中", "4D 5", "zz"] {
+            assert!(
+                ContentMatcher::new(&ContentQuery {
+                    hex: true,
+                    ..q(bad)
+                })
+                .is_err(),
+                "{bad}"
+            );
+        }
+        assert_eq!(parse_hex("0x4D,0x5a").unwrap(), vec![0x4D, 0x5A]);
+    }
+
+    #[test]
+    fn 二进制里找中文不被_ascii_字节对误命中() {
+        let d = tmp("bin-cjk");
+        // "-N" 两个字节按 UTF-16LE 解就是「中」
+        let p = d.join("a.exe");
+        std::fs::write(&p, b"MZ\0\x01\x02\x03\0\xFFoption -N value\0\0\x07").unwrap();
+        assert!(check(&p, &q("中")).is_none());
+        assert!(check(&p, &q("-N")).is_some(), "ASCII 照样找得到");
+        // 没有 BOM 的 UTF-16LE 中文文本：NUL 全在奇数位，认作 UTF-16 文本
+        let t = d.join("u16-nobom.txt");
+        let mut b = Vec::new();
+        for u in "第一行 line\r\n中文内容 here\r\n".encode_utf16() {
+            b.extend_from_slice(&u.to_le_bytes());
+        }
+        std::fs::write(&t, &b).unwrap();
+        assert_eq!(check(&t, &q("中文")).unwrap().line, 2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn 裁剪处不算词边界_crlf_行尾() {
+        let d = tmp("trim");
+        let p = d.join("a.txt");
+        // 让 "total" 恰好跨在第一块之后的裁剪点上：裁掉的是 "to"，留下 "tal"
+        let cut = CHUNK - OVERLAP - CONTEXT;
+        let mut data = vec![b' '; cut - 2];
+        data.extend_from_slice(b"total");
+        data.resize(CHUNK + 100, b' ');
+        std::fs::write(&p, &data).unwrap();
+        assert!(check(
+            &p,
+            &ContentQuery {
+                whole_word: true,
+                ..q("tal")
+            }
+        )
+        .is_none());
+        assert!(check(
+            &p,
+            &ContentQuery {
+                whole_word: true,
+                ..q("total")
+            }
+        )
+        .is_some());
+
+        let c = d.join("crlf.txt");
+        std::fs::write(&c, "abc\r\ndef\r\n").unwrap();
+        assert_eq!(
+            check(
+                &c,
+                &ContentQuery {
+                    regex: true,
+                    ..q("abc$")
+                }
+            )
+            .unwrap()
+            .line,
+            1
         );
         let _ = std::fs::remove_dir_all(&d);
     }

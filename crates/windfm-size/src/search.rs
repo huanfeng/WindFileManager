@@ -575,7 +575,23 @@ pub fn run(
         Scope::Paths { .. } => None,
     };
     if let (Source::Everything, Some(dirs)) = (source, ev_dirs) {
-        match everything_search(dirs, q, &matcher) {
+        match everything_search(dirs, q, &matcher, cancel) {
+            // 不查内容：Everything 本来就快，一次问完、大批交出（逐条走 Collector 只会把
+            // 几万条命中拆成几百批，UI 线程忙着追加）
+            Some((hits, full)) if content.is_none() => {
+                let truncated = hits.len() >= q.max_hits || full;
+                let hits: Vec<Hit> = hits.into_iter().take(q.max_hits).collect();
+                for chunk in hits.chunks(BATCH_MAX * 8) {
+                    sink(Event::Hits(chunk.to_vec()));
+                }
+                sink(Event::Done {
+                    source: Source::Everything,
+                    truncated,
+                    cancelled: cancel.load(Ordering::Relaxed),
+                    error: None,
+                });
+                return;
+            }
             Some((hits, full)) => {
                 let mut col = Collector::new(q.max_hits, content, cancel, sink);
                 for (i, h) in hits.into_iter().enumerate() {
@@ -732,7 +748,12 @@ impl<'a> Collector<'a> {
         let mut job = hit;
         loop {
             match tx.try_send(job) {
-                Ok(()) | Err(TrySendError::Disconnected(_)) => return,
+                Ok(()) => return,
+                // 工作线程全没了（不该发生）：剩下的候选读不了，至少别报"结果完整"
+                Err(TrySendError::Disconnected(_)) => {
+                    self.truncated = true;
+                    return;
+                }
                 Err(TrySendError::Full(h)) => {
                     job = h;
                     self.pump();
@@ -963,10 +984,13 @@ fn walk(
 /// 返回 `None` = 没在跑 / 没回应 / 非 Windows。
 #[cfg(windows)]
 /// 返回 (命中, Everything 是否交满了要的条数——满了就说明还有没取到的)。
+/// 拿到结果后逐个读元数据补筛，几十万个候选时要好一会儿：每隔一些看一眼取消，
+/// 取消了就交出已筛好的部分。
 fn everything_search(
     scope: Option<&[PathBuf]>,
     q: &Query,
     m: &Matcher,
+    cancel: &AtomicBool,
 ) -> Option<(Vec<Hit>, bool)> {
     if !crate::everything::available() {
         return None;
@@ -985,7 +1009,10 @@ fn everything_search(
     let full = raw.len() >= want as usize;
     let excludes = compile_excludes(q);
     let mut out = Vec::new();
-    for h in raw {
+    for (i, h) in raw.into_iter().enumerate() {
+        if i % 256 == 0 && cancel.load(Ordering::Relaxed) {
+            break;
+        }
         // 落在哪个范围目录下（全盘时没有）
         let root: Option<&Path> = match scope {
             None => None,
@@ -1043,7 +1070,12 @@ fn everything_search(
 }
 
 #[cfg(not(windows))]
-fn everything_search(_: Option<&[PathBuf]>, _: &Query, _: &Matcher) -> Option<(Vec<Hit>, bool)> {
+fn everything_search(
+    _: Option<&[PathBuf]>,
+    _: &Query,
+    _: &Matcher,
+    _: &AtomicBool,
+) -> Option<(Vec<Hit>, bool)> {
     None
 }
 
@@ -1066,10 +1098,11 @@ fn everything_query(scope: Option<&[PathBuf]>, q: &Query) -> String {
     if q.case_sensitive {
         parts.push("case:".into());
     }
-    match q.kind {
-        KindFilter::Files => parts.push("file:".into()),
-        KindFilter::Dirs => parts.push("folder:".into()),
-        KindFilter::Any => {}
+    // 查找文本只看文件：目录别来占候选名额
+    match (q.kind, q.content.is_some()) {
+        (KindFilter::Files, _) | (_, true) => parts.push("file:".into()),
+        (KindFilter::Dirs, false) => parts.push("folder:".into()),
+        (KindFilter::Any, false) => {}
     }
     match q.mode {
         MatchMode::Regex => {
@@ -1617,5 +1650,7 @@ mod tests {
         );
         let s = everything_query(None, &q("x*y"));
         assert_eq!(s, "\"x*y\"");
+        let s = everything_query(None, &content("todo"));
+        assert_eq!(s, "file:", "查找文本只要文件");
     }
 }
