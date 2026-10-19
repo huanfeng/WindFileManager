@@ -9,6 +9,10 @@ description = "WindFM 目录容量服务：Everything IPC 借力、并行遍历�
 windfm-vfs.workspace = true
 windfm-ops.workspace = true
 regex.workspace = true
+encoding_rs.workspace = true
+memchr.workspace = true
+# 查 Office 文档（docx / xlsx …）里的文字：与 windfm-vfs 同一份 feature，依赖树里只编一份。
+zip = { version = "8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
@@ -17,4 +21,5 @@ windows = { workspace = true, features = [
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_Graphics_Gdi",
+    "Win32_Globalization",
 ] }

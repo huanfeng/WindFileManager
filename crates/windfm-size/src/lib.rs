@@ -12,6 +12,7 @@
 
 #[cfg(windows)]
 pub mod everything;
+pub mod content;
 pub mod fast_walk;
 pub mod search;
 

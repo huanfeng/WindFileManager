@@ -7,11 +7,19 @@
 //!
 //! Everything 那条路一次问完：它本来就快，没必要流式；但名字以外的条件（大小、
 //! 时间、隐藏、排除、深度）由这里统一再筛一遍，两条路的口径因此一致。
+//!
+//! 带「查找文本」时（[`Query::content`]，见 [`crate::content`]），名字等条件筛过的候选文件
+//! 再交给几个工作线程读内容，读出命中才算数；这一步慢，所以 Everything 那条路也改为流式交出。
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
+
+use crate::content::{ContentMatcher, ContentQuery, Found};
 
 /// 名字怎么匹配。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -172,6 +180,8 @@ pub struct Query {
     pub max_depth: Option<u32>,
     /// 命中到此为止，报"结果不完整"。
     pub max_hits: usize,
+    /// 查找文本：有它时只列文件，且文件内容要合条件。
+    pub content: Option<ContentQuery>,
 }
 
 impl Default for Query {
@@ -190,6 +200,7 @@ impl Default for Query {
             excludes: Vec::new(),
             max_depth: None,
             max_hits: 2000,
+            content: None,
         }
     }
 }
@@ -201,6 +212,8 @@ pub struct Hit {
     pub is_dir: bool,
     pub size: u64,
     pub modified: Option<SystemTime>,
+    /// 查找文本时的命中处（行号与那一行）。
+    pub found: Option<Found>,
 }
 
 /// 搜索过程中交给调用方的消息。
@@ -208,10 +221,11 @@ pub struct Hit {
 pub enum Event {
     /// 新的一批命中（按发现顺序）。
     Hits(Vec<Hit>),
-    /// 进度：看过的目录数、条目数，以及正在看的目录。
+    /// 进度：看过的目录数、条目数、读过内容的文件数，以及正在看的目录（读内容时是正在读的文件）。
     Progress {
         dirs: u64,
         entries: u64,
+        scanned: u64,
         current: PathBuf,
     },
     /// 结束（不论原因，最后一条一定是它）。
@@ -231,6 +245,13 @@ const BATCH_EVERY: Duration = Duration::from_millis(120);
 
 /// Everything 那条路的超时。
 const EVERYTHING_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 读内容的工作线程数：再多磁盘也跟不上，机械盘上反而来回寻道。
+const CONTENT_WORKERS: usize = 4;
+/// 排队等着读内容的候选最多几个：遍历跑得比读快，不设上限会把整棵树的候选都堆在内存里。
+const CONTENT_QUEUE: usize = 256;
+/// 带查找文本走 Everything（全盘）时最多要多少个候选。
+const CONTENT_CANDIDATES: u32 = 200_000;
 
 /// 名字匹配器：由 [`Query`] 编出来，正则写错在这一步报。
 pub struct Matcher {
@@ -447,6 +468,10 @@ fn attrs_match(
         KindFilter::Dirs if !is_dir => return false,
         _ => {}
     }
+    // 目录没有内容可查
+    if is_dir && q.content.is_some() {
+        return false;
+    }
     if q.size_min.is_some() || q.size_max.is_some() {
         if is_dir {
             return false;
@@ -526,9 +551,23 @@ pub fn run(
             return;
         }
     };
+    let content = match q.content.as_ref().map(ContentMatcher::new).transpose() {
+        Ok(c) => c.map(Arc::new),
+        Err(e) => {
+            sink(Event::Done {
+                source,
+                truncated: false,
+                cancelled: false,
+                error: Some(e),
+            });
+            return;
+        }
+    };
     let scope = scope.normalized();
     let ev_dirs = match &scope {
         Scope::All => Some(None),
+        // 带查找文本时时间都花在读文件上，省下的遍历时间无关紧要，而自己遍历能边走边读
+        Scope::Paths { .. } if content.is_some() => None,
         // 只有单个文件要核对：用不着问 Everything
         Scope::Paths { dirs, files } if files.is_empty() && !dirs.is_empty() => {
             Some(Some(dirs.as_slice()))
@@ -538,16 +577,21 @@ pub fn run(
     if let (Source::Everything, Some(dirs)) = (source, ev_dirs) {
         match everything_search(dirs, q, &matcher) {
             Some((hits, full)) => {
-                // 筛完够数，或 Everything 交满了（筛掉一部分后不够数，也还有没取到的）
-                let truncated = hits.len() >= q.max_hits || full;
-                let hits: Vec<Hit> = hits.into_iter().take(q.max_hits).collect();
-                for chunk in hits.chunks(BATCH_MAX * 8) {
-                    sink(Event::Hits(chunk.to_vec()));
+                let mut col = Collector::new(q.max_hits, content, cancel, sink);
+                for (i, h) in hits.into_iter().enumerate() {
+                    if col.truncated || col.cancelled() {
+                        break;
+                    }
+                    col.offer(h);
+                    col.tick(0, i as u64 + 1, Path::new(""));
                 }
+                let cancelled = col.finish(0, 0, Path::new(""));
+                // 收满了上限，或 Everything 交满了（筛掉一部分后不够数，也还有没取到的）
+                let truncated = col.truncated || full;
                 sink(Event::Done {
                     source: Source::Everything,
                     truncated,
-                    cancelled: false,
+                    cancelled,
                     error: None,
                 });
                 return;
@@ -574,7 +618,229 @@ pub fn run(
         });
         return;
     };
-    walk(dirs, files, q, &matcher, cancel, sink);
+    walk(dirs, files, q, &matcher, content, cancel, sink);
+}
+
+/// 收命中：攒成批交出去，到上限就停。有查找文本时候选先交给工作线程读内容，读出命中
+/// 才收——遍历与读文件并行，遍历不必等慢文件。
+struct Collector<'a> {
+    sink: &'a mut dyn FnMut(Event),
+    cancel: &'a AtomicBool,
+    batch: Vec<Hit>,
+    hits: usize,
+    max: usize,
+    /// 收满了上限。
+    truncated: bool,
+    last_flush: Instant,
+    pipe: Option<Pipe>,
+}
+
+/// 读内容的工作线程与它们的进出通道。
+struct Pipe {
+    jobs: Option<SyncSender<Hit>>,
+    results: Receiver<Hit>,
+    /// 工作线程看的停止标志：调用方取消、或收满了上限时置上。
+    stop: Arc<AtomicBool>,
+    scanned: Arc<AtomicU64>,
+    /// 最近开始读的文件，进度里显示。
+    reading: Arc<Mutex<PathBuf>>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl Pipe {
+    fn new(m: Arc<ContentMatcher>) -> Self {
+        let (jobs, job_rx) = mpsc::sync_channel::<Hit>(CONTENT_QUEUE);
+        let job_rx = Arc::new(Mutex::new(job_rx));
+        let (res_tx, results) = mpsc::channel::<Hit>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let scanned = Arc::new(AtomicU64::new(0));
+        let reading = Arc::new(Mutex::new(PathBuf::new()));
+        let workers = (0..CONTENT_WORKERS)
+            .filter_map(|i| {
+                let (job_rx, res_tx, m) = (job_rx.clone(), res_tx.clone(), m.clone());
+                let (stop, scanned, reading) = (stop.clone(), scanned.clone(), reading.clone());
+                std::thread::Builder::new()
+                    .name(format!("windfm-grep-{i}"))
+                    .spawn(move || loop {
+                        let job = job_rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                        let Ok(mut hit) = job else {
+                            break; // 投递端关了：没有更多候选
+                        };
+                        // 停了也要把队列取空，投递端才不会卡住
+                        if stop.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        if let Ok(mut r) = reading.lock() {
+                            r.clone_from(&hit.path);
+                        }
+                        let found = m.check(&hit.path, &stop);
+                        scanned.fetch_add(1, Ordering::Relaxed);
+                        if let Some(f) = found {
+                            hit.found = Some(f);
+                            if res_tx.send(hit).is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .ok()
+            })
+            .collect();
+        Self {
+            jobs: Some(jobs),
+            results,
+            stop,
+            scanned,
+            reading,
+            workers,
+        }
+    }
+}
+
+impl<'a> Collector<'a> {
+    fn new(
+        max: usize,
+        content: Option<Arc<ContentMatcher>>,
+        cancel: &'a AtomicBool,
+        sink: &'a mut dyn FnMut(Event),
+    ) -> Self {
+        Self {
+            sink,
+            cancel,
+            batch: Vec::new(),
+            hits: 0,
+            max,
+            truncated: false,
+            last_flush: Instant::now(),
+            pipe: content.map(Pipe::new),
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// 一个名字、属性都合格的候选：没有查找文本就直接收；有就排队等读内容
+    /// （队列满了边等边收已读出的命中，并照看取消）。
+    fn offer(&mut self, hit: Hit) {
+        if self.truncated {
+            return;
+        }
+        let Some(tx) = self.pipe.as_ref().and_then(|p| p.jobs.clone()) else {
+            self.accept(hit);
+            return;
+        };
+        let mut job = hit;
+        loop {
+            match tx.try_send(job) {
+                Ok(()) | Err(TrySendError::Disconnected(_)) => return,
+                Err(TrySendError::Full(h)) => {
+                    job = h;
+                    self.pump();
+                    if self.truncated || self.cancelled() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
+    }
+
+    fn accept(&mut self, hit: Hit) {
+        if self.truncated {
+            return;
+        }
+        self.batch.push(hit);
+        self.hits += 1;
+        if self.hits >= self.max {
+            self.truncated = true;
+            if let Some(p) = &self.pipe {
+                p.stop.store(true, Ordering::Relaxed);
+            }
+        }
+        if self.batch.len() >= BATCH_MAX {
+            self.flush();
+        }
+    }
+
+    /// 把工作线程已读出的命中收进来；取消了就让它们停手。
+    fn pump(&mut self) {
+        if self.cancelled() {
+            if let Some(p) = &self.pipe {
+                p.stop.store(true, Ordering::Relaxed);
+            }
+        }
+        let got: Vec<Hit> = match &self.pipe {
+            Some(p) => p.results.try_iter().collect(),
+            None => return,
+        };
+        for h in got {
+            self.accept(h);
+        }
+    }
+
+    fn flush(&mut self) {
+        if !self.batch.is_empty() {
+            (self.sink)(Event::Hits(std::mem::take(&mut self.batch)));
+        }
+        self.last_flush = Instant::now();
+    }
+
+    fn progress(&mut self, dirs: u64, entries: u64, current: &Path) {
+        let (scanned, current) = match &self.pipe {
+            Some(p) => (
+                p.scanned.load(Ordering::Relaxed),
+                p.reading
+                    .lock()
+                    .map(|r| r.clone())
+                    .unwrap_or_else(|_| current.to_path_buf()),
+            ),
+            None => (0, current.to_path_buf()),
+        };
+        (self.sink)(Event::Progress {
+            dirs,
+            entries,
+            scanned,
+            current,
+        });
+    }
+
+    /// 隔一小段时间交一次批、报一次进度。
+    fn tick(&mut self, dirs: u64, entries: u64, current: &Path) {
+        self.pump();
+        if self.last_flush.elapsed() >= BATCH_EVERY {
+            self.flush();
+            self.progress(dirs, entries, current);
+        }
+    }
+
+    /// 候选投完了：等工作线程把排着的读完（照样边收边报进度、照看取消），最后交出剩下的。
+    /// 返回是否被取消。
+    fn finish(&mut self, dirs: u64, entries: u64, current: &Path) -> bool {
+        if let Some(p) = &mut self.pipe {
+            p.jobs = None; // 关掉投递端：工作线程读完排着的就退出
+        }
+        loop {
+            self.pump();
+            let Some(p) = &self.pipe else { break };
+            match p.results.recv_timeout(Duration::from_millis(50)) {
+                Ok(h) => self.accept(h),
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            if self.last_flush.elapsed() >= BATCH_EVERY {
+                self.flush();
+                self.progress(dirs, entries, current);
+            }
+        }
+        if let Some(p) = &mut self.pipe {
+            for w in p.workers.drain(..) {
+                let _ = w.join();
+            }
+        }
+        self.flush();
+        self.progress(dirs, entries, current);
+        self.cancelled()
+    }
 }
 
 /// 单独核对一个路径（「仅搜标记项」里标记的文件）：不往下走，只看它本身合不合条件。
@@ -598,6 +864,7 @@ fn check_one(path: &Path, q: &Query, m: &Matcher, excludes: &[Vec<char>]) -> Opt
         is_dir,
         size,
         modified,
+        found: None,
     })
 }
 
@@ -606,29 +873,23 @@ fn walk(
     files: &[PathBuf],
     q: &Query,
     m: &Matcher,
+    content: Option<Arc<ContentMatcher>>,
     cancel: &AtomicBool,
     sink: &mut dyn FnMut(Event),
 ) {
     let excludes = compile_excludes(q);
     let meta_needed = needs_meta(q);
-    let mut batch: Vec<Hit> = files
-        .iter()
-        .filter_map(|f| check_one(f, q, m, &excludes))
-        .take(q.max_hits)
-        .collect();
-    let mut last_flush = Instant::now();
-    let (mut dirs, mut entries, mut hits) = (0u64, 0u64, batch.len());
-    let mut truncated = hits >= q.max_hits;
-    let mut cancelled = false;
+    let mut col = Collector::new(q.max_hits, content, cancel, sink);
+    for f in files {
+        if let Some(h) = check_one(f, q, m, &excludes) {
+            col.offer(h);
+        }
+    }
+    let (mut dirs, mut entries) = (0u64, 0u64);
     // 广度优先：浅层的结果先出来，用户多半要找的就在附近。几个范围目录一起排进队列
-    let mut queue: VecDeque<(PathBuf, u32)> = if truncated {
-        VecDeque::new()
-    } else {
-        roots.iter().map(|r| (r.clone(), 0)).collect()
-    };
+    let mut queue: VecDeque<(PathBuf, u32)> = roots.iter().map(|r| (r.clone(), 0)).collect();
     'outer: while let Some((dir, depth)) = queue.pop_front() {
-        if cancel.load(Ordering::Relaxed) {
-            cancelled = true;
+        if col.truncated || col.cancelled() {
             break;
         }
         dirs += 1;
@@ -637,8 +898,7 @@ fn walk(
         };
         for e in rd.flatten() {
             entries += 1;
-            if entries % 256 == 0 && cancel.load(Ordering::Relaxed) {
-                cancelled = true;
+            if entries % 256 == 0 && col.cancelled() {
                 break 'outer;
             }
             let Ok(ft) = e.file_type() else { continue };
@@ -676,42 +936,21 @@ fn walk(
             if !attrs_match(q, is_dir, size, modified, bits) {
                 continue;
             }
-            batch.push(Hit {
+            col.offer(Hit {
                 path: e.path(),
                 is_dir,
                 size,
                 modified,
+                found: None,
             });
-            hits += 1;
-            if hits >= q.max_hits {
-                truncated = true;
+            if col.truncated {
                 break 'outer;
             }
-            if batch.len() >= BATCH_MAX {
-                sink(Event::Hits(std::mem::take(&mut batch)));
-                last_flush = Instant::now();
-            }
         }
-        if last_flush.elapsed() >= BATCH_EVERY {
-            if !batch.is_empty() {
-                sink(Event::Hits(std::mem::take(&mut batch)));
-            }
-            sink(Event::Progress {
-                dirs,
-                entries,
-                current: dir.clone(),
-            });
-            last_flush = Instant::now();
-        }
+        col.tick(dirs, entries, &dir);
     }
-    if !batch.is_empty() {
-        sink(Event::Hits(batch));
-    }
-    sink(Event::Progress {
-        dirs,
-        entries,
-        current: roots.first().cloned().unwrap_or_default(),
-    });
+    let cancelled = col.finish(dirs, entries, roots.first().map_or(Path::new(""), |r| r));
+    let truncated = col.truncated;
     sink(Event::Done {
         source: Source::Walk,
         truncated,
@@ -733,13 +972,15 @@ fn everything_search(
         return None;
     }
     let search = everything_query(scope, q);
-    // 名字以外的条件在这边筛，会筛掉一部分：多要一些，免得筛完不够数却报"完整"
-    let want =
-        if needs_meta(q) || !q.excludes.is_empty() || m.has_excludes() || q.max_depth.is_some() {
-            (q.max_hits.saturating_mul(4)).min(50_000)
-        } else {
-            q.max_hits
-        } as u32;
+    // 名字以外的条件在这边筛，会筛掉一部分：多要一些，免得筛完不够数却报"完整"。
+    // 带查找文本时绝大多数候选会被内容筛掉，要得更多
+    let want = if q.content.is_some() {
+        CONTENT_CANDIDATES
+    } else if needs_meta(q) || !q.excludes.is_empty() || m.has_excludes() || q.max_depth.is_some() {
+        (q.max_hits.saturating_mul(4)).min(50_000) as u32
+    } else {
+        q.max_hits as u32
+    };
     let raw = crate::everything::search_raw(&search, want, EVERYTHING_TIMEOUT)?;
     let full = raw.len() >= want as usize;
     let excludes = compile_excludes(q);
@@ -795,6 +1036,7 @@ fn everything_search(
             is_dir: h.is_dir,
             size: h.size,
             modified,
+            found: None,
         });
     }
     Some((out, full))
@@ -1019,6 +1261,131 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    fn text_tree(name: &str) -> PathBuf {
+        let d = tmp(name);
+        std::fs::write(d.join("a.txt"), "hello\nTODO: fix\n").unwrap();
+        std::fs::write(d.join("sub/b.md"), "nothing here").unwrap();
+        std::fs::write(d.join("sub/deep/c.log"), "line1\nline2 todo later\n").unwrap();
+        d
+    }
+
+    fn content(text: &str) -> Query {
+        Query {
+            content: Some(ContentQuery {
+                text: text.into(),
+                ..Default::default()
+            }),
+            ..q("")
+        }
+    }
+
+    /// 跑一次，收 (文件名, 行号) 与是否到了上限。
+    fn found(root: &Path, q: &Query) -> (Vec<(String, u32)>, bool) {
+        let mut got = Vec::new();
+        let mut done = None;
+        run(
+            &Scope::dirs(vec![root.to_path_buf()]),
+            q,
+            Source::Walk,
+            &AtomicBool::new(false),
+            &mut |ev| match ev {
+                Event::Hits(h) => got.extend(h.into_iter().map(|h| {
+                    (
+                        h.path.file_name().unwrap().to_string_lossy().into_owned(),
+                        h.found.map_or(0, |f| f.line),
+                    )
+                })),
+                Event::Done { truncated, .. } => done = Some(truncated),
+                Event::Progress { .. } => {}
+            },
+        );
+        got.sort();
+        (got, done.expect("必须以 Done 收尾"))
+    }
+
+    #[test]
+    fn 查找文本_遍历_行号_只列文件() {
+        let d = text_tree("grep");
+        let (got, truncated) = found(&d, &content("todo"));
+        assert_eq!(got, vec![("a.txt".into(), 2), ("c.log".into(), 2)]);
+        assert!(!truncated);
+        // 名字条件与内容条件同时生效
+        assert_eq!(
+            found(
+                &d,
+                &Query {
+                    pattern: "*.log".into(),
+                    ..content("todo")
+                }
+            )
+            .0,
+            vec![("c.log".into(), 2)]
+        );
+        // 不包含：目录不列，空文件也算"不包含"
+        let inv = Query {
+            content: Some(ContentQuery {
+                text: "todo".into(),
+                invert: true,
+                ..Default::default()
+            }),
+            ..q("")
+        };
+        let names: Vec<String> = found(&d, &inv).0.into_iter().map(|x| x.0).collect();
+        assert!(
+            names.contains(&"b.md".to_string()) && names.contains(&"Report-2026.txt".to_string())
+        );
+        assert!(!names.iter().any(|n| n == "sub" || n == "a.txt"));
+        // 上限
+        let capped = Query {
+            max_hits: 1,
+            ..content("todo")
+        };
+        let (got, truncated) = found(&d, &capped);
+        assert_eq!(got.len(), 1);
+        assert!(truncated);
+        // 正则写错在开头就报
+        let mut err = None;
+        run(
+            &Scope::dirs(vec![d.clone()]),
+            &Query {
+                content: Some(ContentQuery {
+                    text: "(".into(),
+                    regex: true,
+                    ..Default::default()
+                }),
+                ..q("")
+            },
+            Source::Walk,
+            &AtomicBool::new(false),
+            &mut |ev| {
+                if let Event::Done { error, .. } = ev {
+                    err = error;
+                }
+            },
+        );
+        assert!(err.is_some_and(|e| e.contains("正则")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn 查找文本_取消立即收尾() {
+        let d = text_tree("grep-cancel");
+        let mut cancelled = false;
+        run(
+            &Scope::dirs(vec![d.clone()]),
+            &content("todo"),
+            Source::Walk,
+            &AtomicBool::new(true),
+            &mut |ev| {
+                if let Event::Done { cancelled: c, .. } = ev {
+                    cancelled = c;
+                }
+            },
+        );
+        assert!(cancelled);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn 掩码拆分() {
         let m = Masks::parse(r#"*.rs "my file";main | target\ *.bak"#);
@@ -1203,6 +1570,33 @@ mod tests {
         assert_eq!(got, vec!["Report-2026.txt", "report-old.md"]);
         let (got, _) = run_ev(&q(r"*.md *.js | node_modules\"));
         assert_eq!(got, vec!["report-old.md"], "取或 + 排除目录");
+
+        // 全盘 + 查找文本：先问 Everything 要候选，再读内容
+        let unique = format!("windfm-grep-unique-{}.txt", std::process::id());
+        std::fs::write(d.join(&unique), "x\nthe needle is here\n").unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        let mut got = Vec::new();
+        let mut src = None;
+        run(
+            &Scope::All,
+            &Query {
+                pattern: unique.clone(),
+                content: Some(ContentQuery {
+                    text: "NEEDLE".into(),
+                    ..Default::default()
+                }),
+                ..q("")
+            },
+            Source::Everything,
+            &AtomicBool::new(false),
+            &mut |ev| match ev {
+                Event::Hits(h) => got.extend(h.into_iter().map(|h| h.found.map(|f| f.line))),
+                Event::Done { source, .. } => src = Some(source),
+                _ => {}
+            },
+        );
+        assert_eq!(src, Some(Source::Everything));
+        assert_eq!(got, vec![Some(2)]);
         let _ = std::fs::remove_dir_all(&d);
     }
 

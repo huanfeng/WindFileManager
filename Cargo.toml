@@ -43,6 +43,9 @@ sevenz-rust2 = { version = "0.22", default-features = false, features = ["bzip2"
 unrar = "0.5"
 # 搜索窗的正则匹配。
 regex = "1"
+# 按内容查找：解 ANSI（GBK 等系统代码页）与 UTF-16 文本、按字节找十六进制串。
+encoding_rs = "0.8"
+memchr = "2"
 
 [profile.dev]
 # 文件面板逐行自绘，debug 构建也要能流畅滚动（参照 wind-setting）。

@@ -28,6 +28,7 @@ use windui::style::Style;
 use windui::text::{TextEngine, TextStyle};
 
 use windfm_core::format::human_size;
+use windfm_size::content::{ContentQuery, TextEncoding};
 use windfm_size::search::{AttrFilter, Event, Hit, KindFilter, MatchMode, Query, Scope, Source};
 
 use crate::app::{AppCtx, UiMsg};
@@ -49,6 +50,23 @@ const TIME_UNITS: [(&str, u64); 6] = [
     ("月", 30 * 86400),
     ("年", 365 * 86400),
 ];
+/// 查找文本的选项（与 [`SearchState::grep_opts`] 的下标一致）。
+const GREP_OPTS: [&str; 6] = [
+    "区分大小写",
+    "全字匹配",
+    "正则",
+    "十六进制",
+    "不包含此文本",
+    "Office 文档",
+];
+const G_CASE: usize = 0;
+const G_WORD: usize = 1;
+const G_REGEX: usize = 2;
+const G_HEX: usize = 3;
+const G_INVERT: usize = 4;
+const G_OFFICE: usize = 5;
+/// 查找文本按什么编码解（下标即 [`SearchState::grep_enc`]）。
+const GREP_ENCODINGS: [&str; 4] = ["自动识别", "UTF-8", "UTF-16", "ANSI"];
 /// 属性筛选的三态：下标 0 不限 / 1 是 / 2 否。
 const TRI: [&str; 3] = ["不限", "是", "否"];
 const DEFAULT_EXCLUDES: &str = ".git, node_modules, $RECYCLE.BIN, System Volume Information";
@@ -80,6 +98,11 @@ pub struct SearchState {
     pub date_to: Signal<String>,
     /// 属性筛选：只读、隐藏、系统、存档，各是 [`TRI`] 的下标。
     pub attrs: [Signal<usize>; 4],
+    /// 查找文本（按文件内容找）：开关、文本、各选项（[`GREP_OPTS`]）、编码（[`GREP_ENCODINGS`]）。
+    pub grep_on: Signal<bool>,
+    pub grep_text: Signal<String>,
+    pub grep_opts: [Signal<bool>; 6],
+    pub grep_enc: Signal<usize>,
     pub excludes: Signal<String>,
     /// 最大深度；0 = 不限。
     pub depth: Signal<f64>,
@@ -95,7 +118,8 @@ pub struct SearchState {
     gen: Cell<u64>,
     cancel: RefCell<Option<Arc<AtomicBool>>>,
     started: Cell<Option<Instant>>,
-    progress: Cell<(u64, u64)>,
+    /// (目录数, 条目数, 读过内容的文件数)。
+    progress: Cell<(u64, u64, u64)>,
     /// 本次搜索的全部命中，按发现顺序。预留给「送到面板」。
     pub hits: RefCell<Vec<Hit>>,
     /// 上次开始搜索时的条件（[`SearchState::form_key`]）：Enter 时条件没变就改为定位。
@@ -127,6 +151,18 @@ impl SearchState {
             date_from: signal(String::new()),
             date_to: signal(String::new()),
             attrs: [signal(0), signal(0), signal(0), signal(0)],
+            grep_on: signal(false),
+            grep_text: signal(String::new()),
+            // Office 文档默认也找：在 docx 里找字是最常见的用法之一
+            grep_opts: [
+                signal(false),
+                signal(false),
+                signal(false),
+                signal(false),
+                signal(false),
+                signal(true),
+            ],
+            grep_enc: signal(0),
             excludes: signal(DEFAULT_EXCLUDES.to_string()),
             depth: signal(0.0),
             show_opts: signal(false),
@@ -138,7 +174,7 @@ impl SearchState {
             gen: Cell::new(0),
             cancel: RefCell::new(None),
             started: Cell::new(None),
-            progress: Cell::new((0, 0)),
+            progress: Cell::new((0, 0, 0)),
             hits: RefCell::new(Vec::new()),
             last_key: RefCell::new(String::new()),
             history: RefCell::new(Vec::new()),
@@ -191,6 +227,13 @@ impl SearchState {
             self.date_from.get(),
             self.date_to.get(),
             format!("{:?}", self.attrs.map(|a| a.get())),
+            format!(
+                "{}/{}/{:?}/{}",
+                self.grep_on.get(),
+                self.grep_text.get(),
+                self.grep_opts.map(|o| o.get()),
+                self.grep_enc.get()
+            ),
             self.excludes.get(),
             self.depth.get().to_string(),
             scope,
@@ -373,6 +416,33 @@ fn attr_filter(st: &SearchState) -> AttrFilter {
     }
 }
 
+/// 查找文本的条件；没勾「查找文本」时为 `None`。
+fn content_query(st: &SearchState) -> Result<Option<ContentQuery>, String> {
+    if !st.grep_on.get() {
+        return Ok(None);
+    }
+    let text = st.grep_text.get();
+    if text.is_empty() {
+        return Err("勾了「查找文本」，但要找的文字是空的".into());
+    }
+    let opt = |i: usize| st.grep_opts[i].get();
+    Ok(Some(ContentQuery {
+        text,
+        case_sensitive: opt(G_CASE),
+        whole_word: opt(G_WORD),
+        regex: opt(G_REGEX),
+        hex: opt(G_HEX),
+        invert: opt(G_INVERT),
+        encoding: match st.grep_enc.get() {
+            1 => TextEncoding::Utf8,
+            2 => TextEncoding::Utf16,
+            3 => TextEncoding::Ansi,
+            _ => TextEncoding::Auto,
+        },
+        office: opt(G_OFFICE),
+    }))
+}
+
 /// 由表单拼出查询条件。
 fn build_query(st: &SearchState) -> Result<Query, String> {
     let size_min = parse_size(&st.size_min.get())?;
@@ -412,6 +482,7 @@ fn build_query(st: &SearchState) -> Result<Query, String> {
             .collect(),
         max_depth: (depth > 0).then_some(depth),
         max_hits: MAX_HITS,
+        content: content_query(st)?,
     })
 }
 
@@ -537,9 +608,10 @@ pub fn start(app: &Rc<AppCtx>) {
         && q.modified_after.is_none()
         && q.modified_before.is_none()
         && q.attrs == AttrFilter::default()
+        && q.content.is_none()
     {
         st.status
-            .set("输入文件名的一部分；也可以只按大小、修改时间或属性找".into());
+            .set("输入文件名的一部分；也可以只按大小、修改时间、属性或文件内容找".into());
         return;
     }
     let here = app.pane(app.active_pane()).borrow().path.clone();
@@ -558,7 +630,7 @@ pub fn start(app: &Rc<AppCtx>) {
     let cancel = Arc::new(AtomicBool::new(false));
     *st.cancel.borrow_mut() = Some(cancel.clone());
     st.started.set(Some(Instant::now()));
-    st.progress.set((0, 0));
+    st.progress.set((0, 0, 0));
     st.hits.borrow_mut().clear();
     st.rows.set(Vec::new());
     st.sel.set(0);
@@ -612,9 +684,10 @@ pub fn on_event(app: &AppCtx, gen: u64, ev: Event) {
         Event::Progress {
             dirs,
             entries,
+            scanned,
             current,
         } => {
-            st.progress.set((dirs, entries));
+            st.progress.set((dirs, entries, scanned));
             if st.running.get() {
                 st.current.set(current.display().to_string());
                 st.status.set(running_text(st, elapsed));
@@ -637,9 +710,15 @@ pub fn on_event(app: &AppCtx, gen: u64, ev: Event) {
             let src = match source {
                 Source::Everything => "Everything".to_string(),
                 Source::Walk => {
-                    let (dirs, _) = st.progress.get();
+                    let (dirs, _, _) = st.progress.get();
                     format!("遍历 {dirs} 个目录")
                 }
+            };
+            let (_, _, scanned) = st.progress.get();
+            let src = if scanned > 0 {
+                format!("{src}、读 {scanned} 个文件")
+            } else {
+                src
             };
             let mut s = format!("{n} 项 · {src} · 用时 {}", fmt_elapsed(elapsed));
             if cancelled {
@@ -654,12 +733,22 @@ pub fn on_event(app: &AppCtx, gen: u64, ev: Event) {
 
 fn running_text(st: &SearchState, elapsed: Duration) -> String {
     let n = st.rows.with(|v| v.len());
-    let (dirs, entries) = st.progress.get();
-    if dirs == 0 {
-        format!("正在搜索… 命中 {n} · {}", fmt_elapsed(elapsed))
+    let (dirs, entries, scanned) = st.progress.get();
+    let read = if scanned > 0 {
+        format!("、读 {scanned} 个文件")
+    } else {
+        String::new()
+    };
+    if dirs == 0 && entries == 0 {
+        format!("正在搜索… 命中 {n}{read} · {}", fmt_elapsed(elapsed))
+    } else if dirs == 0 {
+        format!(
+            "正在搜索… 候选 {entries} 个{read} · 命中 {n} · {}",
+            fmt_elapsed(elapsed)
+        )
     } else {
         format!(
-            "正在搜索… 已看 {dirs} 个目录、{entries} 项 · 命中 {n} · {}",
+            "正在搜索… 已看 {dirs} 个目录、{entries} 项{read} · 命中 {n} · {}",
             fmt_elapsed(elapsed)
         )
     }
@@ -1026,6 +1115,13 @@ fn content(app: Rc<AppCtx>) -> Element {
         .child(result_header(app.clone()))
         .child(list);
 
+    let grep_on = st.grep_on;
+    let match_line = Element::leaf()
+        .widget(MatchLine { app: app.clone() })
+        .width_match()
+        .height(20)
+        .visible_when(move || grep_on.get());
+
     let rows = st.rows;
     let app_feed = app.clone();
     let status = Element::row()
@@ -1065,9 +1161,110 @@ fn content(app: Rc<AppCtx>) -> Element {
         .child(top)
         .child(location_row)
         .child(scope_row)
+        .child(grep_row(st))
+        .child(grep_options(st).visible_when(move || grep_on.get()))
         .child(options(st).visible_when(move || show_opts.get()))
         .child(results)
+        .child(match_line)
         .child(status)
+}
+
+/// 「查找文本」一行：开关、要找的文字、编码。
+fn grep_row(st: &SearchState) -> Element {
+    let on = st.grep_on;
+    let hex = st.grep_opts[G_HEX];
+    Element::row()
+        .width_match()
+        .spacing(8)
+        .cross(Align::Center)
+        .child(Element::checkbox("查找文本", on))
+        .child(
+            Element::text_input(
+                st.grep_text,
+                "要在文件内容里找的文字（十六进制写成 4D 5A 90）",
+            )
+            .weight(1.0)
+            .height(28)
+            .enabled_when(move || on.get()),
+        )
+        .child(
+            Element::label("编码")
+                .font_size(12.0)
+                .fg_role(Role::TextMuted),
+        )
+        .child(
+            Element::dropdown(GREP_ENCODINGS.to_vec(), st.grep_enc)
+                .width(104)
+                .enabled_when(move || on.get() && !hex.get()),
+        )
+}
+
+/// 查找文本的选项。十六进制按字节找：大小写、全字、正则、编码对它都没有意义。
+fn grep_options(st: &SearchState) -> Element {
+    let hex = st.grep_opts[G_HEX];
+    let mut row = Element::row()
+        .width_match()
+        .spacing(14)
+        .cross(Align::Center)
+        .padding_xy(24, 0);
+    for (i, label) in GREP_OPTS.iter().enumerate() {
+        let cb = Element::checkbox(*label, st.grep_opts[i]);
+        row = row.child(match i {
+            G_CASE | G_WORD | G_REGEX => cb.enabled_when(move || !hex.get()),
+            G_OFFICE => cb
+                .tooltip("docx / xlsx / pptx / odt 等：解开包在正文里找")
+                .enabled_when(move || !hex.get()),
+            _ => cb,
+        });
+    }
+    row
+}
+
+/// 结果列表下面一行：光标所在那一项的命中处（第几行、那一行的内容）。
+struct MatchLine {
+    app: Rc<AppCtx>,
+}
+
+impl Widget for MatchLine {
+    fn measure(&self, avail: Size, _s: &Style, _t: &mut dyn TextEngine) -> Size {
+        Size::new(avail.w, 20)
+    }
+
+    fn paint(
+        &self,
+        bounds: Rect,
+        _content: Rect,
+        _focused: bool,
+        _enabled: bool,
+        canvas: &mut dyn Canvas,
+        _style: &Style,
+    ) {
+        let th = windui::theme::current();
+        let st = &self.app.search;
+        let text = st.rows.with(|v| {
+            v.get(st.sel.get())
+                .and_then(|r| r.hit.found.as_ref())
+                .map(|f| match (f.line, f.text.is_empty()) {
+                    (_, true) => "（不包含要找的文字）".to_string(),
+                    (0, false) => f.text.clone(),
+                    (n, false) => format!("第 {n} 行：{}", f.text),
+                })
+                .unwrap_or_default()
+        });
+        crate::panel::draw_cell_text_styled(
+            canvas,
+            Rect::new(
+                bounds.x - crate::panel::CELL_PAD,
+                bounds.y,
+                bounds.w,
+                bounds.h,
+            ),
+            &text,
+            th.palette.text_muted,
+            TextAlign::Start,
+            &TextStyle::new(12.5),
+        );
+    }
 }
 
 /// 位置框右边的三个按钮：`>>` 选目录（可多选，追加）、驱动器（追加盘符）、当前目录（复位）。
@@ -1897,6 +2094,21 @@ mod tests {
     }
 
     #[test]
+    fn 查找文本表单() {
+        let st = SearchState::new();
+        assert!(build_query(&st).unwrap().content.is_none(), "没勾就没有");
+        st.grep_on.set(true);
+        assert!(build_query(&st).is_err(), "勾了但没写字");
+        st.grep_text.set("TODO".into());
+        st.grep_opts[G_WORD].set(true);
+        st.grep_enc.set(3);
+        let c = build_query(&st).unwrap().content.unwrap();
+        assert_eq!(c.text, "TODO");
+        assert!(c.whole_word && c.office && !c.hex);
+        assert_eq!(c.encoding, TextEncoding::Ansi);
+    }
+
+    #[test]
     fn 时间条件() {
         let st = SearchState::new();
         st.time_mode.set(1);
@@ -1974,6 +2186,7 @@ mod tests {
                 is_dir: false,
                 size: 0,
                 modified: None,
+                found: None,
             }]),
         );
         assert!(
@@ -1988,6 +2201,7 @@ mod tests {
                 is_dir: false,
                 size: 0,
                 modified: None,
+                found: None,
             }]),
         );
         assert_eq!(app.search.rows.with(|v| v.len()), 1);
@@ -2004,6 +2218,7 @@ mod tests {
                         is_dir: false,
                         size: *size,
                         modified: None,
+                        found: None,
                     },
                     "%Y-%m-%d",
                 )
@@ -2072,6 +2287,7 @@ mod tests {
                     is_dir: p.is_dir(),
                     size: 0,
                     modified: None,
+                    found: None,
                 },
                 "%Y-%m-%d",
             )
