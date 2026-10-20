@@ -32,8 +32,8 @@ pub fn render_pdf(_bytes: &[u8], _max_pages: u32, _width: u32) -> Result<PdfPage
 
 #[cfg(windows)]
 fn render(bytes: &[u8], max_pages: u32, width: u32) -> windows::core::Result<PdfPages> {
-    use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
-    use windows::Storage::Streams::{DataReader, DataWriter, InMemoryRandomAccessStream};
+    use windows::Data::Pdf::PdfDocument;
+    use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
 
     // 字节 → 内存流
     let input = InMemoryRandomAccessStream::new()?;
@@ -50,27 +50,63 @@ fn render(bytes: &[u8], max_pages: u32, width: u32) -> windows::core::Result<Pdf
     let mut pages = Vec::new();
     for i in 0..total.min(max_pages) {
         let page = doc.GetPage(i)?;
-        let out = InMemoryRandomAccessStream::new()?;
-        let opts = PdfPageRenderOptions::new()?;
         // 又长又窄的页（收据、长图转的 PDF）按宽度渲染会出一张几万像素高的图，
         // 解码后上百 MB；按高度封顶，宽度随比例缩
         let sz = page.Size()?;
         let tall = sz.Width > 0.0 && sz.Height / sz.Width * width as f32 > MAX_PAGE_HEIGHT as f32;
-        if tall {
-            opts.SetDestinationHeight(MAX_PAGE_HEIGHT)?;
+        let mut buf = if tall {
+            render_page(&page, None, Some(MAX_PAGE_HEIGHT))?
         } else {
-            opts.SetDestinationWidth(width)?;
+            render_page(&page, Some(width), None)?
+        };
+        // 目标尺寸按 DIP 算，渲染器还会乘上系统缩放（150% 下 4000 出来是 6000）：
+        // 按实际出来的像素再缩一次
+        if tall {
+            let h = png_height(&buf);
+            if h > MAX_PAGE_HEIGHT {
+                let fit = (MAX_PAGE_HEIGHT as u64 * MAX_PAGE_HEIGHT as u64 / h as u64) as u32;
+                buf = render_page(&page, None, Some(fit.max(1)))?;
+            }
         }
-        // 默认就是白底 PNG：透明底的 PDF 放在深色主题里会看不清字
-        page.RenderWithOptionsToStreamAsync(&out, &opts)?.join()?;
-        let size = out.Size()? as u32;
-        let reader = DataReader::CreateDataReader(&out.GetInputStreamAt(0)?)?;
-        reader.LoadAsync(size)?.join()?;
-        let mut buf = vec![0u8; size as usize];
-        reader.ReadBytes(&mut buf)?;
         pages.push(buf);
     }
     Ok(PdfPages { total, pages })
+}
+
+/// 渲染一页成 PNG。宽、高给一个，另一个按比例。默认就是白底：透明底的 PDF 放在深色
+/// 主题里会看不清字。
+#[cfg(windows)]
+fn render_page(
+    page: &windows::Data::Pdf::PdfPage,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> windows::core::Result<Vec<u8>> {
+    use windows::Data::Pdf::PdfPageRenderOptions;
+    use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
+
+    let out = InMemoryRandomAccessStream::new()?;
+    let opts = PdfPageRenderOptions::new()?;
+    if let Some(w) = width {
+        opts.SetDestinationWidth(w)?;
+    }
+    if let Some(h) = height {
+        opts.SetDestinationHeight(h)?;
+    }
+    page.RenderWithOptionsToStreamAsync(&out, &opts)?.join()?;
+    let size = out.Size()? as u32;
+    let reader = DataReader::CreateDataReader(&out.GetInputStreamAt(0)?)?;
+    reader.LoadAsync(size)?.join()?;
+    let mut buf = vec![0u8; size as usize];
+    reader.ReadBytes(&mut buf)?;
+    Ok(buf)
+}
+
+/// PNG 头（IHDR）里的高度。读不出来当 0。
+#[cfg(windows)]
+fn png_height(png: &[u8]) -> u32 {
+    png.get(20..24)
+        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+        .unwrap_or(0)
 }
 
 #[cfg(all(test, windows))]
@@ -105,7 +141,9 @@ mod tests {
             out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
         }
         let xref = out.len();
-        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes(),
+        );
         for off in offsets {
             out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
         }
@@ -139,8 +177,9 @@ mod tests {
             .replace("0 0 200 100", "0 0 10 9000");
         let r = render_pdf(pdf.as_bytes(), 1, 400).expect("渲染");
         let png = &r.pages[0];
+        let w = u32::from_be_bytes(png[16..20].try_into().unwrap());
         let h = u32::from_be_bytes(png[20..24].try_into().unwrap());
-        assert!(h <= MAX_PAGE_HEIGHT, "高 {h} 应当封顶");
+        assert!(h <= MAX_PAGE_HEIGHT, "宽 {w} 高 {h} 应当封顶");
     }
 
     #[test]
