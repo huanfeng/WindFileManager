@@ -1809,10 +1809,10 @@ impl Widget for TabStrip {
                 chip_bg(canvas, tall, pal.surface, 6.0);
                 if dragging {
                     canvas.stroke_round_rect(
-                        tall.x as f32 + 0.5,
-                        tall.y as f32 + 0.5,
-                        tall.w as f32 - 1.0,
-                        tall.h as f32 - 1.0,
+                        tall.x as f32,
+                        tall.y as f32,
+                        tall.w as f32,
+                        tall.h as f32,
                         6.0,
                         1.0,
                         &Paint::fill(pal.accent),

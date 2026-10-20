@@ -446,10 +446,10 @@ impl windui::core::Widget for Breadcrumb {
             &Paint::fill(fill),
         );
         canvas.stroke_round_rect(
-            bounds.x as f32 + 0.5,
-            bounds.y as f32 + 0.5,
-            bounds.w as f32 - 1.0,
-            bounds.h as f32 - 1.0,
+            bounds.x as f32,
+            bounds.y as f32,
+            bounds.w as f32,
+            bounds.h as f32,
             th.metrics.corner_md,
             1.0,
             &Paint::fill(pal.border),

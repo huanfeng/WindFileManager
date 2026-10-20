@@ -1090,10 +1090,10 @@ impl Body {
             let g = Grid::new(ps.view, ps.entries.len(), bounds.w);
             let cell = g.cell(r).unwrap_or(Rect::new(0, 0, 0, 0));
             canvas.stroke_round_rect(
-                (bounds.x + cell.x) as f32 + 1.5,
-                (bounds.y + cell.y) as f32 + 0.5,
-                cell.w as f32 - 3.0,
-                cell.h as f32 - 1.0,
+                (bounds.x + cell.x) as f32 + 1.0,
+                (bounds.y + cell.y) as f32,
+                cell.w as f32 - 2.0,
+                cell.h as f32,
                 3.0,
                 2.0,
                 &accent,
@@ -1385,10 +1385,10 @@ impl Body {
             &Paint::fill(pal.accent.scale_alpha(0.12)),
         );
         canvas.stroke_round_rect(
-            x as f32 + 0.5,
-            y as f32 + 0.5,
-            w as f32 - 1.0,
-            h as f32 - 1.0,
+            x as f32,
+            y as f32,
+            w as f32,
+            h as f32,
             2.0,
             1.0,
             &Paint::fill(pal.accent.scale_alpha(0.8)),
@@ -2088,10 +2088,10 @@ impl Widget for Body {
             }
             if is_cursor && focused {
                 canvas.stroke_round_rect(
-                    hi.x as f32 + 0.5,
-                    hi.y as f32 + 0.5,
-                    hi.w as f32 - 1.0,
-                    hi.h as f32 - 1.0,
+                    hi.x as f32,
+                    hi.y as f32,
+                    hi.w as f32,
+                    hi.h as f32,
                     4.0,
                     1.0,
                     // 光标框收淡：设计稿的选中行没有描边，但 TC 的光标与标记是两回事，
