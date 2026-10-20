@@ -2799,6 +2799,7 @@ dependencies = [
  "serde",
  "windfm-audio",
  "windfm-core",
+ "windfm-elevate",
  "windfm-md",
  "windfm-ops",
  "windfm-preview",
@@ -2828,6 +2829,16 @@ dependencies = [
  "pinyin",
  "serde",
  "toml",
+]
+
+[[package]]
+name = "windfm-elevate"
+version = "0.1.0"
+dependencies = [
+ "trash",
+ "windfm-ops",
+ "windfm-vfs",
+ "windows",
 ]
 
 [[package]]

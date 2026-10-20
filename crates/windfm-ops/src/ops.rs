@@ -54,6 +54,18 @@ pub enum Decision {
 /// 冲突回信：`(决定, 是否对之后全部冲突生效)`。
 pub type ConflictReply = mpsc::Sender<(Decision, bool)>;
 
+/// 权限不够时的决定。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdminDecision {
+    /// 以管理员身份重做这一步。
+    Continue,
+    Skip,
+    Cancel,
+}
+
+/// 提权询问回信：`(决定, 是否对本任务之后被拒的项都生效)`。
+pub type AdminReply = mpsc::Sender<(AdminDecision, bool)>;
+
 #[derive(Debug)]
 pub enum JobEvent {
     /// 任务开始执行、正在展开源目录树。大目录扫描要几秒，这段时间 UI 也得有指示。
@@ -93,6 +105,16 @@ pub enum JobEvent {
         target_size: u64,
         reply: ConflictReply,
     },
+    /// 普通权限被拒（系统目录等）：问要不要以管理员身份继续。语义同 `Conflict`，
+    /// 工作线程阻塞等回信。
+    NeedAdmin {
+        id: JobId,
+        path: PathBuf,
+        /// 被拒的是哪种动作（"删除" / "写入" / "创建文件夹"），弹窗文案用。
+        verb: &'static str,
+        is_dir: bool,
+        reply: AdminReply,
+    },
     Error {
         id: JobId,
         path: PathBuf,
@@ -127,6 +149,10 @@ pub(crate) struct Run<'a> {
     pub errors: usize,
     /// "对全部应用"记下的决定。
     pub sticky: Option<Decision>,
+    /// 提权通道；`None` 表示没有（已是管理员、非 Windows），被拒就照常报错。
+    pub admin: Option<&'a dyn crate::AdminFs>,
+    /// "为所有当前项执行此操作"之后的提权决定。
+    pub admin_sticky: Option<AdminDecision>,
     last_progress: Instant,
     /// 速度采样的上一个点：(时刻, 当时的 bytes_done)。
     last_sample: (Instant, u64),
@@ -162,6 +188,8 @@ impl<'a> Run<'a> {
             total_bytes: 0,
             errors: 0,
             sticky: None,
+            admin: None,
+            admin_sticky: None,
             last_progress: Instant::now() - PROGRESS_EVERY,
             last_sample: (Instant::now(), 0),
             speed: 0.0,
@@ -274,6 +302,91 @@ impl<'a> Run<'a> {
         }
     }
 
+    /// 普通权限被拒时问用户怎么办。不是权限问题、没有提权通道时返回 `Report`，
+    /// 调用方照常报原错误。选了继续会先把辅助进程拉起来（UAC），拉不起来同样 `Report`
+    /// 那个启动错误，并撤掉"全部继续"，免得之后每一项都再弹一次 UAC。
+    fn on_denied(
+        &mut self,
+        path: &Path,
+        verb: &'static str,
+        is_dir: bool,
+        e: &io::Error,
+    ) -> Denied<'a> {
+        let Some(admin) = self.admin else {
+            return Denied::Report(None);
+        };
+        if !crate::needs_admin(e, path) {
+            return Denied::Report(None);
+        }
+        let d = match self.admin_sticky {
+            Some(d) => d,
+            None => {
+                let (tx, rx) = mpsc::channel();
+                (self.report)(JobEvent::NeedAdmin {
+                    id: self.id,
+                    path: path.to_path_buf(),
+                    verb,
+                    is_dir,
+                    reply: tx,
+                });
+                match rx.recv() {
+                    Ok((d, all)) => {
+                        if all {
+                            self.admin_sticky = Some(d);
+                        }
+                        d
+                    }
+                    Err(_) => AdminDecision::Cancel,
+                }
+            }
+        };
+        // 等回信期间任务可能已在队列窗口里被取消：那就别再去弹 UAC
+        if self.cancelled() {
+            return Denied::Cancel;
+        }
+        match d {
+            AdminDecision::Continue => match admin.start() {
+                Ok(()) => Denied::Admin(admin),
+                Err(e) => {
+                    self.admin_sticky = None;
+                    Denied::Report(Some(e))
+                }
+            },
+            AdminDecision::Skip => Denied::Skip,
+            AdminDecision::Cancel => Denied::Cancel,
+        }
+    }
+
+    /// 普通权限做不了的一步：按用户的选择以管理员身份重做、跳过或取消。
+    /// 没做成的都已报过错。
+    fn retry_as_admin(
+        &mut self,
+        path: &Path,
+        verb: &'static str,
+        is_dir: bool,
+        e: io::Error,
+        op: impl FnOnce(&dyn crate::AdminFs) -> io::Result<()>,
+    ) -> Retried {
+        match self.on_denied(path, verb, is_dir, &e) {
+            Denied::Admin(a) => match op(a) {
+                Ok(()) => Retried::ByAdmin,
+                Err(e) => {
+                    self.error(path, &e);
+                    Retried::Failed
+                }
+            },
+            Denied::Skip => {
+                self.error(path, &skipped_error());
+                Retried::Failed
+            }
+            Denied::Cancel => Retried::Cancelled,
+            Denied::Report(started) => {
+                self.error(path, started.as_ref().unwrap_or(&e));
+                Retried::Failed
+            }
+        }
+    }
+
     /// 扫描所有源，累计总数。返回每个源展开后的列表。
     fn scan(&mut self, kind: JobKind, sources: &[PathBuf]) -> Vec<(PathBuf, Vec<WalkItem>)> {
         let mut out = Vec::new();
@@ -333,7 +446,19 @@ impl<'a> Run<'a> {
     ) -> io::Result<()> {
         let mut r = self.vfs.open_read(from)?;
         let size_hint = self.vfs.metadata(from).ok().map(|m| m.size);
-        let mut w = self.vfs.create_with(to, modified, size_hint)?;
+        // 目标目录受保护时写不进去：问一次，改由管理员身份的辅助进程来写。
+        // 之后清理半截文件、补修改时间也都得走它，普通权限同样碰不了这个文件。
+        let (mut w, admin) = match self.vfs.create_with(to, modified, size_hint) {
+            Ok(w) => (w, None),
+            Err(e) => match self.on_denied(to, "写入", false, &e) {
+                Denied::Admin(a) => (a.create(to)?, Some(a)),
+                Denied::Skip => return Err(skipped_error()),
+                Denied::Cancel => {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"))
+                }
+                Denied::Report(started) => return Err(started.unwrap_or(e)),
+            },
+        };
         let mut buf = vec![0u8; CHUNK];
         let result: io::Result<()> = (|| {
             loop {
@@ -353,11 +478,17 @@ impl<'a> Run<'a> {
         })();
         drop(w);
         if let Err(e) = result {
-            let _ = self.vfs.remove_file(to);
+            let _ = match admin {
+                Some(a) => a.remove_file(to),
+                None => self.vfs.remove_file(to),
+            };
             return Err(e);
         }
         if let Some(t) = modified {
-            let _ = self.vfs.set_modified(to, t);
+            let _ = match admin {
+                Some(a) => a.set_modified(to, t),
+                None => self.vfs.set_modified(to, t),
+            };
         }
         Ok(())
     }
@@ -366,6 +497,8 @@ impl<'a> Run<'a> {
     fn copy_tree(&mut self, src_root: &Path, items: &[WalkItem], dest_dir: &Path) -> bool {
         // `src_root` 的父目录 + item.rel = 源绝对路径
         let src_base = src_root.parent().map(Path::to_path_buf).unwrap_or_default();
+        // 由辅助进程建的目录：最后补修改时间也得交给它，普通权限设不了
+        let mut admin_dirs: Vec<PathBuf> = Vec::new();
         for item in items {
             let from = src_base.join(&item.rel);
             self.wait_while_paused(&from);
@@ -382,7 +515,12 @@ impl<'a> Run<'a> {
             if item.is_dir {
                 if !self.vfs.exists(&to) {
                     if let Err(e) = self.vfs.mkdir(&to) {
-                        self.error(&to, &e);
+                        match self.retry_as_admin(&to, "创建文件夹", true, e, |a| a.mkdir(&to))
+                        {
+                            Retried::Cancelled => return true,
+                            Retried::ByAdmin => admin_dirs.push(to.clone()),
+                            Retried::Failed => {}
+                        }
                     }
                 }
             } else {
@@ -419,7 +557,11 @@ impl<'a> Run<'a> {
         // 所以只能等内容都落好再设，且自底向上（设父目录之前子目录已定型）。
         for item in items.iter().rev().filter(|i| i.is_dir) {
             if let Some(t) = item.modified {
-                let _ = self.vfs.set_modified(&dest_dir.join(&item.rel), t);
+                let to = dest_dir.join(&item.rel);
+                let _ = match self.admin {
+                    Some(a) if admin_dirs.contains(&to) => a.set_modified(&to, t),
+                    _ => self.vfs.set_modified(&to, t),
+                };
             }
         }
         false
@@ -434,13 +576,23 @@ impl<'a> Run<'a> {
             if self.cancelled() {
                 return true;
             }
-            let r = if item.is_dir {
+            let is_dir = item.is_dir;
+            let r = if is_dir {
                 self.vfs.remove_dir(&p)
             } else {
                 self.vfs.remove_file(&p)
             };
             if let Err(e) = r {
-                self.error(&p, &e);
+                let again = |a: &dyn crate::AdminFs| {
+                    if is_dir {
+                        a.remove_dir(&p)
+                    } else {
+                        a.remove_file(&p)
+                    }
+                };
+                if self.retry_as_admin(&p, "删除", is_dir, e, again) == Retried::Cancelled {
+                    return true;
+                }
             }
             self.items_done += 1;
             self.bytes_done += item.size;
@@ -451,6 +603,89 @@ impl<'a> Run<'a> {
 }
 
 /// 目标目录是否在源目录之内（把目录复制进自己的子目录会无限递归）。
+/// [`move_by_rename`] 的结果。
+enum Moved {
+    Done,
+    /// 用户选了跳过或提权没成，错误已报，这一项不再走复制 + 删除。
+    Skipped,
+    Cancelled,
+    /// 改名做不了（跨卷等），交给复制 + 删除。
+    Fallback,
+}
+
+/// 移动先试同卷改名。在受保护目录里被拒时问一次，以管理员身份改名——否则会退化成
+/// 经管道逐块复制再删除，又慢又丢 ACL / 备用数据流，还要多问一次。
+fn move_by_rename(run: &mut Run<'_>, src: &Path, to: &Path, is_dir: bool) -> Moved {
+    let e = match run.vfs.rename(src, to) {
+        Ok(()) => return Moved::Done,
+        Err(e) => e,
+    };
+    match run.on_denied(src, "移动", is_dir, &e) {
+        Denied::Admin(a) => match a.rename(src, to) {
+            Ok(()) => Moved::Done,
+            Err(_) => Moved::Fallback,
+        },
+        Denied::Skip => {
+            run.error(src, &skipped_error());
+            Moved::Skipped
+        }
+        Denied::Cancel => Moved::Cancelled,
+        // 辅助进程拉不起来：报这个原因，别再进复制路径重问一遍
+        Denied::Report(Some(started)) => {
+            run.error(src, &started);
+            Moved::Skipped
+        }
+        Denied::Report(None) => Moved::Fallback,
+    }
+}
+
+/// [`Run::retry_as_admin`] 的结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Retried {
+    /// 辅助进程做成了。
+    ByAdmin,
+    /// 没做成（跳过、提权失败、本就不是权限问题），错误已报。
+    Failed,
+    /// 用户取消了任务。
+    Cancelled,
+}
+
+/// [`Run::on_denied`] 的结果。
+enum Denied<'a> {
+    Admin(&'a dyn crate::AdminFs),
+    Skip,
+    Cancel,
+    /// 照常报错；带着的是辅助进程启动失败的原因（有的话就报它而不是原错误）。
+    Report(Option<io::Error>),
+}
+
+fn skipped_error() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, "需要管理员权限，已跳过")
+}
+
+/// 回收站接口失败时不说原因，这里探一下是不是缺删除权限：以 DELETE 访问打开，
+/// 被拒就是。目录要带 BACKUP_SEMANTICS 才打得开。
+fn delete_denied(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const DELETE: u32 = 0x0001_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        std::fs::OpenOptions::new()
+            .access_mode(DELETE)
+            .share_mode(7)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 fn dest_inside_source(src: &Path, dest_dir: &Path) -> bool {
     dest_dir.starts_with(src)
 }
@@ -529,15 +764,26 @@ fn run_copy_move(run: &mut Run<'_>, spec: &JobSpec) {
                             let _ = run.vfs.remove_file(&to);
                         }
                     }
-                    if run.vfs.rename(src, &to).is_ok() {
-                        continue;
+                    match move_by_rename(run, src, &to, false) {
+                        Moved::Done | Moved::Skipped => continue,
+                        Moved::Cancelled => {
+                            run.finished(spec, true, None);
+                            return;
+                        }
+                        Moved::Fallback => {}
                     }
                 }
                 pending.push(src.clone());
                 continue;
             }
-            if run.vfs.rename(src, &to).is_err() {
-                pending.push(src.clone());
+            let is_dir = run.vfs.metadata(src).is_ok_and(|m| m.is_dir);
+            match move_by_rename(run, src, &to, is_dir) {
+                Moved::Done | Moved::Skipped => {}
+                Moved::Cancelled => {
+                    run.finished(spec, true, None);
+                    return;
+                }
+                Moved::Fallback => pending.push(src.clone()),
             }
         }
         if pending.is_empty() {
@@ -593,19 +839,42 @@ fn run_delete(run: &mut Run<'_>, spec: &JobSpec) {
 fn run_trash(run: &mut Run<'_>, spec: &JobSpec) {
     run.total_items = spec.sources.len() as u64;
     run.started(spec.kind);
+    let mut cancelled = false;
     if let Err(e) = trash::delete_all(&spec.sources) {
-        run.error(
-            spec.sources
-                .first()
-                .map(PathBuf::as_path)
-                .unwrap_or(Path::new("")),
-            &io::Error::other(e.to_string()),
-        );
-    } else {
-        run.items_done = run.total_items;
+        let e = io::Error::other(e.to_string());
+        // 整批一次调用，失败时可能已删掉一部分。还在的逐个看：缺权限的问要不要提权，
+        // 其余的报原错误。
+        let left: Vec<&PathBuf> = spec
+            .sources
+            .iter()
+            .filter(|p| std::fs::symlink_metadata(p).is_ok())
+            .collect();
+        if left.is_empty() {
+            run.error(
+                spec.sources
+                    .first()
+                    .map(PathBuf::as_path)
+                    .unwrap_or(Path::new("")),
+                &e,
+            );
+        }
+        for p in left {
+            if !delete_denied(p) {
+                run.error(p, &e);
+                continue;
+            }
+            let denied = io::Error::new(io::ErrorKind::PermissionDenied, e.to_string());
+            let is_dir = p.is_dir();
+            let again = |a: &dyn crate::AdminFs| a.trash(std::slice::from_ref(p));
+            if run.retry_as_admin(p, "删除", is_dir, denied, again) == Retried::Cancelled {
+                cancelled = true;
+                break;
+            }
+        }
     }
+    run.items_done = run.total_items;
     run.progress(Path::new(""), true);
-    run.finished(spec, false, None);
+    run.finished(spec, cancelled, None);
 }
 
 fn run_calc(run: &mut Run<'_>, spec: &JobSpec) {

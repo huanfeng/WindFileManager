@@ -66,6 +66,12 @@ fn dir_from_args(argv: &[String]) -> Option<std::path::PathBuf> {
 }
 
 fn main() {
+    // 以管理员身份拉起的辅助进程（见 windfm-elevate）：不建窗口、不碰配置和日志——
+    // 管理员身份建出来的日志文件，普通权限的主程序之后就写不动了。
+    if std::env::args().nth(1).as_deref() == Some(windfm_elevate::HELPER_ARG) {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        std::process::exit(windfm_elevate::run_helper(&args));
+    }
     let cfg_dir = config_dir();
     let log_path = logging::init(cfg_dir.join("state").join("windfm.log"));
     log::info!(

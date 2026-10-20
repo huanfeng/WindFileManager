@@ -9,9 +9,9 @@ use windui::geometry::Point;
 
 use windfm_core::format::human_size;
 use windfm_core::{Command, EntryKind, HotDir};
-use windfm_ops::{Decision, JobKind, JobSpec};
+use windfm_ops::{AdminDecision, Decision, JobKind, JobSpec};
 
-use crate::app::{AppCtx, ConfirmKind, InputKind, PendingUi};
+use crate::app::{AppCtx, ConfirmKind, ElevatedOp, InputKind, PendingUi, UiMsg};
 
 /// 执行命令。返回是否消费了触发它的按键（`SwitchPane` 刻意返回 false，让宿主的
 /// Tab 焦点导航把焦点真正移到另一栏）。
@@ -1547,6 +1547,125 @@ pub fn submit_transfer(
     );
 }
 
+/// 新建目录（`mkdir`）或空文件。
+fn create_entry(app: &Rc<AppCtx>, pane: usize, dir: PathBuf, mkdir: bool, text: &str) {
+    let target = dir.join(text);
+    let in_archive = windfm_vfs::split_archive_path(&dir).is_some();
+    // `create_dir_all` 对已存在的目录是**幂等成功**：不报错、不提示，只把
+    // 光标挪过去。自从新建框预填光标处那一项的名字之后，F7 + Enter 这个肌肉
+    // 记忆正好会落在一个已存在的目录上，用户会以为新建成功了。先探一下，
+    // 事后出声说明什么都没建。
+    let existed = mkdir && !in_archive && target.is_dir();
+    let r = if in_archive {
+        if mkdir {
+            app.vfs.mkdir(&target)
+        } else if app.vfs.exists(&target) {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "已存在",
+            ))
+        } else {
+            app.vfs.create(&target).and_then(|mut w| w.flush())
+        }
+    } else if mkdir {
+        std::fs::create_dir_all(&target)
+    } else {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .map(|_| ())
+    };
+    match r {
+        Ok(()) => created(app, pane, dir, text, existed),
+        Err(e) if app.can_elevate(&e, &target) => {
+            let what = if mkdir {
+                "新建此文件夹"
+            } else {
+                "新建此文件"
+            };
+            app.ask_elevate(
+                format!("你需要提供管理员权限才能{what}：\n{}", target.display()),
+                ElevatedOp::Create {
+                    pane,
+                    dir,
+                    mkdir,
+                    text: text.to_string(),
+                },
+            );
+        }
+        Err(e) => app.toast_err(format!("创建失败: {e}")),
+    }
+}
+
+/// 新建成功之后：光标落到新建项上（多级目录取第一级）。
+fn created(app: &Rc<AppCtx>, pane: usize, dir: PathBuf, text: &str, existed: bool) {
+    let first = text
+        .split(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .unwrap_or(text)
+        .to_string();
+    if existed {
+        app.toast(format!("目录已存在，未新建：{first}"));
+    }
+    app.navigate(pane, dir, Some(first), false);
+}
+
+/// 确认框上点了"以管理员身份继续"：把刚才被拒的那一步交给辅助进程重做。
+///
+/// 放到后台线程：拉起辅助进程要等 UAC 和进程启动，界面线程不能跟着冻住；而且后台
+/// 任务可能正占着辅助进程的连接，界面线程在那把锁上干等也不行。做完经通道回主窗收尾。
+fn run_elevated(app: &Rc<AppCtx>, op: ElevatedOp) {
+    let Some(admin) = app.admin.clone() else {
+        return;
+    };
+    let tx = app.tx.clone();
+    std::thread::spawn(move || {
+        let r = admin.start().and_then(|_| match &op {
+            ElevatedOp::Create {
+                dir, mkdir, text, ..
+            } => {
+                let target = dir.join(text);
+                if *mkdir {
+                    admin.mkdir_all(&target)
+                } else {
+                    admin.create_new(&target)
+                }
+            }
+            ElevatedOp::Rename { from, to, .. } => admin.rename(from, to),
+        });
+        let _ = tx.send(UiMsg::ElevatedDone {
+            op,
+            result: r.map_err(|e| e.to_string()),
+        });
+    });
+}
+
+/// [`run_elevated`] 的结果回到了主窗。
+pub fn elevated_done(app: &Rc<AppCtx>, op: ElevatedOp, result: Result<(), String>) {
+    match (op, result) {
+        (
+            ElevatedOp::Create {
+                pane, dir, text, ..
+            },
+            Ok(()),
+        ) => created(app, pane, dir, &text, false),
+        (
+            ElevatedOp::Rename {
+                pane,
+                dir,
+                old,
+                new_name,
+                from,
+                to,
+            },
+            Ok(()),
+        ) => renamed(app, pane, dir, &old, new_name, &from, &to),
+        (ElevatedOp::Create { .. }, Err(e)) => app.toast_err(format!("创建失败: {e}")),
+        (ElevatedOp::Rename { .. }, Err(e)) => app.toast_err(format!("重命名失败: {e}")),
+    }
+}
+
 /// 输入对话框按了确定。
 pub fn input_ok(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
     let kind = app.dialogs.input_kind.borrow_mut().take();
@@ -1561,48 +1680,8 @@ pub fn input_ok(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
                 return;
             }
             let dir = app.pane(pane).borrow().path.clone();
-            let target = dir.join(&text);
-            let in_archive = windfm_vfs::split_archive_path(&dir).is_some();
-            // `create_dir_all` 对已存在的目录是**幂等成功**：不报错、不提示，只把
-            // 光标挪过去。自从新建框预填光标处那一项的名字之后，F7 + Enter 这个肌肉
-            // 记忆正好会落在一个已存在的目录上，用户会以为新建成功了。先探一下，
-            // 事后出声说明什么都没建。
-            let existed = matches!(kind, InputKind::MkDir) && !in_archive && target.is_dir();
-            let r = if in_archive {
-                if matches!(kind, InputKind::MkDir) {
-                    app.vfs.mkdir(&target)
-                } else if app.vfs.exists(&target) {
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::AlreadyExists,
-                        "已存在",
-                    ))
-                } else {
-                    app.vfs.create(&target).and_then(|mut w| w.flush())
-                }
-            } else if matches!(kind, InputKind::MkDir) {
-                std::fs::create_dir_all(&target)
-            } else {
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&target)
-                    .map(|_| ())
-            };
-            match r {
-                Ok(()) => {
-                    // 光标落到新建项上（多级目录取第一级）
-                    let first = text
-                        .split(['/', '\\'])
-                        .find(|s| !s.is_empty())
-                        .unwrap_or(&text)
-                        .to_string();
-                    if existed {
-                        app.toast(format!("目录已存在，未新建：{first}"));
-                    }
-                    app.navigate(pane, dir, Some(first), false);
-                }
-                Err(e) => app.toast_err(format!("创建失败: {e}")),
-            }
+            let mkdir = matches!(kind, InputKind::MkDir);
+            create_entry(app, pane, dir, mkdir, &text);
         }
         InputKind::Rename { old } => do_rename(app, pane, &old, &text),
         InputKind::GoTo => {
@@ -1750,28 +1829,50 @@ pub fn do_rename(app: &Rc<AppCtx>, pane: usize, old: &str, text: &str) {
         to.to_string_lossy().into_owned()
     };
     match app.vfs.rename(&from, &to) {
-        Ok(()) => {
-            // 标记跟着改名
-            let mut p = app.pane(pane).borrow_mut();
-            let entries = std::mem::take(&mut p.entries);
-            if let Some(e) = entries.iter().find(|e| e.name == old) {
-                if p.sel.is_marked(old) {
-                    p.sel.set(e, false);
-                    let mut renamed = e.clone();
-                    renamed.name = new_name.clone();
-                    p.sel.set(&renamed, true);
-                }
-            }
-            p.entries = entries;
-            drop(p);
-            // 搜索结果登记的是旧路径：改名后要换成新路径，否则重列时这一项就消失了
-            if windfm_vfs::results::is_results(&dir) {
-                windfm_vfs::results::rename(&dir, &from, &to);
-            }
-            app.navigate(pane, dir, Some(new_name), false);
-        }
+        Ok(()) => renamed(app, pane, dir, old, new_name, &from, &to),
+        Err(e) if app.can_elevate(&e, &from) => app.ask_elevate(
+            format!("你需要提供管理员权限才能重命名：\n{}", from.display()),
+            ElevatedOp::Rename {
+                pane,
+                dir,
+                old: old.to_string(),
+                new_name,
+                from,
+                to,
+            },
+        ),
         Err(e) => app.toast_err(format!("重命名失败: {e}")),
     }
+}
+
+/// 改名成功之后：标记与光标跟过去。
+fn renamed(
+    app: &Rc<AppCtx>,
+    pane: usize,
+    dir: PathBuf,
+    old: &str,
+    new_name: String,
+    from: &Path,
+    to: &Path,
+) {
+    // 标记跟着改名
+    let mut p = app.pane(pane).borrow_mut();
+    let entries = std::mem::take(&mut p.entries);
+    if let Some(e) = entries.iter().find(|e| e.name == old) {
+        if p.sel.is_marked(old) {
+            p.sel.set(e, false);
+            let mut renamed = e.clone();
+            renamed.name = new_name.clone();
+            p.sel.set(&renamed, true);
+        }
+    }
+    p.entries = entries;
+    drop(p);
+    // 搜索结果登记的是旧路径：改名后要换成新路径，否则重列时这一项就消失了
+    if windfm_vfs::results::is_results(&dir) {
+        windfm_vfs::results::rename(&dir, from, to);
+    }
+    app.navigate(pane, dir, Some(new_name), false);
 }
 
 /// `~`、`%VAR%` / `$VAR`、相对路径展开。
@@ -1852,6 +1953,7 @@ pub fn confirm_ok(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
             app.quit_confirmed.set(true);
             ctx.request_close();
         }
+        Some(ConfirmKind::Elevate(op)) => run_elevated(app, op),
         None => {}
     }
 }
@@ -1862,6 +1964,12 @@ pub fn conflict_reply(app: &Rc<AppCtx>, ctx: &mut EventCtx, decision: Decision, 
     if let Some(tx) = app.dialogs.conflict_reply.borrow_mut().take() {
         let _ = tx.send((decision, all));
     }
+}
+
+/// "需要管理员权限"对话框的按钮。
+pub fn admin_reply(app: &Rc<AppCtx>, ctx: &mut EventCtx, decision: AdminDecision) {
+    ctx.request_close();
+    app.answer_admin(decision);
 }
 
 /// 某个**去处**的右键菜单：盘符栏上的盘符、面包屑上的某一段，共用这一套。

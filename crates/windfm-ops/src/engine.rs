@@ -14,13 +14,13 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Component, Path, Prefix};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 use windfm_vfs::VfsRef;
 
 use crate::ops::{run_job, JobEvent, JobKind, JobSpec, Run};
-use crate::SizeProvider;
+use crate::{AdminFs, SizeProvider};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct JobId(pub u64);
@@ -181,6 +181,8 @@ struct Shared {
     /// 通道发送端）未必是 `Sync`。锁只在这一次调用期间持有——冲突询问的阻塞等待发生在
     /// 回调返回**之后**，不会把别的任务一起锁住。
     report: Mutex<Box<dyn FnMut(JobEvent) + Send>>,
+    /// 提权通道。没设就是没有：被拒的项照常报错。
+    admin: OnceLock<Arc<dyn AdminFs>>,
 }
 
 /// 任务引擎句柄。`Clone` 后各处提交的是同一条队列。
@@ -213,9 +215,15 @@ impl Engine {
                 vfs,
                 size,
                 report: Mutex::new(Box::new(report)),
+                admin: OnceLock::new(),
             }),
             next: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    /// 接上提权通道：此后普通权限被拒的项会发 [`JobEvent::NeedAdmin`] 询问。只认第一次。
+    pub fn set_admin(&self, admin: Arc<dyn AdminFs>) {
+        let _ = self.shared.admin.set(admin);
     }
 
     /// 改并发上限。对已在跑的任务无影响，只作用于此后的调度。
@@ -325,6 +333,7 @@ fn run_one(shared: &Arc<Shared>, q: &Queued) {
         &report,
         shared.size.as_deref(),
     );
+    run.admin = shared.admin.get().map(|a| a.as_ref());
     run_job(&mut run, &q.spec);
 }
 
@@ -1194,5 +1203,280 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(e.pending(), 0, "收尾后账目应销干净");
+    }
+
+    /// 路径里带 `locked` 的写操作一律"拒绝访问"，模拟受保护的系统目录。
+    struct Guarded;
+
+    fn guard(p: &Path) -> std::io::Result<()> {
+        if p.to_string_lossy().contains("locked") {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        } else {
+            Ok(())
+        }
+    }
+
+    impl windfm_vfs::Vfs for Guarded {
+        fn list(&self, dir: &Path, h: bool) -> std::io::Result<Vec<windfm_core::Entry>> {
+            windfm_vfs::local::LocalFs.list(dir, h)
+        }
+        fn metadata(&self, p: &Path) -> std::io::Result<windfm_vfs::Meta> {
+            windfm_vfs::local::LocalFs.metadata(p)
+        }
+        fn mkdir(&self, p: &Path) -> std::io::Result<()> {
+            guard(p).and_then(|_| windfm_vfs::local::LocalFs.mkdir(p))
+        }
+        fn rename(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+            guard(a).and(guard(b))?;
+            windfm_vfs::local::LocalFs.rename(a, b)
+        }
+        fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+            guard(p).and_then(|_| windfm_vfs::local::LocalFs.remove_file(p))
+        }
+        fn remove_dir(&self, p: &Path) -> std::io::Result<()> {
+            guard(p).and_then(|_| windfm_vfs::local::LocalFs.remove_dir(p))
+        }
+        fn open_read(&self, p: &Path) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+            windfm_vfs::local::LocalFs.open_read(p)
+        }
+        fn create(&self, p: &Path) -> std::io::Result<Box<dyn std::io::Write + Send>> {
+            guard(p)?;
+            windfm_vfs::local::LocalFs.create(p)
+        }
+        fn set_modified(&self, p: &Path, t: std::time::SystemTime) -> std::io::Result<()> {
+            guard(p).and_then(|_| windfm_vfs::local::LocalFs.set_modified(p, t))
+        }
+    }
+
+    /// 假的提权通道：直接动磁盘，记下被拉起几次；`refuse` 模拟用户在 UAC 上点了"否"。
+    #[derive(Default)]
+    struct FakeAdmin {
+        starts: AtomicU64,
+        refuse: bool,
+    }
+
+    impl AdminFs for FakeAdmin {
+        fn start(&self) -> std::io::Result<()> {
+            self.starts.fetch_add(1, Ordering::Relaxed);
+            if self.refuse {
+                Err(std::io::Error::other("用户拒绝了管理员授权"))
+            } else {
+                Ok(())
+            }
+        }
+        fn mkdir(&self, p: &Path) -> std::io::Result<()> {
+            fs::create_dir(p)
+        }
+        fn mkdir_all(&self, p: &Path) -> std::io::Result<()> {
+            fs::create_dir_all(p)
+        }
+        fn rename(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+            fs::rename(a, b)
+        }
+        fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+            fs::remove_file(p)
+        }
+        fn remove_dir(&self, p: &Path) -> std::io::Result<()> {
+            fs::remove_dir(p)
+        }
+        fn create(&self, p: &Path) -> std::io::Result<Box<dyn std::io::Write + Send>> {
+            Ok(Box::new(fs::File::create(p)?))
+        }
+        fn create_new(&self, p: &Path) -> std::io::Result<()> {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(p)
+                .map(|_| ())
+        }
+        fn set_modified(&self, p: &Path, t: std::time::SystemTime) -> std::io::Result<()> {
+            use windfm_vfs::Vfs as _;
+            windfm_vfs::local::LocalFs.set_modified(p, t)
+        }
+        fn trash(&self, _: &[PathBuf]) -> std::io::Result<()> {
+            unreachable!("测试不走回收站")
+        }
+    }
+
+    fn guarded_engine(admin: Option<Arc<FakeAdmin>>) -> (Engine, Receiver<JobEvent>) {
+        let (tx, rx) = mpsc::channel();
+        let e = Engine::new(Arc::new(Guarded), move |ev| {
+            let _ = tx.send(ev);
+        });
+        if let Some(a) = admin {
+            e.set_admin(a);
+        }
+        (e, rx)
+    }
+
+    /// 收事件直到 Finished；提权询问按 `decide` 回复。返回 (取消, 错误数, 询问次数)。
+    fn drain_admin(
+        rx: &Receiver<JobEvent>,
+        decide: (crate::AdminDecision, bool),
+    ) -> (bool, usize, usize) {
+        let mut asks = 0;
+        loop {
+            match rx.recv_timeout(Duration::from_secs(10)).expect("事件超时") {
+                JobEvent::NeedAdmin { reply, .. } => {
+                    asks += 1;
+                    let _ = reply.send(decide);
+                }
+                JobEvent::Finished {
+                    cancelled, errors, ..
+                } => return (cancelled, errors, asks),
+                _ => {}
+            }
+        }
+    }
+
+    fn locked_tree(d: &Path) -> PathBuf {
+        let root = d.join("locked");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("a.txt"), b"a").unwrap();
+        fs::write(root.join("sub/b.txt"), b"b").unwrap();
+        root
+    }
+
+    fn delete(e: &Engine, p: PathBuf) {
+        e.submit(JobSpec {
+            kind: JobKind::DeletePermanent,
+            sources: vec![p],
+            dest_dir: None,
+        });
+    }
+
+    #[test]
+    fn 删除被拒_选全部继续_只问一次并由管理员删完() {
+        let d = temp("admin-del");
+        let root = locked_tree(&d);
+        let admin = Arc::new(FakeAdmin::default());
+        let (e, rx) = guarded_engine(Some(admin.clone()));
+        delete(&e, root.clone());
+        let (cancelled, errors, asks) = drain_admin(&rx, (crate::AdminDecision::Continue, true));
+        assert!(!cancelled);
+        assert_eq!(errors, 0);
+        assert_eq!(asks, 1, "勾了全部之后不再逐项问");
+        assert!(!root.exists());
+        assert!(admin.starts.load(Ordering::Relaxed) >= 1);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn 删除被拒_逐项跳过_报错且原样保留() {
+        let d = temp("admin-skip");
+        let root = locked_tree(&d);
+        let (e, rx) = guarded_engine(Some(Arc::new(FakeAdmin::default())));
+        delete(&e, root.clone());
+        let (cancelled, errors, asks) = drain_admin(&rx, (crate::AdminDecision::Skip, false));
+        assert!(!cancelled);
+        // a.txt、sub/b.txt、sub、locked 四项各问一次、各报一次
+        assert_eq!(asks, 4);
+        assert_eq!(errors, 4);
+        assert!(root.join("sub/b.txt").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn 删除被拒_选取消_任务取消() {
+        let d = temp("admin-cancel");
+        let root = locked_tree(&d);
+        let (e, rx) = guarded_engine(Some(Arc::new(FakeAdmin::default())));
+        delete(&e, root.clone());
+        let (cancelled, _, asks) = drain_admin(&rx, (crate::AdminDecision::Cancel, false));
+        assert!(cancelled);
+        assert_eq!(asks, 1);
+        assert!(root.exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn 没有提权通道_照常报错不询问() {
+        let d = temp("admin-none");
+        let root = locked_tree(&d);
+        let (e, rx) = guarded_engine(None);
+        delete(&e, root.clone());
+        let (cancelled, errors, asks) = drain_admin(&rx, (crate::AdminDecision::Continue, true));
+        assert!(!cancelled);
+        assert_eq!(asks, 0);
+        assert_eq!(errors, 4);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn 拒绝授权_报启动错误且撤掉全部继续() {
+        let d = temp("admin-refuse");
+        let root = locked_tree(&d);
+        let admin = Arc::new(FakeAdmin {
+            refuse: true,
+            ..Default::default()
+        });
+        let (e, rx) = guarded_engine(Some(admin.clone()));
+        delete(&e, root.clone());
+        let (_, errors, asks) = drain_admin(&rx, (crate::AdminDecision::Continue, true));
+        // 每次被拒都重新问，而不是凭"全部继续"一路弹 UAC
+        assert_eq!(asks, 4);
+        assert_eq!(errors, 4);
+        assert_eq!(admin.starts.load(Ordering::Relaxed), 4);
+        assert!(root.exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn 复制进受保护目录_由管理员建目录写文件并保留时间() {
+        let d = temp("admin-copy");
+        fs::create_dir_all(d.join("src/sub")).unwrap();
+        fs::write(d.join("src/a.txt"), b"aaaa").unwrap();
+        fs::write(d.join("src/sub/b.txt"), b"bb").unwrap();
+        // 目录时间钉成一个旧值：刚写完内容的目录，NTFS 可能稍后才刷新它的 mtime
+        let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        windfm_vfs::local()
+            .set_modified(&d.join("src/sub"), old)
+            .unwrap();
+        fs::create_dir_all(d.join("locked")).unwrap();
+        let (e, rx) = guarded_engine(Some(Arc::new(FakeAdmin::default())));
+        e.submit(JobSpec {
+            kind: JobKind::Copy,
+            sources: vec![d.join("src")],
+            dest_dir: Some(d.join("locked")),
+        });
+        let (cancelled, errors, asks) = drain_admin(&rx, (crate::AdminDecision::Continue, true));
+        assert!(!cancelled);
+        assert_eq!(errors, 0);
+        assert_eq!(asks, 1);
+        assert_eq!(fs::read(d.join("locked/src/a.txt")).unwrap(), b"aaaa");
+        assert_eq!(fs::read(d.join("locked/src/sub/b.txt")).unwrap(), b"bb");
+        let m = |p: &str| fs::metadata(d.join(p)).unwrap().modified().unwrap();
+        assert_eq!(
+            m("src/a.txt"),
+            m("locked/src/a.txt"),
+            "管理员写的文件也保留修改时间"
+        );
+        assert_eq!(
+            m("src/sub"),
+            m("locked/src/sub"),
+            "管理员建的目录也补上修改时间"
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn 移动被拒_由管理员直接改名而不是复制再删() {
+        let d = temp("admin-move");
+        let root = locked_tree(&d);
+        fs::create_dir_all(d.join("dst")).unwrap();
+        let (e, rx) = guarded_engine(Some(Arc::new(FakeAdmin::default())));
+        e.submit(JobSpec {
+            kind: JobKind::Move,
+            sources: vec![root.clone()],
+            dest_dir: Some(d.join("dst")),
+        });
+        let (cancelled, errors, asks) = drain_admin(&rx, (crate::AdminDecision::Continue, true));
+        assert!(!cancelled);
+        assert_eq!(errors, 0);
+        // 走复制 + 删除的话，删源那一步还会对每一项再问 / 再提权
+        assert_eq!(asks, 1);
+        assert!(!root.exists());
+        assert_eq!(fs::read(d.join("dst/locked/sub/b.txt")).unwrap(), b"b");
+        let _ = fs::remove_dir_all(&d);
     }
 }

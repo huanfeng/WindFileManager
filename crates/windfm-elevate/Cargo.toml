@@ -1,0 +1,28 @@
+[package]
+name = "windfm-elevate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WindFM 提权辅助进程：普通权限被拒的文件操作交给以管理员身份运行的同一个 exe 去做。"
+
+[dependencies]
+windfm-ops.workspace = true
+windfm-vfs.workspace = true
+trash.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    # 管道的 DACL 用 SDDL 写。
+    "Win32_Security_Authorization",
+    # 命名管道：建、等连接、核对两端进程号。
+    "Win32_System_Pipes",
+    "Win32_System_IO",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+    # ShellExecuteExW("runas") 拉起辅助进程；SHELLEXECUTEINFOW 的 hkeyClass 挂在 Registry 下。
+    "Win32_UI_Shell",
+    "Win32_System_Registry",
+    "Win32_UI_WindowsAndMessaging",
+] }

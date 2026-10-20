@@ -45,6 +45,18 @@ pub enum UiMsg {
         preview: crate::preview::Preview,
     },
     Job(JobEvent),
+    /// 弹下一条排队中的"需要管理员权限"询问（上一条刚在对话框里答完）。
+    AdminAsk,
+    /// 新建 / 改名被拒，问要不要以管理员身份重做（见 `AppCtx::ask_elevate`）。
+    AskElevate {
+        text: String,
+        op: ElevatedOp,
+    },
+    /// 后台线程经辅助进程做完了那一步（见 `commands::run_elevated`）。
+    ElevatedDone {
+        op: ElevatedOp,
+        result: Result<(), String>,
+    },
     /// 驱动器有增减（插拔 U 盘、读卡器插卡等），附新的列表。
     Drives(Vec<Drive>),
     /// 当前目录有变化（监视器合并后的通知）。
@@ -1018,6 +1030,37 @@ pub enum ConfirmKind {
     QuitWithJobs,
     /// 压缩包内的条目要交给别的程序，解出来的量较大，问一次再解到临时目录。
     ExtractToClipboard(Vec<PathBuf>),
+    /// 新建 / 重命名被拒（系统目录），问要不要以管理员身份重做。
+    Elevate(ElevatedOp),
+}
+
+/// 在界面线程上同步做、被拒后可交给提权辅助进程重做的操作。
+/// 后台任务（删除 / 复制 / 移动）不走这里，它们在工作线程上问（`JobEvent::NeedAdmin`）。
+#[derive(Clone, Debug)]
+pub enum ElevatedOp {
+    Create {
+        pane: usize,
+        dir: PathBuf,
+        mkdir: bool,
+        text: String,
+    },
+    Rename {
+        pane: usize,
+        dir: PathBuf,
+        /// 条目名（普通目录里是文件名，搜索结果里是完整路径），标记跟过去要用。
+        old: String,
+        new_name: String,
+        from: PathBuf,
+        to: PathBuf,
+    },
+}
+
+/// 后台任务发来的一条"需要管理员权限"询问，排队逐个弹。
+pub struct AdminAsk {
+    pub path: PathBuf,
+    pub verb: &'static str,
+    pub is_dir: bool,
+    pub reply: windfm_ops::ops::AdminReply,
 }
 
 impl ConfirmKind {
@@ -1028,12 +1071,17 @@ impl ConfirmKind {
             ConfirmKind::CancelJob(_) => ("取消任务", "返回"),
             ConfirmKind::QuitWithJobs => ("仍然退出", "留下"),
             ConfirmKind::ExtractToClipboard(_) => ("解压", "取消"),
+            ConfirmKind::Elevate(_) => ("以管理员身份继续", "取消"),
         }
     }
 
-    /// 确定按钮要不要标成危险色（红）。解压只是多占点临时空间，不算。
+    /// 确定按钮要不要标成危险色（红）。解压只是多占点临时空间，提权重做的是用户
+    /// 本来就要做的新建 / 改名，都不算。
     pub fn destructive(&self) -> bool {
-        !matches!(self, ConfirmKind::ExtractToClipboard(_))
+        !matches!(
+            self,
+            ConfirmKind::ExtractToClipboard(_) | ConfirmKind::Elevate(_)
+        )
     }
 }
 
@@ -1103,6 +1151,13 @@ pub struct Dialogs {
     pub confirm_kind: RefCell<Option<ConfirmKind>>,
     pub conflict_text: Signal<String>,
     pub conflict_reply: RefCell<Option<windfm_ops::ops::ConflictReply>>,
+    /// "需要管理员权限"询问的队列：几个任务可能同时被拒，一次只弹一个，队首即正在显示的。
+    pub admin_queue: RefCell<std::collections::VecDeque<AdminAsk>>,
+    /// 队首那条正在对话框里显示（等用户按钮）。
+    pub admin_showing: Cell<bool>,
+    pub admin_text: Signal<String>,
+    /// "为所有当前项执行此操作"。默认勾上，与 TC 一致：系统目录里被拒往往是一大片。
+    pub admin_all: Signal<bool>,
     /// 标签设置对话框：改的是哪一栏的**当前**标签（对话框是模态的，期间换不了标签）。
     pub tab_pane: Cell<usize>,
     pub tab_name: Signal<String>,
@@ -1130,6 +1185,10 @@ impl Dialogs {
             confirm_kind: RefCell::new(None),
             conflict_text: signal(String::new()),
             conflict_reply: RefCell::new(None),
+            admin_queue: RefCell::new(std::collections::VecDeque::new()),
+            admin_showing: Cell::new(false),
+            admin_text: signal(String::new()),
+            admin_all: signal(true),
             tab_pane: Cell::new(0),
             tab_name: signal(String::new()),
             tab_dir_name: signal(String::new()),
@@ -1250,6 +1309,8 @@ pub struct AppCtx {
     pub config_dir: PathBuf,
     pub vfs: VfsRef,
     pub engine: Engine,
+    /// 提权辅助进程的通道；已是管理员或平台不支持时为 `None`。
+    pub admin: Option<std::sync::Arc<dyn windfm_ops::AdminFs>>,
     /// 目录容量服务（Everything 借力 / 并行遍历 + 缓存）。
     pub size: std::sync::Arc<windfm_size::SizeService>,
     pub tx: Sender<UiMsg>,
@@ -1374,6 +1435,11 @@ impl AppCtx {
         let engine = Engine::with_size(vfs.clone(), Some(size.clone()), move |ev| {
             let _ = tx_engine.send(UiMsg::Job(ev));
         });
+        // 提权通道：此时只是个空壳，第一次有人在"需要管理员权限"上点继续才拉起辅助进程
+        let admin = windfm_elevate::admin().map(|a| a as std::sync::Arc<dyn windfm_ops::AdminFs>);
+        if let Some(a) = &admin {
+            engine.set_admin(a.clone());
+        }
         // 预览工要在 vfs / tx 被移进结构体之前建好。
         let preview_worker = crate::preview::PreviewWorker::new(vfs.clone(), {
             let tx = tx.clone();
@@ -1465,6 +1531,7 @@ impl AppCtx {
             config_dir,
             vfs,
             engine,
+            admin,
             size,
             tx,
             dialogs: Dialogs::new(),
@@ -1482,7 +1549,11 @@ impl AppCtx {
             clipboard: RefCell::new(Clipboard::default()),
             archive_drag: RefCell::new(None),
             addr: [signal(String::new()), signal(String::new())],
-            status: [signal(String::new()), signal(String::new()), signal(String::new())],
+            status: [
+                signal(String::new()),
+                signal(String::new()),
+                signal(String::new()),
+            ],
             ratio: signal(session.ratio.clamp(0.1, 0.9)),
             single_layout: signal(false),
             show_tree: signal(session.tree_show),
@@ -2298,6 +2369,59 @@ impl AppCtx {
         }
     }
 
+    /// 这个失败换成管理员身份有没有可能做成，且有提权通道可用。
+    pub fn can_elevate(&self, e: &std::io::Error, path: &Path) -> bool {
+        self.admin.is_some() && windfm_ops::needs_admin(e, path)
+    }
+
+    /// 界面线程上的新建 / 改名被拒：经通道回到主窗再弹确认框。调用处多半在输入对话框
+    /// 的回调里，那个窗口正在关，不能用它的 ctx 开新窗口。
+    pub fn ask_elevate(&self, text: String, op: ElevatedOp) {
+        let _ = self.tx.send(UiMsg::AskElevate { text, op });
+    }
+
+    /// 弹队首的"需要管理员权限"询问。已在显示或队列空时什么也不做。
+    fn show_admin_ask(self: &Rc<Self>, ctx: &mut EventCtx) {
+        let d = &self.dialogs;
+        if d.admin_showing.get() {
+            return;
+        }
+        let text = {
+            let q = d.admin_queue.borrow();
+            let Some(a) = q.front() else { return };
+            let what = if a.is_dir { "文件夹" } else { "文件" };
+            format!(
+                "你需要提供管理员权限才能{}此{what}：\n{}",
+                a.verb,
+                a.path.display()
+            )
+        };
+        d.admin_text.set(text);
+        d.admin_all.set(true);
+        d.admin_showing.set(true);
+        crate::ui::open_need_admin(self, ctx);
+    }
+
+    /// 回答队首那条询问（"全部"由工作线程自己记住）。还有别的任务的询问在排队，
+    /// 就经通道回主窗再弹下一个——这里的调用方多半在正关着的询问窗里，不能用它的 ctx。
+    pub fn answer_admin(&self, decision: windfm_ops::AdminDecision) {
+        let d = &self.dialogs;
+        if !d.admin_showing.replace(false) {
+            return;
+        }
+        let mut q = d.admin_queue.borrow_mut();
+        let Some(first) = q.pop_front() else { return };
+        let _ = first.reply.send((decision, d.admin_all.get()));
+        if !q.is_empty() {
+            let _ = self.tx.send(UiMsg::AdminAsk);
+        }
+    }
+
+    /// 询问窗被 Esc / × 关掉：按取消任务处理，同冲突窗。按了按钮的路径已经答过，这里空操作。
+    pub fn admin_abandoned(&self) {
+        self.answer_admin(windfm_ops::AdminDecision::Cancel);
+    }
+
     /// 启动时同步读首屏：第一帧就该有内容，离屏截图也才截得到东西。
     pub fn load_initial(self: &Rc<Self>, idx: usize) {
         let (path, sort) = {
@@ -2412,6 +2536,15 @@ impl AppCtx {
                 }
             }
             UiMsg::Job(ev) => self.on_job(ctx, ev),
+            UiMsg::AdminAsk => self.show_admin_ask(ctx),
+            UiMsg::ElevatedDone { op, result } => crate::commands::elevated_done(self, op, result),
+            UiMsg::AskElevate { text, op } => crate::ui::open_confirm(
+                self,
+                ctx,
+                ConfirmKind::Elevate(op),
+                "文件访问被拒绝",
+                &text,
+            ),
             UiMsg::Toast { text, kind } => match kind {
                 windui::event::ToastKind::Success => ctx.toast_ok(text),
                 windui::event::ToastKind::Error => ctx.toast_err(text),
@@ -2575,6 +2708,21 @@ impl AppCtx {
                     grouped(target_size)
                 ));
                 crate::ui::open_conflict(self, ctx);
+            }
+            JobEvent::NeedAdmin {
+                path,
+                verb,
+                is_dir,
+                reply,
+                ..
+            } => {
+                self.dialogs.admin_queue.borrow_mut().push_back(AdminAsk {
+                    path,
+                    verb,
+                    is_dir,
+                    reply,
+                });
+                self.show_admin_ask(ctx);
             }
             JobEvent::Error { id, path, message } => {
                 if let Some(r) = self.job_row(id) {

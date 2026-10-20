@@ -12,7 +12,7 @@ use windui::ui::split::{SplitHandle, SplitOpts};
 
 use windfm_core::config::TitlebarMode;
 use windfm_core::Command;
-use windfm_ops::Decision;
+use windfm_ops::{AdminDecision, Decision};
 
 use windfm_ops::JobId;
 
@@ -1352,6 +1352,51 @@ fn conflict_content(app: Rc<AppCtx>) -> Element {
                     .child(mk("全部覆盖较旧", Decision::OverwriteOlder, true, &app))
                     .child(Element::flex_spacer())
                     .child(mk("取消任务", Decision::Cancel, false, &app)),
+            ),
+    )
+}
+
+/// 后台任务里普通权限被拒（系统目录）：照 TC 的"文件访问被拒绝"问继续 / 跳过 / 取消。
+pub fn open_need_admin(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
+    let app2 = app.clone();
+    let app_close = app.clone();
+    ctx.open_window(
+        dialog_window("文件访问被拒绝", 560, 230, "windfm.need_admin")
+            // Esc / × 关掉：替用户回"取消"，工作线程才不会一直等
+            .on_close_request(move |_| {
+                app_close.admin_abandoned();
+                true
+            })
+            .content(move || need_admin_content(app2)),
+    );
+}
+
+fn need_admin_content(app: Rc<AppCtx>) -> Element {
+    let mk = |label: &str, decision: AdminDecision, app: &Rc<AppCtx>| {
+        let app2 = app.clone();
+        Element::button(label.to_string())
+            .small()
+            .on_click(move |ctx| commands::admin_reply(&app2, ctx, decision))
+    };
+    dialog_body(
+        Element::col()
+            .width_match()
+            .spacing(10)
+            .child(Element::label_signal(app.dialogs.admin_text).width_match())
+            .child(Element::checkbox(
+                "为所有当前项执行此操作",
+                app.dialogs.admin_all,
+            )),
+        Element::row()
+            .width_match()
+            .spacing(8)
+            .child(Element::flex_spacer())
+            .child(mk("以管理员身份继续", AdminDecision::Continue, &app).autofocus())
+            .child(mk("跳过", AdminDecision::Skip, &app).outline().neutral())
+            .child(
+                mk("取消任务", AdminDecision::Cancel, &app)
+                    .outline()
+                    .neutral(),
             ),
     )
 }

@@ -19,6 +19,7 @@ windfm-audio = { path = "crates/windfm-audio" }
 windfm-shell = { path = "crates/windfm-shell" }
 windfm-size = { path = "crates/windfm-size" }
 windfm-update = { path = "crates/windfm-update" }
+windfm-elevate = { path = "crates/windfm-elevate" }
 serde = { version = "1", features = ["derive"] }
 # 与 windui 同一大版本，避免依赖树里编两份。
 toml = "1.1"
