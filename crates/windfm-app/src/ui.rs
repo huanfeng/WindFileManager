@@ -305,6 +305,9 @@ fn address_bar(app: Rc<AppCtx>, idx: usize) -> Element {
         }
     })
     .width_match()
+    // 高度钉成内容高（26 + 上下外边距各 2）：不钉的话这个容器被地址行拉成整行高，
+    // 内容贴着顶，比两侧的导航按钮高出两三个像素
+    .height(30)
 }
 
 fn path_input(app: Rc<AppCtx>, idx: usize) -> Element {
@@ -444,6 +447,8 @@ fn pane_column(app: Rc<AppCtx>, idx: usize) -> Element {
     let app_act = app.clone();
     let app_list = app.clone();
     let app_qv = app.clone();
+    let app_addr = app.clone();
+    let app_status = app.clone();
     // 层级：盘符条、标签条、状态行是灰底外框；地址行、表头、列表是一整块白底内容。
     // 两栏不再是浮起的圆角卡片，贴边铺满，靠中间的分隔线分开。
     Element::col()
@@ -482,10 +487,12 @@ fn pane_column(app: Rc<AppCtx>, idx: usize) -> Element {
                         .child(address.weight(1.0))
                         // 右侧放历史目录而不是刷新：刷新在工具栏上已有（还有 Ctrl+R），
                         // 而"这一栏刚才去过哪"放在这里点起来最顺手
-                        .child(chrome::pane_nav_button(&app, idx, Command::HistoryMenu)),
+                        .child(chrome::pane_nav_button(&app, idx, Command::HistoryMenu))
+                        .visible_when(move || app_addr.preview_pane() != Some(idx)),
                 )
-                // 预览只顶替地址栏以下的列表：盘符条、标签条、地址栏都还是这一栏自己的，
-                // 照样能切盘、切标签（切标签即关预览，见 `TabStrip`）。
+                // 预览顶替标签条以下的全部（地址行、列表、状态行）：盘符条、标签条还是
+                // 这一栏自己的，照样能切盘、切标签（即关预览，见 `TabStrip`）。预览说的
+                // 是另一栏光标处的东西，留着这一栏的地址行只会让人以为两者有关。
                 .child(
                     Element::col()
                         .fill()
@@ -505,7 +512,8 @@ fn pane_column(app: Rc<AppCtx>, idx: usize) -> Element {
                 .height(24)
                 .padding_xy(10, 0)
                 .font_size(12.0)
-                .fg_role(Role::TextMuted),
+                .fg_role(Role::TextMuted)
+                .visible_when(move || app_status.preview_pane() != Some(idx)),
         )
 }
 
