@@ -39,6 +39,18 @@ pub struct JobSpec {
     pub sources: Vec<PathBuf>,
     /// 复制 / 移动的目标目录；删除与容量计算为 `None`。
     pub dest_dir: Option<PathBuf>,
+    /// 复制 / 移动顺带改名：唯一的那个源在目标目录里改叫这个名字。多个源时不生效。
+    pub rename: Option<std::ffi::OsString>,
+}
+
+impl JobSpec {
+    /// 源在目标目录里叫什么：改了名用新名，否则原名。
+    fn dest_name<'a>(&'a self, src: &'a Path) -> Option<&'a std::ffi::OsStr> {
+        match &self.rename {
+            Some(n) if self.sources.len() == 1 => Some(n.as_os_str()),
+            _ => src.file_name(),
+        }
+    }
 }
 
 /// 目标已存在时的决定。
@@ -494,7 +506,14 @@ impl<'a> Run<'a> {
     }
 
     /// 复制一棵已展开的树到 `dest_dir`。返回是否被取消。
-    fn copy_tree(&mut self, src_root: &Path, items: &[WalkItem], dest_dir: &Path) -> bool {
+    /// `rename`：根条目在目标里改叫这个名字（子项跟着落到新名字下面）。
+    fn copy_tree(
+        &mut self,
+        src_root: &Path,
+        items: &[WalkItem],
+        dest_dir: &Path,
+        rename: Option<&std::ffi::OsStr>,
+    ) -> bool {
         // `src_root` 的父目录 + item.rel = 源绝对路径
         let src_base = src_root.parent().map(Path::to_path_buf).unwrap_or_default();
         // 由辅助进程建的目录：最后补修改时间也得交给它，普通权限设不了
@@ -505,7 +524,7 @@ impl<'a> Run<'a> {
             if self.cancelled() {
                 return true;
             }
-            let to = dest_dir.join(&item.rel);
+            let to = dest_dir.join(renamed_rel(&item.rel, rename));
             if same_path(&from, &to) {
                 self.error(&from, &io::Error::other("源与目标是同一路径，已跳过"));
                 self.items_done += 1;
@@ -557,7 +576,7 @@ impl<'a> Run<'a> {
         // 所以只能等内容都落好再设，且自底向上（设父目录之前子目录已定型）。
         for item in items.iter().rev().filter(|i| i.is_dir) {
             if let Some(t) = item.modified {
-                let to = dest_dir.join(&item.rel);
+                let to = dest_dir.join(renamed_rel(&item.rel, rename));
                 let _ = match self.admin {
                     Some(a) if admin_dirs.contains(&to) => a.set_modified(&to, t),
                     _ => self.vfs.set_modified(&to, t),
@@ -686,6 +705,21 @@ fn delete_denied(path: &Path) -> bool {
     }
 }
 
+/// 把 `rel` 的第一段（根条目名）换成 `rename`。
+fn renamed_rel(rel: &Path, rename: Option<&std::ffi::OsStr>) -> PathBuf {
+    let Some(name) = rename else {
+        return rel.to_path_buf();
+    };
+    let mut it = rel.components();
+    it.next();
+    let mut out = PathBuf::from(name);
+    // 推空路径会在末尾补一个分隔符（`a.txt\`），文件就被当成目录了
+    if !it.as_path().as_os_str().is_empty() {
+        out.push(it.as_path());
+    }
+    out
+}
+
 fn dest_inside_source(src: &Path, dest_dir: &Path) -> bool {
     dest_dir.starts_with(src)
 }
@@ -734,7 +768,7 @@ fn run_copy_move(run: &mut Run<'_>, spec: &JobSpec) {
             items_found: 0,
         });
         for src in &spec.sources {
-            let Some(name) = src.file_name() else {
+            let Some(name) = spec.dest_name(src) else {
                 continue;
             };
             let to = dest_dir.join(name);
@@ -806,7 +840,8 @@ fn run_copy_move(run: &mut Run<'_>, spec: &JobSpec) {
             run.error(src, &io::Error::other("目标目录在源目录之内，已跳过"));
             continue;
         }
-        if run.copy_tree(src, items, dest_dir) {
+        let rename = spec.rename.as_deref().filter(|_| spec.sources.len() == 1);
+        if run.copy_tree(src, items, dest_dir, rename) {
             cancelled = true;
             break;
         }

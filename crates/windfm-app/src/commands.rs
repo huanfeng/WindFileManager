@@ -33,6 +33,8 @@ pub fn is_enabled(app: &Rc<AppCtx>, cmd: Command, pane: usize) -> bool {
         | Command::CopyFullPaths
         | Command::Pack
         | Command::Unpack
+        | Command::UnpackSmartHere
+        | Command::UnpackSmartOther
         | Command::CompareContent => !app.pane(pane).borrow().target_paths().is_empty(),
         Command::ClipboardPaste => clipboard_can_paste(app),
         Command::Back => app.pane(pane).borrow().history.can_back(),
@@ -335,72 +337,10 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
                 submit_transfer(app, ctx, copy, targets, dest);
             }
         }
-        Command::Pack => {
-            let targets = app.pane(pane).borrow().target_paths();
-            if targets.is_empty() {
-                ctx.toast("没有可操作的文件");
-                return true;
-            }
-            // 搜索结果栏没有自己的目录：以光标项所在目录为准（见 work_dir）
-            let cur = app.work_dir(pane);
-            // 目标栏在压缩包里时放到本栏目录
-            let mut dest_dir = app.work_dir(other);
-            if windfm_vfs::split_archive_path(&dest_dir).is_some() {
-                dest_dir = cur.clone();
-            }
-            let name = if targets.len() == 1 {
-                let n = targets[0]
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                if app.is_dir(&targets[0]) {
-                    n
-                } else {
-                    windfm_core::entry::split_ext(&n).0.to_string()
-                }
-            } else {
-                cur.file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "archive".into())
-            };
-            let name = if name.is_empty() {
-                "archive".to_string()
-            } else {
-                name
-            };
-            let text = dest_dir
-                .join(format!("{name}.zip"))
-                .to_string_lossy()
-                .into_owned();
-            let hint = format!("把 {} 项打包到 zip（已存在则追加）：", targets.len());
-            crate::ui::open_input(app, ctx, InputKind::Pack, "打包", &hint, &text);
-        }
-        Command::Unpack => {
-            let archives: Vec<PathBuf> = app
-                .pane(pane)
-                .borrow()
-                .target_paths()
-                .into_iter()
-                .filter(|p| {
-                    // 包中包（包内的压缩包）暂不支持
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(windfm_vfs::is_archive_name)
-                        && !windfm_vfs::inside_archive(p)
-                })
-                .collect();
-            if archives.is_empty() {
-                ctx.toast("光标处或标记的项里没有压缩包");
-                return true;
-            }
-            let mut dest = app.work_dir(other);
-            if windfm_vfs::split_archive_path(&dest).is_some() {
-                dest = app.work_dir(pane);
-            }
-            let hint = format!("解包 {} 个压缩包到目录：", archives.len());
-            let text = dest.to_string_lossy().into_owned();
-            crate::ui::open_input(app, ctx, InputKind::Unpack(archives), "解包", &hint, &text);
-        }
+        Command::Pack => crate::archive_dlg::open_pack(app, ctx, pane, other),
+        Command::Unpack => crate::archive_dlg::open_unpack(app, ctx, pane, other),
+        Command::UnpackSmartHere => crate::archive_dlg::smart_unpack(app, ctx, pane, pane),
+        Command::UnpackSmartOther => crate::archive_dlg::smart_unpack(app, ctx, pane, other),
         Command::Delete | Command::DeletePermanent => {
             let targets = app.pane(pane).borrow().target_paths();
             if targets.is_empty() {
@@ -469,6 +409,7 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
                         kind: JobKind::DeleteTrash,
                         sources: targets,
                         dest_dir: None,
+                        rename: None,
                     },
                     title,
                 );
@@ -893,7 +834,7 @@ fn open_with_default_editor(path: &std::path::Path) -> Result<(), String> {
 }
 
 /// 压缩包文件能否写入（按扩展名判格式）。
-fn archive_writable(archive: &Path) -> bool {
+pub fn archive_writable(archive: &Path) -> bool {
     archive
         .file_name()
         .and_then(|n| n.to_str())
@@ -1014,6 +955,7 @@ fn start_clip_extract(app: &Rc<AppCtx>, sources: Vec<PathBuf>) -> bool {
             kind: JobKind::Copy,
             sources,
             dest_dir: Some(dir),
+            rename: None,
         },
         title,
     );
@@ -1028,6 +970,8 @@ fn start_clip_extract(app: &Rc<AppCtx>, sources: Vec<PathBuf>) -> bool {
 /// 系统菜单里附加的 WindFM 项的 id。
 const X_PACK: u32 = 1;
 const X_UNPACK: u32 = 2;
+const X_UNPACK_HERE: u32 = 5;
+const X_UNPACK_OTHER: u32 = 6;
 const X_CALC: u32 = 3;
 const X_NEW_FILE: u32 = 4;
 const X_WINDFM_MENU: u32 = 9;
@@ -1112,14 +1056,16 @@ fn shell_menu(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize, pos: Point, bac
     if background {
         extra.push((X_NEW_FILE, "新建文件\tShift+F4".into()));
     } else {
-        extra.push((X_PACK, "打包到 zip\tAlt+F5".into()));
+        extra.push((X_PACK, "压缩…\tAlt+F5".into()));
         let has_archive = targets.iter().any(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(windfm_vfs::is_archive_name)
         });
         if has_archive {
-            extra.push((X_UNPACK, "解包到目标栏\tAlt+F9".into()));
+            extra.push((X_UNPACK, "解压缩…\tAlt+F9".into()));
+            extra.push((X_UNPACK_HERE, "智能解压到本栏".into()));
+            extra.push((X_UNPACK_OTHER, "智能解压到另一栏".into()));
         }
         if targets.iter().any(|p| p.is_dir()) {
             extra.push((X_CALC, "计算容量\tSpace".into()));
@@ -1137,6 +1083,8 @@ fn shell_menu(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize, pos: Point, bac
             Ok(windfm_shell::MenuChoice::Custom(id)) => match id {
                 X_PACK => Some(PendingUi::Command(Command::Pack, pane)),
                 X_UNPACK => Some(PendingUi::Command(Command::Unpack, pane)),
+                X_UNPACK_HERE => Some(PendingUi::Command(Command::UnpackSmartHere, pane)),
+                X_UNPACK_OTHER => Some(PendingUi::Command(Command::UnpackSmartOther, pane)),
                 X_CALC => Some(PendingUi::Command(Command::MarkAndCalcSize, pane)),
                 X_NEW_FILE => Some(PendingUi::Command(Command::NewFile, pane)),
                 _ => Some(PendingUi::Menu {
@@ -1497,14 +1445,25 @@ pub fn submit_transfer(
     sources: Vec<PathBuf>,
     dest: PathBuf,
 ) {
+    submit_transfer_as(app, copy, sources, dest, None);
+}
+
+/// 同 [`submit_transfer`]，可让唯一的源在目标里改名（`rename`）。提交成了返回任务 id。
+pub fn submit_transfer_as(
+    app: &Rc<AppCtx>,
+    copy: bool,
+    sources: Vec<PathBuf>,
+    dest: PathBuf,
+    rename: Option<std::ffi::OsString>,
+) -> Option<windfm_ops::JobId> {
     if windfm_vfs::results::is_results(&dest) {
         app.toast_err("搜索结果不是目录，不能往里复制 / 移动");
-        return;
+        return None;
     }
     app.remember_dest(&dest);
     // 提示发往主窗（`app.toast_*`）：从对话框里调到这儿时对话框正要关，它自己的提示会丢
     // 压缩包文件本身对外是普通文件（metadata 不报目录），但作为复制目标它就是"包根目录"：
-    // 打包（目标栏是 zip）走的正是这条路，不能被"不是目录"挡住
+    // 压缩（目标是 zip）走的正是这条路，不能被"不是目录"挡住
     let dest_is_archive = dest
         .file_name()
         .and_then(|n| n.to_str())
@@ -1512,12 +1471,12 @@ pub fn submit_transfer(
         && dest.is_file();
     if !dest_is_archive && !app.is_dir(&dest) {
         app.toast_err(format!("目标不是目录: {}", dest.display()));
-        return;
+        return None;
     }
     if let Some((archive, _)) = windfm_vfs::split_archive_path(&dest) {
         if !archive_writable(&archive) {
             app.toast_err("该格式的压缩包只读，不能往里写");
-            return;
+            return None;
         }
     }
     if !copy {
@@ -1528,23 +1487,27 @@ pub fn submit_transfer(
             .any(|(a, rel)| !rel.is_empty() && !archive_writable(&a));
         if read_only_src {
             app.toast_err("该格式的压缩包只读，不能从中移出，请改用复制");
-            return;
+            return None;
         }
     }
-    let title = format!(
-        "{} {} 项 → {}",
-        if copy { "复制" } else { "移动" },
-        sources.len(),
-        dest.display()
-    );
-    app.submit_job(
+    let verb = if copy { "复制" } else { "移动" };
+    let title = match &rename {
+        Some(n) if sources.len() == 1 => format!(
+            "{verb} {} → {}",
+            sources[0].file_name().unwrap_or_default().to_string_lossy(),
+            dest.join(n).display()
+        ),
+        _ => format!("{verb} {} 项 → {}", sources.len(), dest.display()),
+    };
+    Some(app.submit_job(
         JobSpec {
             kind: if copy { JobKind::Copy } else { JobKind::Move },
             sources,
             dest_dir: Some(dest),
+            rename,
         },
         title,
-    );
+    ))
 }
 
 /// 新建目录（`mkdir`）或空文件。
@@ -1690,98 +1653,12 @@ pub fn input_ok(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
             }
             go_to_text(app, ctx, pane, &text);
         }
-        InputKind::Pack => {
-            if text.is_empty() {
-                return;
-            }
-            let targets = app.pane(pane).borrow().target_paths();
-            let mut dest = expand_path(&text, &app.pane(pane).borrow().path);
-            let is_archive = dest
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(windfm_vfs::is_archive_name);
-            if !is_archive {
-                dest.set_file_name(format!(
-                    "{}.zip",
-                    dest.file_name().unwrap_or_default().to_string_lossy()
-                ));
-            }
-            if dest.is_dir() {
-                app.toast_err("目标是个目录，请给出 zip 文件名");
-                return;
-            }
-            if dest.exists() {
-                if !archive_writable(&dest) {
-                    app.toast_err("只能往 zip 里追加，该格式只读");
-                    return;
-                }
-            } else if let Err(e) = windfm_vfs::create_empty_zip(&dest) {
-                app.toast_err(format!("创建压缩包失败: {e}"));
-                return;
-            }
-            submit_transfer(app, ctx, true, targets, dest);
-        }
         InputKind::Drop { sources, copy } => {
             if text.is_empty() {
                 return;
             }
             let dest = expand_path(&text, &app.pane(pane).borrow().path);
             submit_transfer(app, ctx, copy, sources, dest);
-        }
-        InputKind::Unpack(archives) => {
-            if text.is_empty() {
-                return;
-            }
-            let dest = expand_path(&text, &app.pane(pane).borrow().path);
-            if !dest.is_dir() {
-                if let Err(e) = std::fs::create_dir_all(&dest) {
-                    app.toast_err(format!("创建目标目录失败: {e}"));
-                    return;
-                }
-            }
-            // 包根下的各项作为源，内容直接落到目标目录（TC 行为）；多个包且开了
-            // unpack_separate_subdirs 时各自进 <目标>/<包名>/，不同包里的同名文件不互相覆盖
-            let separate = archives.len() > 1 && app.config.borrow().unpack_separate_subdirs;
-            let mut groups: Vec<(Vec<PathBuf>, PathBuf)> = Vec::new();
-            let mut all = Vec::new();
-            for a in &archives {
-                let entries = match app.vfs.list(a, true) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        app.toast_err(format!("{}: {e}", a.display()));
-                        return;
-                    }
-                };
-                let sources: Vec<PathBuf> = entries.iter().map(|e| a.join(&e.name)).collect();
-                if separate {
-                    let stem = a
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "unpacked".into());
-                    let sub = dest.join(stem);
-                    if let Err(e) = std::fs::create_dir_all(&sub) {
-                        app.toast_err(format!("创建 {} 失败: {e}", sub.display()));
-                        return;
-                    }
-                    if !sources.is_empty() {
-                        groups.push((sources, sub));
-                    }
-                } else {
-                    all.extend(sources);
-                }
-            }
-            if !separate {
-                groups.push((all, dest));
-            }
-            if groups.iter().all(|(s, _)| s.is_empty()) {
-                app.toast("压缩包是空的");
-                return;
-            }
-            for (sources, d) in groups {
-                if !sources.is_empty() {
-                    submit_transfer(app, ctx, true, sources, d);
-                }
-            }
         }
     }
 }
@@ -1926,6 +1803,7 @@ pub fn confirm_ok(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
                     kind: JobKind::DeleteTrash,
                     sources: paths,
                     dest_dir: None,
+                    rename: None,
                 },
                 title,
             );
@@ -1937,6 +1815,7 @@ pub fn confirm_ok(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
                     kind: JobKind::DeletePermanent,
                     sources: paths,
                     dest_dir: None,
+                    rename: None,
                 },
                 title,
             );
@@ -2384,6 +2263,8 @@ pub fn context_menu_items(app: &Rc<AppCtx>, pane: usize) -> Vec<MenuItem> {
         item(Command::Move, has_target),
         item(Command::Pack, has_target),
         item(Command::Unpack, cursor_is_archive),
+        item(Command::UnpackSmartHere, cursor_is_archive),
+        item(Command::UnpackSmartOther, cursor_is_archive),
         item(Command::Rename, has_target),
         item(Command::Delete, has_target),
         MenuItem::separator(),
@@ -2618,4 +2499,5 @@ osuchile.txt"
         assert_eq!(out, expect);
         std::fs::remove_dir_all(&dir).ok();
     }
+
 }

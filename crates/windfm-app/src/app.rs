@@ -421,6 +421,7 @@ mod job_tests {
                 kind: JobKind::Copy,
                 sources: vec![dir.join("a.txt")],
                 dest_dir: Some(dir.clone()),
+                rename: None,
             },
             "复制 1 项".into(),
         );
@@ -933,8 +934,8 @@ pub enum DestMode {
     None,
     /// 整条就是目录：点中即整条替换。
     Dir,
-    /// 「目录 + 文件名」（打包的目标包路径）：只换目录段，末尾文件名留着——
-    /// 否则点一下就把刚起好的包名冲掉了。
+    /// 「目录 + 文件名」（压缩的目标包路径、单项复制时的新名字）：只换目录段，末尾
+    /// 文件名留着——否则点一下就把刚起好的包名冲掉了。
     FileIn,
 }
 
@@ -947,10 +948,6 @@ pub enum InputKind {
         old: String,
     },
     GoTo,
-    /// 打包：文本是目标 zip 路径。
-    Pack,
-    /// 解包：文本是目标目录；列表是要解的压缩包。
-    Unpack(Vec<PathBuf>),
     /// 拖放确认：源已定，文本是目标目录。
     Drop {
         sources: Vec<PathBuf>,
@@ -961,11 +958,10 @@ pub enum InputKind {
 impl InputKind {
     /// 这个输入框要不要快捷目标区，以及写回时的语义。
     ///
-    /// 复制 / 移动走的是专门的 [`crate::ui::open_transfer`]，不在这张表里。
+    /// 复制 / 移动、压缩 / 解压缩走的是专门的对话框，不在这张表里。
     pub fn dest_mode(&self) -> DestMode {
         match self {
-            InputKind::GoTo | InputKind::Unpack(_) | InputKind::Drop { .. } => DestMode::Dir,
-            InputKind::Pack => DestMode::FileIn,
+            InputKind::GoTo | InputKind::Drop { .. } => DestMode::Dir,
             InputKind::MkDir | InputKind::NewFile | InputKind::Rename { .. } => DestMode::None,
         }
     }
@@ -1140,6 +1136,13 @@ pub struct Dialogs {
     pub transfer_copy: Cell<bool>,
     /// 这次要搬的东西。对话框弹出时定下，期间面板的选择再变也不影响。
     pub transfer_targets: RefCell<Vec<PathBuf>>,
+    /// 只搬一项时预选的那段（新名字的主名，字符索引）；`None` 全选。
+    pub transfer_select: Cell<Option<(usize, usize)>>,
+    /// 带目标路径的对话框里「← 左栏 | 右栏 →」开关：0 左、1 右。同一时刻只有一个
+    /// 模态对话框，共用一份。
+    pub dest_side: Signal<usize>,
+    /// 压缩 / 解压缩对话框。
+    pub archive: crate::archive_dlg::ArchiveState,
     pub input_hint: Signal<String>,
     pub input_text: Signal<String>,
     /// 输入框打开时的预置选区（字符索引）；`None` 全选。重命名只选主名用。
@@ -1175,6 +1178,9 @@ impl Dialogs {
             transfer_dest: signal(String::new()),
             transfer_copy: Cell::new(true),
             transfer_targets: RefCell::new(Vec::new()),
+            transfer_select: Cell::new(None),
+            dest_side: signal(1),
+            archive: crate::archive_dlg::ArchiveState::new(),
             input_hint: signal(String::new()),
             input_text: signal(String::new()),
             input_select: std::cell::Cell::new(None),
@@ -1369,6 +1375,9 @@ pub struct AppCtx {
     /// 最近用过的复制 / 移动目标（新的在前，去重，上限 [`DEST_HISTORY`]）。
     /// 搬东西常常是"再往同一个地方搬一次"，这份表比重新翻目录快得多。
     pub dest_history: RefCell<Vec<PathBuf>>,
+    /// 提交时就定好冲突怎么处理的任务（解压缩对话框选了覆盖 / 跳过）：它们的冲突
+    /// 不弹窗，直接按这里答。任务结束即移除。
+    pub conflict_presets: RefCell<std::collections::HashMap<JobId, windfm_ops::Decision>>,
     /// 全局最近去过的目录（两栏、所有标签共用，存 `state/recent_dirs.toml`），供历史菜单。
     pub recent_dirs: RefCell<windfm_core::history::RecentDirs>,
     /// 搜索窗的条件、结果与进度（窗口关了也留着，重开接着看）。
@@ -1577,6 +1586,7 @@ impl AppCtx {
             theme: RefCell::new(None),
             closed_tabs: [RefCell::new(Vec::new()), RefCell::new(Vec::new())],
             dest_history: RefCell::new(Vec::new()),
+            conflict_presets: RefCell::new(std::collections::HashMap::new()),
             search: crate::search::SearchState::with_history(session.search_history.clone()),
             update,
             recent_dirs: RefCell::new(recent_dirs),
@@ -2694,12 +2704,17 @@ impl AppCtx {
                 }
             }
             JobEvent::Conflict {
+                id,
                 path,
                 source_size,
                 target_size,
                 reply,
-                ..
             } => {
+                // 提交时就定好了怎么处理冲突（解压缩对话框里选的覆盖 / 跳过）：不问
+                if let Some(d) = self.conflict_presets.borrow().get(&id) {
+                    let _ = reply.send((*d, true));
+                    return;
+                }
                 *self.dialogs.conflict_reply.borrow_mut() = Some(reply);
                 self.dialogs.conflict_text.set(format!(
                     "目标已存在：\n{}\n\n源 {}，目标 {}",
@@ -2740,6 +2755,7 @@ impl AppCtx {
                 sources,
                 dest_dir,
             } => {
+                self.conflict_presets.borrow_mut().remove(&id);
                 if kind == JobKind::CalcSize {
                     self.finish_size_job(ctx, id, stats);
                     return;
@@ -2998,6 +3014,7 @@ impl AppCtx {
             kind: JobKind::CalcSize,
             sources: vec![target],
             dest_dir: None,
+            rename: None,
         });
         self.job
             .size_jobs

@@ -96,8 +96,10 @@ commands! {
     // ---- 文件操作 ----
     Copy = "copy", "复制", tc = "cm_Copy";
     Move = "move", "移动", tc = "cm_RenMov";
-    Pack = "pack", "打包到 zip", tc = "cm_PackFiles";
-    Unpack = "unpack", "解包到目标栏", tc = "cm_UnpackFiles";
+    Pack = "pack", "压缩…", tc = "cm_PackFiles";
+    Unpack = "unpack", "解压缩…", tc = "cm_UnpackFiles";
+    UnpackSmartHere = "unpack.smart_here", "智能解压到本栏";
+    UnpackSmartOther = "unpack.smart_other", "智能解压到另一栏";
     Delete = "delete", "删除", tc = "cm_Delete";
     DeletePermanent = "delete_permanent", "永久删除";
     Rename = "rename", "重命名", tc = "cm_RenameOnly";

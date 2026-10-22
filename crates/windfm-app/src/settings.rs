@@ -79,7 +79,8 @@ pub struct SettingsUi {
     qs_initials: Signal<bool>,
     qs_pinyin: Signal<bool>,
     qs_stop_empty: Signal<bool>,
-    unpack_separate: Signal<bool>,
+    /// [`UnpackMode::index`]。
+    unpack_mode: Signal<usize>,
     archive_exts: Signal<String>,
     archive_external: Signal<String>,
     default_view: Signal<usize>,
@@ -140,7 +141,7 @@ impl SettingsUi {
             qs_initials: signal(true),
             qs_pinyin: signal(true),
             qs_stop_empty: signal(true),
-            unpack_separate: signal(true),
+            unpack_mode: signal(0),
             archive_exts: signal(String::new()),
             archive_external: signal(String::new()),
             default_view: signal(0),
@@ -266,7 +267,7 @@ impl SettingsUi {
                 }
             }
             PAGE_OPS => {
-                self.unpack_separate.set(c.unpack_separate_subdirs);
+                self.unpack_mode.set(c.unpack_mode.index());
                 self.archive_exts.set(c.archive_exts.join(", "));
                 self.archive_external
                     .set(c.archive_open_external_exts.join(", "));
@@ -375,6 +376,7 @@ impl SettingsUi {
             self.theme_mode.get(),
             self.accent.get(),
             self.titlebar.get(),
+            self.unpack_mode.get(),
         ];
         let bools = [
             self.show_hidden.get(),
@@ -388,7 +390,6 @@ impl SettingsUi {
             self.qs_initials.get(),
             self.qs_pinyin.get(),
             self.qs_stop_empty.get(),
-            self.unpack_separate.get(),
             self.size_everything.get(),
             self.zebra.get(),
             self.age_colors.get(),
@@ -467,7 +468,7 @@ impl SettingsUi {
         cfg.quick_search_initials = self.qs_initials.get();
         cfg.quick_search_pinyin = self.qs_pinyin.get();
         cfg.quick_search_stop_empty = self.qs_stop_empty.get();
-        cfg.unpack_separate_subdirs = self.unpack_separate.get();
+        cfg.unpack_mode = windfm_core::UnpackMode::from_index(self.unpack_mode.get());
         cfg.archive_exts = windfm_core::entry::parse_ext_list(&self.archive_exts.get());
         cfg.archive_open_external_exts =
             windfm_core::entry::parse_ext_list(&self.archive_external.get());
@@ -1409,7 +1410,7 @@ fn page_body(app: &Rc<AppCtx>, id: usize) -> Element {
                         ),
                         wide_item(
                             "当作压缩包的扩展名",
-                            "表里的文件可以进入、解包、预览；删掉某项它就只是普通文件。\
+                            "表里的文件可以进入、解压缩、预览；删掉某项它就只是普通文件。\
                              新加的扩展名按 zip 读（tar / 7z / rar 只认内置的名字）。\
                              点页头「恢复本页默认」回到出厂列表。",
                             Element::text_input(s.archive_exts, "")
@@ -1420,11 +1421,15 @@ fn page_body(app: &Rc<AppCtx>, id: usize) -> Element {
                     ],
                 ),
                 section(
-                    "解压",
-                    vec![switch_item(
-                        "一次解多个压缩包时各建子目录",
-                        "以压缩包名为子目录，避免文件混在一起。",
-                        s.unpack_separate,
+                    "解压缩",
+                    vec![item(
+                        "默认解压方式",
+                        "解压缩对话框打开时选中哪一种。智能：包里只有一个文件夹或文件就直接解出，\
+                         有多项就解到以包名命名的新文件夹。",
+                        form::choice(
+                            windfm_core::UnpackMode::ALL.iter().map(|m| m.label()).collect(),
+                            s.unpack_mode,
+                        ),
                     )],
                 ),
                 section(

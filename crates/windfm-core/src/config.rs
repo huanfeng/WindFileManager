@@ -51,6 +51,42 @@ impl SizeFormat {
     ];
 }
 
+/// 解压缩时内容落在哪（`config.toml` 的 `unpack_mode`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UnpackMode {
+    /// 包根下只有一项（一个目录或一个文件）就直接解到目标；有多项就解进以包名命名的
+    /// 新目录（重名时加 ` (2)`）——既不会把一堆散文件撒进目标目录，也不会套出
+    /// `foo\foo\` 这样的两层同名目录。Bandizip 的「智能解压」、7-Zip 的「消除重复根目录」
+    /// 都是这个意思。
+    #[default]
+    Smart,
+    /// 包里的内容直接落进目标目录（TC 的默认行为）。
+    Direct,
+    /// 总是解进以包名命名的子目录（已存在就合并进去）。
+    Subdir,
+}
+
+impl UnpackMode {
+    pub const ALL: [UnpackMode; 3] = [UnpackMode::Smart, UnpackMode::Direct, UnpackMode::Subdir];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            UnpackMode::Smart => "智能",
+            UnpackMode::Direct => "直接解到目标",
+            UnpackMode::Subdir => "解到同名子目录",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|m| *m == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
 /// 外部工具。占位符沿用 TC：`%P` 源目录、`%N` 光标文件名、`%S` 选中文件列表（加引号）、
 /// `%T` 目标目录、`%F` 光标文件完整路径。
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -156,15 +192,14 @@ pub struct Config {
     pub accent: String,
     /// 列表斑马纹（隔行淡底）。
     pub zebra: bool,
-    /// 一次解多个压缩包时各自解进以包名命名的子目录（TC 的 UnZIPSeparateSubdirs），
-    /// 不同包里的同名文件才不会互相覆盖；只解一个包时直接落到目标目录。
-    pub unpack_separate_subdirs: bool,
+    /// 解压缩对话框里「解压方式」的初始选择。免对话框的「智能解压」命令不看它。
+    pub unpack_mode: UnpackMode,
     /// 当压缩包看待的扩展名（出厂值见 [`DEFAULT_ARCHIVE_EXTS`]）。不在表里的就是普通文件；
     /// 想加新扩展名也行，按 zip 格式读（适合各种改了后缀的 zip），tar / 7z / rar
     /// 这些有自己格式的只认内置的那几个名字。多段扩展名（`tar.gz`）直接写。
     pub archive_exts: Vec<String>,
     /// Enter / 双击时交给系统关联程序打开、而不是展开的压缩包扩展名（如 `["apk"]`，
-    /// 给要安装它的人）。仍是压缩包：解包、预览、复制进出不变，「进入压缩包」
+    /// 给要安装它的人）。仍是压缩包：解压缩、预览、复制进出不变，「进入压缩包」
     /// （Ctrl+PageDown）可随时展开。
     pub archive_open_external_exts: Vec<String>,
     /// 快速预览里播放音频用哪个后端。`system`：系统解码（Windows 上是 Media Foundation，
@@ -292,7 +327,7 @@ impl Default for Config {
             accent: String::new(),
             // 默认不要斑马纹：行底已有悬停 / 选中两档淡色，再隔行铺一层就花了
             zebra: false,
-            unpack_separate_subdirs: true,
+            unpack_mode: UnpackMode::Smart,
             archive_exts: DEFAULT_ARCHIVE_EXTS.iter().map(|s| s.to_string()).collect(),
             archive_open_external_exts: Vec::new(),
             audio_backend: "system".into(),
@@ -441,8 +476,8 @@ impl ToolbarConfig {
             ToolbarItem::command("swap_panes", "交换两栏"),
             ToolbarItem::command("target_eq_source", "另一栏同步到本栏"),
             ToolbarItem::separator(),
-            ToolbarItem::command("pack", "打包到 zip"),
-            ToolbarItem::command("unpack", "解包到另一栏"),
+            ToolbarItem::command("pack", "压缩…"),
+            ToolbarItem::command("unpack", "解压缩…"),
         ]
     }
 }

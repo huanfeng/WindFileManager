@@ -412,6 +412,7 @@ mod tests {
             kind: JobKind::Copy,
             sources: vec![d.join("src")],
             dest_dir: Some(d.join("dst")),
+            rename: None,
         });
         let (cancelled, n, _) = drain(&rx, |_| (Decision::Skip, false));
         assert!(!cancelled);
@@ -433,6 +434,55 @@ mod tests {
     }
 
     #[test]
+    fn 单个源复制移动可顺带改名() {
+        let d = temp("rename-on-copy");
+        tree(&d);
+        fs::create_dir(d.join("dst")).unwrap();
+        let (e, rx) = engine();
+        // 目录复制改名：子项跟着落到新名字下
+        e.submit(JobSpec {
+            kind: JobKind::Copy,
+            sources: vec![d.join("src")],
+            dest_dir: Some(d.join("dst")),
+            rename: Some("copy".into()),
+        });
+        let (cancelled, n, _) = drain(&rx, |_| (Decision::Skip, false));
+        assert!(!cancelled && n == 0);
+        assert_eq!(fs::read(d.join("dst/copy/sub/b.txt")).unwrap(), b"bb");
+        assert!(!d.join("dst/src").exists());
+        // 同目录复制成另一个名字（"复制一份改个名"）
+        e.submit(JobSpec {
+            kind: JobKind::Copy,
+            sources: vec![d.join("src/a.txt")],
+            dest_dir: Some(d.join("src")),
+            rename: Some("a2.txt".into()),
+        });
+        drain(&rx, |_| (Decision::Skip, false));
+        assert_eq!(fs::read(d.join("src/a2.txt")).unwrap(), b"aaaa");
+        // 文件移动改名
+        e.submit(JobSpec {
+            kind: JobKind::Move,
+            sources: vec![d.join("src/a2.txt")],
+            dest_dir: Some(d.join("dst")),
+            rename: Some("moved.txt".into()),
+        });
+        drain(&rx, |_| (Decision::Skip, false));
+        assert_eq!(fs::read(d.join("dst/moved.txt")).unwrap(), b"aaaa");
+        assert!(!d.join("src/a2.txt").exists());
+        // 多个源时改名不生效
+        e.submit(JobSpec {
+            kind: JobKind::Copy,
+            sources: vec![d.join("src/a.txt"), d.join("src/sub")],
+            dest_dir: Some(d.join("dst")),
+            rename: Some("x".into()),
+        });
+        drain(&rx, |_| (Decision::Skip, false));
+        assert!(d.join("dst/a.txt").exists() && d.join("dst/sub/b.txt").exists());
+        assert!(!d.join("dst/x").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn 复制目录保留目录自身的修改时间() {
         let d = temp("copy-dir-mtime");
         tree(&d);
@@ -449,6 +499,7 @@ mod tests {
             kind: JobKind::Copy,
             sources: vec![d.join("src")],
             dest_dir: Some(d.join("dst")),
+            rename: None,
         });
         let (cancelled, n, _) = drain(&rx, |_| (Decision::Skip, false));
         assert!(!cancelled);
@@ -476,6 +527,7 @@ mod tests {
             kind: JobKind::Copy,
             sources: sources.clone(),
             dest_dir: Some(d.join("dst")),
+            rename: None,
         });
 
         // 等它真的开始搬，再按暂停
@@ -543,6 +595,7 @@ mod tests {
             kind: JobKind::Copy,
             sources,
             dest_dir: Some(d.join("dst")),
+            rename: None,
         });
         e.set_paused(id2, true);
         e.cancel(id2);
@@ -563,6 +616,7 @@ mod tests {
             kind: JobKind::Copy,
             sources: vec![d.join("a.txt")],
             dest_dir: Some(d.join("dst")),
+            rename: None,
         };
         e.submit(spec.clone());
         let mut asked = 0;
@@ -601,6 +655,7 @@ mod tests {
             kind: JobKind::Copy,
             sources: vec![d.join("newer.txt"), d.join("older.txt")],
             dest_dir: Some(d.join("dst")),
+            rename: None,
         });
         let (cancelled, n, _) = drain(&rx, |_| (Decision::OverwriteOlder, true));
         assert!(!cancelled);
@@ -628,6 +683,7 @@ mod tests {
             kind: JobKind::Move,
             sources: vec![d.join("newer.txt"), d.join("older.txt")],
             dest_dir: Some(d.join("dst")),
+            rename: None,
         });
         let (cancelled, n, _) = drain(&rx, |_| (Decision::OverwriteOlder, true));
         assert!(!cancelled);
@@ -661,6 +717,7 @@ mod tests {
             kind: JobKind::Copy,
             sources: vec![d.join("a.txt"), d.join("b.txt"), d.join("c.txt")],
             dest_dir: Some(d.join("dst")),
+            rename: None,
         });
         let mut asked = 0;
         let (cancelled, n, _) = drain(&rx, |_| {
@@ -691,6 +748,7 @@ mod tests {
             kind: JobKind::Move,
             sources: vec![d.join("b.txt"), d.join("c.txt")],
             dest_dir: Some(d.join("dst")),
+            rename: None,
         });
         let (cancelled, _, _) = drain(&rx, |_| (Decision::Cancel, false));
         assert!(cancelled);
@@ -716,6 +774,7 @@ mod tests {
             kind: JobKind::Copy,
             sources: vec![d.join("a.txt")],
             dest_dir: Some(d.join("dst")),
+            rename: None,
         });
         let cancelled = loop {
             match rx.recv_timeout(Duration::from_secs(10)).expect("事件超时") {
@@ -739,6 +798,7 @@ mod tests {
             kind: JobKind::Move,
             sources: vec![d.join("src")],
             dest_dir: Some(d.join("dst")),
+            rename: None,
         });
         let (cancelled, n, _) = drain(&rx, |_| (Decision::Skip, false));
         assert!(!cancelled && n == 0);
@@ -756,6 +816,7 @@ mod tests {
             kind: JobKind::DeletePermanent,
             sources: vec![d.join("src")],
             dest_dir: None,
+            rename: None,
         });
         let (_, n, errs) = drain(&rx, |_| (Decision::Skip, false));
         assert_eq!(n, 0, "{errs:?}");
@@ -773,6 +834,7 @@ mod tests {
             kind: JobKind::Copy,
             sources: vec![d.join("a.txt")],
             dest_dir: Some(d.clone()),
+            rename: None,
         });
         let (_, n, errs) = drain(&rx, |_| (Decision::Overwrite, true));
         assert_eq!(n, 1, "{errs:?}");
@@ -809,6 +871,7 @@ mod tests {
             kind: JobKind::Copy,
             sources: vec![z.clone()],
             dest_dir: Some(d.join("out")),
+            rename: None,
         });
         let (_, n, errs) = drain(&rx, |_| (Decision::Skip, false));
         assert_eq!(n, 0, "{errs:?}");
@@ -822,6 +885,7 @@ mod tests {
             kind: JobKind::Copy,
             sources: vec![z.clone()],
             dest_dir: Some(d.join("out")),
+            rename: None,
         });
         let (_, n, errs) = drain(&rx, |_| (Decision::Overwrite, true));
         assert_eq!(n, 0, "{errs:?}");
@@ -833,6 +897,7 @@ mod tests {
             kind: JobKind::Move,
             sources: vec![z.clone()],
             dest_dir: Some(d.join("moved")),
+            rename: None,
         });
         let (_, n, errs) = drain(&rx, |_| (Decision::Skip, false));
         assert_eq!(n, 0, "{errs:?}");
@@ -846,6 +911,7 @@ mod tests {
             kind: JobKind::DeletePermanent,
             sources: vec![moved.clone()],
             dest_dir: None,
+            rename: None,
         });
         let (_, n, errs) = drain(&rx, |_| (Decision::Skip, false));
         assert_eq!(n, 0, "{errs:?}");
@@ -853,7 +919,37 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
-    /// 组合 provider：整棵树复制进 zip（打包）、冲突覆盖、再从包里移出、包内自底向上删除。
+    /// 「压缩后删除源」= 移动进 zip：rename 跨不进包，走复制 + 删源；单项还能顺带改名。
+    #[test]
+    fn 移动进压缩包后源被删除() {
+        let d = temp("zipmove");
+        tree(&d);
+        let z = d.join("out.zip");
+        windfm_vfs::create_empty_zip(&z).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let e = Engine::new(windfm_vfs::composite(), move |ev| {
+            let _ = tx.send(ev);
+        });
+        e.submit(JobSpec {
+            kind: JobKind::Move,
+            sources: vec![d.join("src")],
+            dest_dir: Some(z.clone()),
+            rename: Some("renamed".into()),
+        });
+        let (_, n, errs) = drain(&rx, |_| (Decision::Skip, false));
+        assert_eq!(n, 0, "{errs:?}");
+        assert!(!d.join("src").exists(), "源应已删除");
+        let vfs = windfm_vfs::composite();
+        let mut s = String::new();
+        vfs.open_read(&z.join("renamed/sub/b.txt"))
+            .unwrap()
+            .read_to_string(&mut s)
+            .unwrap();
+        assert_eq!(s, "bb");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// 组合 provider：整棵树复制进 zip（压缩）、冲突覆盖、再从包里移出、包内自底向上删除。
     #[test]
     fn 复制进压缩包再移出与删除() {
         let d = temp("zipw");
@@ -871,6 +967,7 @@ mod tests {
             kind: JobKind::Copy,
             sources: vec![d.join("src")],
             dest_dir: Some(z.clone()),
+            rename: None,
         });
         let (_, n, errs) = drain(&rx, |_| (Decision::Skip, false));
         assert_eq!(n, 0, "{errs:?}");
@@ -898,6 +995,7 @@ mod tests {
             kind: JobKind::Copy,
             sources: vec![d.join("src/a.txt")],
             dest_dir: Some(z.join("src")),
+            rename: None,
         });
         let (_, n, errs) = drain(&rx, |_| (Decision::Overwrite, false));
         assert_eq!(n, 0, "{errs:?}");
@@ -919,6 +1017,7 @@ mod tests {
             kind: JobKind::Move,
             sources: vec![z.join("src/a.txt")],
             dest_dir: Some(d.join("dst")),
+            rename: None,
         });
         let (_, n, errs) = drain(&rx, |_| (Decision::Skip, false));
         assert_eq!(n, 0, "{errs:?}");
@@ -930,6 +1029,7 @@ mod tests {
             kind: JobKind::DeletePermanent,
             sources: vec![z.join("src")],
             dest_dir: None,
+            rename: None,
         });
         let (_, n, errs) = drain(&rx, |_| (Decision::Skip, false));
         assert_eq!(n, 0, "{errs:?}");
@@ -967,6 +1067,7 @@ mod tests {
             kind: JobKind::CalcSize,
             sources: vec![d.join("src")],
             dest_dir: None,
+            rename: None,
         });
         loop {
             if let JobEvent::Finished { stats, .. } = rx.recv().unwrap() {
@@ -986,6 +1087,7 @@ mod tests {
             kind: JobKind::CalcSize,
             sources: vec![d.join("src")],
             dest_dir: None,
+            rename: None,
         });
         loop {
             if let JobEvent::Finished { stats, .. } = rx.recv().unwrap() {
@@ -1006,6 +1108,7 @@ mod tests {
             kind: JobKind::Copy,
             sources: vec![d.join("src")],
             dest_dir: Some(d.join("src/sub")),
+            rename: None,
         });
         let (_, n, errs) = drain(&rx, |_| (Decision::Skip, false));
         assert_eq!(n, 1);
@@ -1033,6 +1136,7 @@ mod tests {
             kind: JobKind::Copy,
             sources: vec![PathBuf::from(r"D:\a")],
             dest_dir: Some(PathBuf::from(r"D:\b")),
+            rename: None,
         };
         assert_eq!(volumes_of(&spec), vec!["D".to_string()]);
 
@@ -1040,6 +1144,7 @@ mod tests {
             kind: JobKind::Copy,
             sources: vec![PathBuf::from(r"D:\a")],
             dest_dir: Some(PathBuf::from(r"E:\b")),
+            rename: None,
         };
         assert_eq!(volumes_of(&cross), vec!["D".to_string(), "E".to_string()]);
     }
@@ -1068,6 +1173,7 @@ mod tests {
             kind,
             sources: vec![PathBuf::from(src)],
             dest_dir: dst.map(PathBuf::from),
+            rename: None,
         };
         Queued {
             id: JobId(id),
@@ -1168,11 +1274,13 @@ mod tests {
             kind: JobKind::Copy,
             sources: vec![d.join("s1")],
             dest_dir: Some(d.join("dst1")),
+            rename: None,
         });
         e.submit(JobSpec {
             kind: JobKind::Copy,
             sources: vec![d.join("s2")],
             dest_dir: Some(d.join("dst2")),
+            rename: None,
         });
 
         // 两个都得完成（各自发一次 Finished）
@@ -1342,6 +1450,7 @@ mod tests {
             kind: JobKind::DeletePermanent,
             sources: vec![p],
             dest_dir: None,
+            rename: None,
         });
     }
 
@@ -1438,6 +1547,7 @@ mod tests {
             kind: JobKind::Copy,
             sources: vec![d.join("src")],
             dest_dir: Some(d.join("locked")),
+            rename: None,
         });
         let (cancelled, errors, asks) = drain_admin(&rx, (crate::AdminDecision::Continue, true));
         assert!(!cancelled);
@@ -1469,6 +1579,7 @@ mod tests {
             kind: JobKind::Move,
             sources: vec![root.clone()],
             dest_dir: Some(d.join("dst")),
+            rename: None,
         });
         let (cancelled, errors, asks) = drain_admin(&rx, (crate::AdminDecision::Continue, true));
         assert!(!cancelled);

@@ -175,6 +175,56 @@ fn locate(path: &Path) -> io::Result<(PathBuf, String, Format)> {
     Ok((archive, rel, fmt))
 }
 
+/// 往 zip 里写条目时的压缩级别。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ZipLevel {
+    /// 不压缩，只存储：最快，适合本就压过的图片、视频。
+    Store,
+    Fast,
+    /// deflate 的默认级别（6）。
+    #[default]
+    Normal,
+    Best,
+}
+
+impl ZipLevel {
+    fn options(self, o: SimpleFileOptions) -> SimpleFileOptions {
+        match self {
+            ZipLevel::Store => o.compression_method(zip::CompressionMethod::Stored),
+            ZipLevel::Fast => o.compression_level(Some(1)),
+            ZipLevel::Normal => o,
+            ZipLevel::Best => o.compression_level(Some(9)),
+        }
+    }
+}
+
+/// 各个包的压缩级别（键是规范化后的包路径）。
+///
+/// 做成进程级登记而不是 `Vfs::create` 的参数：条目是复制引擎经通用的 `create_with`
+/// 一个个写进去的，引擎不知道（也不该知道）目标是 zip。压缩对话框提交任务前登记一次，
+/// 之后往这个包里写的条目都按它来；没登记的包按默认级别。
+static ZIP_LEVELS: Mutex<Option<HashMap<String, ZipLevel>>> = Mutex::new(None);
+
+fn level_key(archive: &Path) -> String {
+    archive.to_string_lossy().replace('/', "\\").to_lowercase()
+}
+
+/// 登记往 `archive` 里写条目时用的压缩级别。
+pub fn set_zip_level(archive: &Path, level: ZipLevel) {
+    if let Ok(mut g) = ZIP_LEVELS.lock() {
+        g.get_or_insert_with(HashMap::new)
+            .insert(level_key(archive), level);
+    }
+}
+
+fn zip_level(archive: &Path) -> ZipLevel {
+    ZIP_LEVELS
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref()?.get(&level_key(archive)).copied())
+        .unwrap_or_default()
+}
+
 /// 新建一个空 zip（只有结尾记录）。已存在则报错。
 pub fn create_empty_zip(path: &Path) -> io::Result<()> {
     let f = OpenOptions::new().write(true).create_new(true).open(path)?;
@@ -848,8 +898,8 @@ impl Vfs for ArchiveFs {
         }
         let file = OpenOptions::new().read(true).write(true).open(&archive)?;
         let mut w = ZipWriter::new_append(file).map_err(zip_err)?;
-        w.start_file(rel, zip_options(modified, size_hint))
-            .map_err(zip_err)?;
+        let opts = zip_level(&archive).options(zip_options(modified, size_hint));
+        w.start_file(rel, opts).map_err(zip_err)?;
         Ok(Box::new(ZipEntryWriter {
             w: Some(w),
             done: false,
@@ -1052,6 +1102,28 @@ mod tests {
         // 删除是删文件，不是清空包
         fs.remove_file(&z2).unwrap();
         assert!(!z2.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn zip_按登记的级别压缩() {
+        let d = temp("ziplevel");
+        let fs = CompositeFs::new();
+        let data = vec![b'a'; 64 * 1024];
+        let mut sizes = Vec::new();
+        for (name, level) in [("store.zip", ZipLevel::Store), ("best.zip", ZipLevel::Best)] {
+            let z = d.join(name);
+            create_empty_zip(&z).unwrap();
+            set_zip_level(&z, level);
+            let mut w = fs.create(&z.join("a.txt")).unwrap();
+            w.write_all(&data).unwrap();
+            w.flush().unwrap();
+            drop(w);
+            assert_eq!(read_all(&fs, &z.join("a.txt")).len(), data.len());
+            sizes.push(std::fs::metadata(&z).unwrap().len());
+        }
+        assert!(sizes[0] > data.len() as u64, "存储不压缩：{sizes:?}");
+        assert!(sizes[1] < 4096, "最高级别把重复字节压得很小：{sizes:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

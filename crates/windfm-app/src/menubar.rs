@@ -37,6 +37,8 @@ const MENUS: &[MenuDef] = &[
             Some(Command::Move),
             Some(Command::Pack),
             Some(Command::Unpack),
+            Some(Command::UnpackSmartHere),
+            Some(Command::UnpackSmartOther),
             Some(Command::Rename),
             Some(Command::MkDir),
             Some(Command::NewFile),

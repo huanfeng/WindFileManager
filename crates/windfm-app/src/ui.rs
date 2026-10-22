@@ -406,13 +406,17 @@ fn inline_rename_layer(app: Rc<AppCtx>, idx: usize) -> Element {
 
 fn preview_column(app: Rc<AppCtx>) -> Element {
     let app_prev = app.clone();
-    Element::col().fill().weight(1.0).bg_role(Role::Surface).child(
-        // host_signal 是普通列容器：`list_signal` 是滚动容器，按无限高测子元素，
-        // 预览正文的 `fill` 会塌成 0 高（只剩标题一行）。
-        Element::host_signal(app.preview, move |p| preview::build(&app_prev, p))
-            .fill()
-            .weight(1.0),
-    )
+    Element::col()
+        .fill()
+        .weight(1.0)
+        .bg_role(Role::Surface)
+        .child(
+            // host_signal 是普通列容器：`list_signal` 是滚动容器，按无限高测子元素，
+            // 预览正文的 `fill` 会塌成 0 高（只剩标题一行）。
+            Element::host_signal(app.preview, move |p| preview::build(&app_prev, p))
+                .fill()
+                .weight(1.0),
+        )
 }
 
 /// 活动栏顶上那条强调色细线的高度。
@@ -828,11 +832,14 @@ pub(crate) fn dialog_footer(ok_label: &str, ok: impl FnMut(&mut EventCtx) + 'sta
         .child(Element::button(ok_label.to_string()).small().on_click(ok))
 }
 
-/// 复制 / 移动对话框：一个目标路径输入框，外加几条"少打字"的通路——另一栏、本栏、
+/// 复制 / 移动对话框：一个目标路径输入框，外加几条"少打字"的通路——左栏 / 右栏开关、
 /// 最近去过的目标、常用目录、系统的选目录框。
 ///
 /// 为什么不沿用那个通用的单行输入框：搬东西时最费事的从来不是敲确认，而是把目标
 /// 路径找出来。TC 在这里给了一排快捷入口，实测能省掉绝大多数手打。
+///
+/// 只搬一项时输入框里是「目标目录\名字」，名字（主名）预先选中：直接打字就是
+/// 复制 / 移动的同时改名，省掉落地后再 F2 的那一趟。多项时只有目录。
 pub fn open_transfer(
     app: &Rc<AppCtx>,
     ctx: &mut EventCtx,
@@ -842,13 +849,48 @@ pub fn open_transfer(
 ) {
     let d = &app.dialogs;
     d.transfer_copy.set(copy);
+    let single_name = match targets.as_slice() {
+        [one] => one.file_name().map(|n| n.to_string_lossy().into_owned()),
+        _ => None,
+    };
+    let is_dir = targets.len() == 1 && app.is_dir(&targets[0]);
     *d.transfer_targets.borrow_mut() = targets;
-    d.transfer_dest.set(dest.to_string_lossy().into_owned());
+    match single_name {
+        Some(name) => {
+            let text = dest.join(&name).to_string_lossy().into_owned();
+            d.transfer_select
+                .set(Some(name_selection(&text, &name, is_dir)));
+            d.transfer_dest.set(text);
+        }
+        None => {
+            d.transfer_select.set(None);
+            d.transfer_dest.set(dest.to_string_lossy().into_owned());
+        }
+    }
+    // 复制 / 移动的目标默认是另一栏
+    set_dest_side(app, AppCtx::other(app.active_pane()));
     let app2 = app.clone();
     let title = if copy { "复制" } else { "移动" };
     ctx.open_window(
-        dialog_window(title, 560, 300, "windfm.transfer").content(move || transfer_content(app2)),
+        dialog_window(title, 600, 300, "windfm.transfer")
+            .on_shortcut(dest_side_keys(app))
+            .content(move || transfer_content(app2)),
     );
+}
+
+/// 输入框里预选的那段（字符索引）：末尾那个名字的主名；目录与没有扩展名的选整个名字。
+fn name_selection(text: &str, name: &str, is_dir: bool) -> (usize, usize) {
+    let end = text.chars().count();
+    let start = end - name.chars().count();
+    let stem = if is_dir {
+        None
+    } else {
+        windfm_core::stem_range(name)
+    };
+    match stem {
+        Some((_, e)) => (start, start + e),
+        None => (start, end),
+    }
 }
 
 fn transfer_content(app: Rc<AppCtx>) -> Element {
@@ -862,81 +904,109 @@ fn transfer_content(app: Rc<AppCtx>) -> Element {
         .first()
         .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
         .unwrap_or_default();
+    let verb = if copy { "复制" } else { "移动" };
     let head = if n == 1 {
-        format!("{} {what} 到：", if copy { "复制" } else { "移动" })
+        format!("{verb} {what} 到（可直接改名）：")
     } else {
-        format!(
-            "{} {what} 等 {n} 项到：",
-            if copy { "复制" } else { "移动" }
-        )
+        format!("{verb} {what} 等 {n} 项到：")
     };
 
-    // 复制 / 移动的源就是活动栏，快捷区的"本栏"因此相对它。
+    // 复制 / 移动的源就是活动栏
     let pane = app.active_pane();
+    let mode = if n == 1 {
+        DestMode::FileIn
+    } else {
+        DestMode::Dir
+    };
     let app_ok = app.clone();
     let submit = move |ctx: &mut EventCtx| transfer_ok(&app_ok, ctx);
     let submit2 = submit.clone();
 
     let input = Element::text_input(text, "目标目录")
         .width_match()
-        .autofocus_take_select_all()
         .on_submit(move |ctx| submit(ctx));
+    let input = match d.transfer_select.get() {
+        Some((s, e)) => input.autofocus().select_range(s, e),
+        None => input.autofocus_take_select_all(),
+    };
 
     let body = Element::col()
         .width_match()
         .spacing(8)
         .child(Element::label(head).width_match().fg_role(Role::TextMuted))
-        .child(input)
-        .child(dest_picker(&app, text, DestMode::Dir, pane));
-    dialog_body(
-        body,
-        dialog_footer(if copy { "复制" } else { "移动" }, move |ctx| {
-            submit2(ctx)
-        }),
-    )
+        .child(dest_row(&app, text, mode, Some(pane), input))
+        .child(dest_list(&app, text, mode));
+    dialog_body(body, dialog_footer(verb, move |ctx| submit2(ctx)))
 }
 
-/// 目标目录的快捷入口：一排按钮（另一栏 / 本栏 / 浏览…）+ 一列最近去过与常用目录。
-///
-/// 搬东西、解包、跳转，最费事的从来不是敲确定，而是把目标路径找出来。TC 在这里给了
-/// 一排快捷入口，实测能省掉绝大多数手打，所以凡是"要一个目标目录"的对话框都挂上它。
-///
-/// `pane` 是"本栏 / 另一栏"两个按钮相对的那一栏。取参数而不是就地读
-/// `active_pane()`：拖放确认框的目标栏未必是活动栏，读活动栏会把两个按钮都指错。
-fn dest_picker(app: &Rc<AppCtx>, text: Signal<String>, mode: DestMode, pane: usize) -> Element {
-    let cur_dir = app.pane(pane).borrow().path.clone();
-    let other_dir = app.pane(AppCtx::other(pane)).borrow().path.clone();
+/// 目标栏开关的初值：`pane` 那一栏（0 左、1 右）。打开带 [`dest_row`] 的对话框前调。
+pub(crate) fn set_dest_side(app: &AppCtx, pane: usize) {
+    app.dialogs.dest_side.set(pane.min(1));
+}
 
-    let jump = |p: PathBuf| {
-        move |ctx: &mut EventCtx| {
-            apply_dest(text, &p, mode);
-            ctx.mark_dirty_all();
+/// 对话框窗口的快捷键：Alt+← / Alt+→ 把目标切到左栏 / 右栏。
+///
+/// 挂在窗口上而不是输入框上：焦点在哪个控件都该能切；输入框把 Alt+方向键放行
+/// （windui 的 `TextInput` 不当它是编辑键），所以打字途中也按得到。
+pub(crate) fn dest_side_keys(
+    app: &Rc<AppCtx>,
+) -> impl FnMut(&mut windui::event::ShortcutCtx, windui::event::KeyEvent) -> bool + 'static {
+    let side = app.dialogs.dest_side;
+    move |_sc, ev| {
+        if !ev.pressed || !ev.alt || ev.ctrl || ev.shift {
+            return false;
+        }
+        let to = match ev.key {
+            windui::event::Key::Left => 0,
+            windui::event::Key::Right => 1,
+            _ => return false,
+        };
+        side.set(to);
+        windui::anim::request_repaint();
+        true
+    }
+}
+
+/// 目标那一行：「← 左栏 | 右栏 →」开关 + 路径输入框 + 浏览…
+///
+/// 开关按**屏幕上的位置**叫左栏 / 右栏，而不是「本栏 / 另一栏」：后者每次都得先想
+/// 一下"本"是哪边，前者看一眼就知道。`src` 是源所在的那一栏，那一段带个「源」字，
+/// 免得把东西往自己身上搬还不自知；跳转这类没有源的传 `None`。
+///
+/// 切换只换目录段：`FileIn`（压缩包名、复制时的新名字）末尾那个名字留着。
+pub(crate) fn dest_row(
+    app: &Rc<AppCtx>,
+    text: Signal<String>,
+    mode: DestMode,
+    src: Option<usize>,
+    input: Element,
+) -> Element {
+    let side = app.dialogs.dest_side;
+    // 搜索结果栏没有自己的目录：取光标项所在目录（见 work_dir）
+    let dirs = [0, 1].map(|i| app.work_dir(i));
+    let seg = |i: usize, name: &str| {
+        if src == Some(i) {
+            format!("{name} · 源")
+        } else {
+            name.to_string()
         }
     };
     let app_browse = app.clone();
-    let quick = Element::row()
+    Element::row()
         .width_match()
         .spacing(6)
         .cross(Align::Center)
         .child(
-            Element::button("另一栏")
-                .small()
-                .outline_soft()
-                .neutral()
+            Element::segmented(vec![seg(0, "← 左栏"), seg(1, "右栏 →")], side)
+                .font_size(12.0)
                 .focusable(false)
-                .tooltip(other_dir.to_string_lossy().into_owned())
-                .on_click(jump(other_dir)),
+                .tooltip(format!(
+                    "左栏：{}\n右栏：{}\nAlt+← / Alt+→ 切换",
+                    dirs[0].display(),
+                    dirs[1].display()
+                )),
         )
-        .child(
-            Element::button("本栏")
-                .small()
-                .outline_soft()
-                .neutral()
-                .focusable(false)
-                .tooltip(cur_dir.to_string_lossy().into_owned())
-                .on_click(jump(cur_dir.clone())),
-        )
-        .child(Element::flex_spacer())
+        .child(input.weight(1.0))
         .child(
             Element::button("浏览…")
                 .small()
@@ -967,14 +1037,73 @@ fn dest_picker(app: &Rc<AppCtx>, text: Signal<String>, mode: DestMode, pane: usi
                             apply_dest(text, &p, mode);
                             // 这个回调在事件分发完全返回之后才跑，手里没有 ctx，
                             // 补不上 mark_dirty_all——用无 ctx 的自由函数请求重绘。
-                            // 不补的话新路径能否上屏全靠"点按钮那下本来就脏了"的巧合。
                             windui::anim::request_repaint();
                         }
                     });
                 }),
-        );
+        )
+        .child(
+            Element::leaf()
+                .widget(SideSync {
+                    side,
+                    last: side.get(),
+                    text,
+                    dirs,
+                    mode,
+                })
+                .size(0, 0)
+                .reactive(),
+        )
+}
 
-    // 最近去过的目标 + 常用目录：点一下即填入
+/// 盯着目标栏开关：一变就把那一栏的目录写进输入框。
+///
+/// 分段控件只改信号、不给回调；Alt+←/→ 也只改信号。两条路汇到这里，写回逻辑只有一份。
+struct SideSync {
+    side: Signal<usize>,
+    last: usize,
+    text: Signal<String>,
+    /// 对话框打开时两栏的目录（模态期间不会变）。
+    dirs: [PathBuf; 2],
+    mode: DestMode,
+}
+
+impl windui::core::Widget for SideSync {
+    fn measure(
+        &self,
+        _avail: windui::geometry::Size,
+        _style: &windui::style::Style,
+        _text: &mut dyn windui::text::TextEngine,
+    ) -> windui::geometry::Size {
+        windui::geometry::Size::new(0, 0)
+    }
+
+    fn on_update(&mut self, ctx: &mut EventCtx) {
+        let s = self.side.get().min(1);
+        if s != self.last {
+            self.last = s;
+            apply_dest(self.text, &self.dirs[s], self.mode);
+            ctx.mark_dirty_all();
+        }
+    }
+
+    fn paint(
+        &self,
+        _bounds: windui::geometry::Rect,
+        _content: windui::geometry::Rect,
+        _focused: bool,
+        _enabled: bool,
+        _canvas: &mut dyn windui::render::Canvas,
+        _style: &windui::style::Style,
+    ) {
+    }
+}
+
+/// 最近去过的目标 + 常用目录：点一下即填入输入框。
+///
+/// 搬东西、解压缩、跳转，最费事的从来不是敲确定，而是把目标路径找出来，所以凡是
+/// "要一个目标目录"的对话框都挂上它。
+pub(crate) fn dest_list(app: &Rc<AppCtx>, text: Signal<String>, mode: DestMode) -> Element {
     let mut recent = Element::col().width_match().spacing(2);
     // 去重：刚去过的常用目录否则两处各占一行（一条最近、一条常用）。
     let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
@@ -1005,16 +1134,13 @@ fn dest_picker(app: &Rc<AppCtx>, text: Signal<String>, mode: DestMode, pane: usi
                 .font_size(12.0),
         );
     }
-
-    Element::col().width_match().spacing(8).child(quick).child(
-        Element::scroll()
-            .width_match()
-            .height(DEST_LIST_H)
-            .bg_role(Role::Surface)
-            .border_role(Role::Divider, 1)
-            .corner(6.0)
-            .child(recent.padding(4)),
-    )
+    Element::scroll()
+        .width_match()
+        .height(DEST_LIST_H)
+        .bg_role(Role::Surface)
+        .border_role(Role::Divider, 1)
+        .corner(6.0)
+        .child(recent.padding(4))
 }
 
 /// 快捷目标区里那列候选的高度。
@@ -1112,7 +1238,48 @@ fn transfer_ok(app: &Rc<AppCtx>, ctx: &mut EventCtx) {
     let pane = app.active_pane();
     let base = app.pane(pane).borrow().path.clone();
     let dest = crate::commands::expand_path(&text, &base);
+    if let [src] = targets.as_slice() {
+        let src_name = src.file_name().unwrap_or_default().to_os_string();
+        let (dir, rename) = split_transfer_dest(&dest, &text, &src_name, |p| app.is_dir(p));
+        commands::submit_transfer_as(app, copy, targets, dir, rename);
+        return;
+    }
     commands::submit_transfer(app, ctx, copy, targets, dest);
+}
+
+/// 单项复制 / 移动时输入框里那条路径拆成「目标目录 + 新名字」。
+///
+/// - 末段与源同名（没改名，大小写不计）：目标目录是它的父目录，不改名——即便那里
+///   已有同名目录也是"合并进去"，不能当成"放进那个目录里"套出两层。
+/// - 末尾带分隔符、或末段是一个已存在的目录：放进这个目录，不改名（TC 的行为）。
+/// - 否则末段就是新名字。
+fn split_transfer_dest(
+    dest: &Path,
+    raw: &str,
+    src_name: &std::ffi::OsStr,
+    is_dir: impl Fn(&Path) -> bool,
+) -> (PathBuf, Option<std::ffi::OsString>) {
+    let raw = raw.trim();
+    let into = |d: &Path| (d.to_path_buf(), None);
+    if raw.ends_with(['\\', '/']) {
+        return into(dest);
+    }
+    let (Some(name), Some(parent)) = (dest.file_name(), dest.parent()) else {
+        // 盘符根之类取不出末段：就是个目录
+        return into(dest);
+    };
+    if name.to_string_lossy().to_lowercase() == src_name.to_string_lossy().to_lowercase() {
+        // 大小写不同算改名（把 readme 改成 README）
+        return if name == src_name {
+            into(parent)
+        } else {
+            (parent.to_path_buf(), Some(name.to_os_string()))
+        };
+    }
+    if is_dir(dest) {
+        return into(dest);
+    }
+    (parent.to_path_buf(), Some(name.to_os_string()))
 }
 
 /// 单行输入对话框（新建、重命名、复制到、跳转…）。`kind` 决定确定之后做什么。
@@ -1145,15 +1312,19 @@ pub fn open_input_select(
     d.input_text.set(text.to_string());
     d.input_select.set(select);
     let app2 = app.clone();
-    // 挂了快捷目标区就得给它腾地方：一排按钮 + 一列候选 + 各自的间距。
-    let h = if mode == DestMode::None {
-        150
+    // 挂了快捷目标区就得给它腾地方：一列候选 + 间距；目标那一行还得宽一些。
+    let (w, h) = if mode == DestMode::None {
+        (480, 150)
     } else {
-        150 + DEST_LIST_H + 70
+        (600, 150 + DEST_LIST_H + 30)
     };
-    ctx.open_window(
-        dialog_window(title, 480, h, "windfm.input").content(move || input_content(app2)),
-    );
+    let mut win = dialog_window(title, w, h, "windfm.input");
+    if mode != DestMode::None {
+        // 跳转、拖放确认都没有"源"的说法，开关初值就是活动栏
+        set_dest_side(app, app.active_pane());
+        win = win.on_shortcut(dest_side_keys(app));
+    }
+    ctx.open_window(win.content(move || input_content(app2)));
 }
 
 fn input_content(app: Rc<AppCtx>) -> Element {
@@ -1162,35 +1333,31 @@ fn input_content(app: Rc<AppCtx>) -> Element {
     let text = d.input_text;
     let app_ok = app.clone();
     let app_ok2 = app.clone();
-    let body = Element::col()
+    // 窗口一开就能打字；已有内容（目标路径、旧名字）全选，直接覆盖或改；
+    // 重命名只选主名（扩展名留着）
+    let input = Element::text_input(text, "")
         .width_match()
-        .spacing(8)
-        .child(
-            Element::label_signal(hint)
-                .width_match()
-                .fg_role(Role::TextMuted),
-        )
-        .child({
-            // 窗口一开就能打字；已有内容（目标路径、旧名字）全选，直接覆盖或改；
-            // 重命名只选主名（扩展名留着）
-            let input = Element::text_input(text, "")
-                .width_match()
-                .on_submit(move |ctx| commands::input_ok(&app_ok, ctx));
-            match d.input_select.get() {
-                Some((s, e)) => input.autofocus().select_range(s, e),
-                None => input.autofocus_select_all(),
-            }
-        });
-    // 要目标目录的（解包、打包、跳转、拖放）跟复制 / 移动用同一套快捷入口。
+        .on_submit(move |ctx| commands::input_ok(&app_ok, ctx));
+    let input = match d.input_select.get() {
+        Some((s, e)) => input.autofocus().select_range(s, e),
+        None => input.autofocus_select_all(),
+    };
+    // 要目标目录的（跳转、拖放）跟复制 / 移动用同一套快捷入口。
     let mode = d
         .input_kind
         .borrow()
         .as_ref()
         .map_or(DestMode::None, |k| k.dest_mode());
+    let body = Element::col().width_match().spacing(8).child(
+        Element::label_signal(hint)
+            .width_match()
+            .fg_role(Role::TextMuted),
+    );
     let body = if mode == DestMode::None {
-        body
+        body.child(input)
     } else {
-        body.child(dest_picker(&app, text, mode, app.active_pane()))
+        body.child(dest_row(&app, text, mode, None, input))
+            .child(dest_list(&app, text, mode))
     };
     dialog_body(
         body,
@@ -1518,6 +1685,71 @@ mod dest_tests {
             dest_text(r"D:\a\b", d, DestMode::Dir),
             r"D:\out",
             "目标是目录时整条替换"
+        );
+    }
+
+    #[test]
+    fn 单项复制_路径拆成目录与新名字() {
+        use super::split_transfer_dest;
+        use std::ffi::OsStr;
+        let none = |_: &Path| false;
+        let dirs = |p: &Path| p == Path::new(r"D:\dst\sub");
+        let src = OsStr::new("a.txt");
+        let p = |s: &str| split_transfer_dest(Path::new(s), s, src, dirs);
+        assert_eq!(p(r"D:\dst\a.txt"), (r"D:\dst".into(), None), "没改名");
+        assert_eq!(
+            p(r"D:\dst\b.txt"),
+            (r"D:\dst".into(), Some("b.txt".into())),
+            "改名"
+        );
+        assert_eq!(
+            p(r"D:\dst\sub"),
+            (r"D:\dst\sub".into(), None),
+            "已有目录：放进去"
+        );
+        assert_eq!(
+            split_transfer_dest(Path::new(r"D:\new"), r"D:\new\", src, none),
+            (r"D:\new".into(), None),
+            "末尾带分隔符：当目录"
+        );
+        assert_eq!(
+            p(r"D:\dst\A.TXT"),
+            (r"D:\dst".into(), Some("A.TXT".into())),
+            "只改大小写也算改名"
+        );
+        // 源是目录、目标里已有同名目录：合并，不能套成 dst\sub\sub
+        let dir_src = OsStr::new("sub");
+        assert_eq!(
+            split_transfer_dest(Path::new(r"D:\dst\sub"), r"D:\dst\sub", dir_src, dirs),
+            (r"D:\dst".into(), None)
+        );
+        assert_eq!(
+            split_transfer_dest(Path::new(r"D:\"), r"D:\", src, none),
+            (r"D:\".into(), None),
+            "盘符根"
+        );
+    }
+
+    #[test]
+    fn 单项复制_预选主名() {
+        use super::name_selection;
+        assert_eq!(
+            name_selection(r"D:\x\报告.docx", "报告.docx", false),
+            (5, 7)
+        );
+        assert_eq!(
+            name_selection(r"D:\x\src", "src", true),
+            (5, 8),
+            "目录选整个名字"
+        );
+        assert_eq!(
+            name_selection(r"D:\x\a.b", "a.b", true),
+            (5, 8),
+            "目录名里的点不是扩展名"
+        );
+        assert_eq!(
+            name_selection(r"D:\x\.gitignore", ".gitignore", false),
+            (5, 15)
         );
     }
 

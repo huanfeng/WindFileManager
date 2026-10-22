@@ -291,7 +291,7 @@ pub fn default_icon_for(cmd_id: &str) -> Option<&'static str> {
         "mkdir" => "folder-plus",
         "newfile" => "file-plus",
         "pack" => "archive",
-        "unpack" => "package-open",
+        "unpack" | "unpack.smart_here" | "unpack.smart_other" => "package-open",
         "clipboard.copy" => "copy",
         "clipboard.cut" => "scissors",
         "clipboard.paste" => "clipboard",

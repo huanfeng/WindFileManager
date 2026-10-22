@@ -2998,7 +2998,6 @@ mod key_tests {
             DestMode::None
         );
         assert_eq!(InputKind::GoTo.dest_mode(), DestMode::Dir);
-        assert_eq!(InputKind::Unpack(vec![]).dest_mode(), DestMode::Dir);
         assert_eq!(
             InputKind::Drop {
                 sources: vec![],
@@ -3006,11 +3005,6 @@ mod key_tests {
             }
             .dest_mode(),
             DestMode::Dir
-        );
-        assert_eq!(
-            InputKind::Pack.dest_mode(),
-            DestMode::FileIn,
-            "打包的目标是包文件路径：换目录要留住包名"
         );
     }
 }

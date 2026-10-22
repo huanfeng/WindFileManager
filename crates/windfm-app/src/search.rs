@@ -1144,7 +1144,7 @@ fn content(app: Rc<AppCtx>) -> Element {
         .child(
             Element::button("送到面板")
                 .small()
-                .tooltip("把结果作为一个列表在活动栏打开，可直接复制、移动、删除、打包")
+                .tooltip("把结果作为一个列表在活动栏打开，可直接复制、移动、删除、压缩")
                 .on_click(move |ctx| {
                     if feed_to_panel(&app_feed) {
                         ctx.request_close();
