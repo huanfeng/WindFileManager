@@ -991,6 +991,8 @@ pub fn open_context_menu(
     pos: Point,
     background: bool,
 ) {
+    // 点在 `..` 上又没标记任何项：没有操作对象，给目录级菜单，而不是一整列灰掉的项
+    let background = background || app.pane(pane).borrow().target_paths().is_empty();
     if prefers_shell_menu(app) != windfm_shell::ctrl_held() && shell_menu_available(app, pane) {
         shell_menu(app, ctx, pane, pos, background);
     } else {
@@ -2180,7 +2182,9 @@ pub fn background_menu_items(app: &Rc<AppCtx>, pane: usize) -> Vec<MenuItem> {
         }
         mi.enabled(enabled)
     };
-    vec![
+    // 压缩包里的目录 Shell 不认识：终端开不到那里，属性也读不到
+    let in_archive = windfm_vfs::split_archive_path(&app.pane(pane).borrow().path).is_some();
+    let mut items = vec![
         item(Command::MkDir, true),
         item(Command::NewFile, true),
         item(Command::ClipboardPaste, clipboard_can_paste(app)),
@@ -2188,9 +2192,12 @@ pub fn background_menu_items(app: &Rc<AppCtx>, pane: usize) -> Vec<MenuItem> {
         view_submenu(app, pane),
         item(Command::MarkAll, true),
         item(Command::Refresh, true),
-        item(Command::OpenTerminal, true),
-        item(Command::Properties, true),
-    ]
+    ];
+    if !in_archive {
+        items.push(item(Command::OpenTerminal, true));
+        items.push(item(Command::Properties, true));
+    }
+    items
 }
 
 /// 「视图」子菜单，当前模式打勾。
@@ -2223,61 +2230,160 @@ fn view_submenu(app: &Rc<AppCtx>, pane: usize) -> MenuItem {
     MenuItem::submenu("视图", items)
 }
 
-/// 面板右键菜单。
-pub fn context_menu_items(app: &Rc<AppCtx>, pane: usize) -> Vec<MenuItem> {
-    let has_target = !app.pane(pane).borrow().target_paths().is_empty();
-    let cursor_is_file = app
-        .pane(pane)
-        .borrow()
-        .cursor_entry()
-        .map(|e| !e.is_dir_like())
-        .unwrap_or(false);
-    let cursor_is_archive = app
-        .pane(pane)
-        .borrow()
-        .cursor_entry()
-        .is_some_and(|e| !e.is_dir_like() && windfm_vfs::is_archive_name(&e.name));
-    let km = app.keymap.borrow();
-    let item = |cmd: Command, enabled: bool| {
-        let app2 = app.clone();
-        let mut mi = MenuItem::run(
-            cmd.label(),
-            move |ctx| {
-                dispatch(&app2, ctx, cmd, pane);
-            },
-            false,
-        );
-        if let Some(k) = km.chords_of(cmd).first() {
-            mi = mi.shortcut(k.clone());
+/// 右键对象的特征，决定 [`item_menu_plan`] 给出哪些项。
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct MenuTarget {
+    /// 操作对象不止一项（标记了多项）。
+    pub multi: bool,
+    /// 光标项是目录（含指向目录的链接）。
+    pub cursor_dir: bool,
+    /// 光标项是压缩包。
+    pub cursor_archive: bool,
+    /// 光标处的压缩包 Enter 时交给系统打开（`archive_open_external_exts`）。
+    pub archive_external: bool,
+    /// 操作对象里有压缩包（解压缩只认它们）。
+    pub any_archive: bool,
+    /// 本栏在压缩包里：Shell 认不得这些路径，终端、属性、包中包都无从谈起。
+    pub in_archive: bool,
+}
+
+/// 菜单里的一格：命令（标签为空就用命令自己的显示名）、分隔线或子菜单。
+#[derive(Debug, PartialEq)]
+pub(crate) enum Slot {
+    Cmd(Command, &'static str),
+    Sep,
+    Sub(&'static str, Vec<Slot>),
+}
+
+/// 条目右键菜单的骨架。
+///
+/// 取舍：**这类对象用不上的项隐藏**（目录没有查看 / 编辑，多选时没有只对光标项起作用的
+/// 打开 / 重命名），**用得上但此刻不可用的项禁用**（剪贴板空时的粘贴，在渲染时判）——
+/// 同类对象的菜单结构稳定，不同类对象各自都短。所有项平铺时菜单高过常见窗口，
+/// 末尾的项会被挤出可视区，这也是要分类收短的直接原因。
+pub(crate) fn item_menu_plan(t: &MenuTarget) -> Vec<Slot> {
+    use Slot::{Cmd, Sep, Sub};
+    let mut v = Vec::new();
+    if !t.multi {
+        if t.cursor_dir {
+            v.push(Cmd(Command::Enter, "进入"));
+        } else if t.cursor_archive && !t.in_archive {
+            // Enter 是哪个动作取决于配置，另一个动作单列一项，两者不重复
+            if t.archive_external {
+                v.push(Cmd(Command::Enter, "打开"));
+                v.push(Cmd(Command::EnterArchive, ""));
+            } else {
+                v.push(Cmd(Command::Enter, "进入压缩包"));
+                v.push(Cmd(Command::OpenWithDefault, ""));
+            }
+        } else {
+            // 普通文件 Enter 就是用默认程序打开，不再另列「用默认程序打开」
+            v.push(Cmd(Command::Enter, "打开"));
+            v.push(Cmd(Command::View, ""));
+            v.push(Cmd(Command::Edit, ""));
         }
-        mi.enabled(enabled)
+        v.push(Sep);
+    }
+    v.push(Cmd(Command::Copy, ""));
+    v.push(Cmd(Command::Move, ""));
+    if !t.multi {
+        v.push(Cmd(Command::Rename, ""));
+    }
+    v.push(Cmd(Command::Delete, ""));
+    v.push(Sep);
+    v.push(Cmd(Command::Pack, ""));
+    // 包中包暂不支持解压
+    if t.any_archive && !t.in_archive {
+        v.push(Cmd(Command::Unpack, ""));
+        v.push(Sub(
+            "智能解压",
+            vec![
+                Cmd(Command::UnpackSmartHere, "到本栏"),
+                Cmd(Command::UnpackSmartOther, "到另一栏"),
+            ],
+        ));
+    }
+    v.push(Sep);
+    v.push(Cmd(Command::ClipboardCopy, ""));
+    v.push(Cmd(Command::ClipboardCut, ""));
+    v.push(Cmd(Command::ClipboardPaste, ""));
+    v.push(Sub(
+        "复制路径",
+        vec![
+            Cmd(Command::CopyFullPaths, ""),
+            Cmd(Command::CopyNames, ""),
+            Cmd(Command::CopyDirPath, ""),
+        ],
+    ));
+    v.push(Sep);
+    // 目录级操作：TC 式的满屏列表常常没有空白处可点，所以这里留个入口，收进子菜单
+    let mut dir_ops = vec![Cmd(Command::MkDir, ""), Cmd(Command::NewFile, "")];
+    if !t.in_archive {
+        dir_ops.push(Cmd(Command::OpenTerminal, ""));
+    }
+    dir_ops.push(Cmd(Command::Refresh, ""));
+    v.push(Sub("当前目录", dir_ops));
+    if !t.in_archive {
+        v.push(Cmd(Command::Properties, ""));
+    }
+    v
+}
+
+/// 把 [`item_menu_plan`] 的骨架变成菜单项：挂快捷键提示、判此刻是否可用。
+fn render_slots(app: &Rc<AppCtx>, pane: usize, slots: Vec<Slot>) -> Vec<MenuItem> {
+    slots
+        .into_iter()
+        .map(|s| match s {
+            Slot::Sep => MenuItem::separator(),
+            Slot::Sub(title, sub) => MenuItem::submenu(title, render_slots(app, pane, sub)),
+            Slot::Cmd(cmd, label) => {
+                let app2 = app.clone();
+                let label = if label.is_empty() { cmd.label() } else { label };
+                let mut mi = MenuItem::run(
+                    label,
+                    move |ctx| {
+                        dispatch(&app2, ctx, cmd, pane);
+                    },
+                    false,
+                );
+                if let Some(k) = app.keymap.borrow().chords_of(cmd).first() {
+                    mi = mi.shortcut(k.clone());
+                }
+                let enabled = cmd != Command::ClipboardPaste || clipboard_can_paste(app);
+                mi.enabled(enabled)
+            }
+        })
+        .collect()
+}
+
+/// 面板右键菜单（点在条目上）。
+pub fn context_menu_items(app: &Rc<AppCtx>, pane: usize) -> Vec<MenuItem> {
+    let target = {
+        let p = app.pane(pane).borrow();
+        let targets = p.target_paths();
+        let cursor = p.cursor_entry();
+        let cursor_archive =
+            cursor.is_some_and(|e| !e.is_dir_like() && windfm_vfs::is_archive_name(&e.name));
+        MenuTarget {
+            multi: targets.len() > 1,
+            cursor_dir: cursor.is_some_and(|e| e.is_dir_like()),
+            cursor_archive,
+            archive_external: cursor_archive
+                && cursor.is_some_and(|e| {
+                    windfm_core::entry::name_has_ext_in(
+                        &app.config.borrow().archive_open_external_exts,
+                        &e.name,
+                    )
+                }),
+            any_archive: targets.iter().any(|t| {
+                t.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(windfm_vfs::is_archive_name)
+            }),
+            in_archive: windfm_vfs::split_archive_path(&p.path).is_some(),
+        }
     };
-    vec![
-        item(Command::Enter, true),
-        item(Command::EnterArchive, cursor_is_archive),
-        item(Command::OpenWithDefault, cursor_is_file),
-        item(Command::View, cursor_is_file),
-        item(Command::Edit, cursor_is_file),
-        MenuItem::separator(),
-        item(Command::Copy, has_target),
-        item(Command::Move, has_target),
-        item(Command::Pack, has_target),
-        item(Command::Unpack, cursor_is_archive),
-        item(Command::UnpackSmartHere, cursor_is_archive),
-        item(Command::UnpackSmartOther, cursor_is_archive),
-        item(Command::Rename, has_target),
-        item(Command::Delete, has_target),
-        MenuItem::separator(),
-        item(Command::ClipboardCopy, has_target),
-        item(Command::ClipboardCut, has_target),
-        item(Command::ClipboardPaste, clipboard_can_paste(app)),
-        item(Command::CopyFullPaths, has_target),
-        item(Command::CopyDirPath, true),
-        MenuItem::separator(),
-        item(Command::MkDir, true),
-        item(Command::OpenTerminal, true),
-        item(Command::Properties, true),
-    ]
+    render_slots(app, pane, item_menu_plan(&target))
 }
 
 /// 表头右键：列显隐菜单。
@@ -2500,4 +2606,127 @@ osuchile.txt"
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    mod item_menu {
+        use super::super::{item_menu_plan, MenuTarget, Slot};
+        use windfm_core::Command;
+
+        /// 骨架里出现的全部命令（含子菜单里的）。
+        fn cmds(t: MenuTarget) -> Vec<Command> {
+            fn walk(slots: &[Slot], out: &mut Vec<Command>) {
+                for s in slots {
+                    match s {
+                        Slot::Cmd(c, _) => out.push(*c),
+                        Slot::Sub(_, sub) => walk(sub, out),
+                        Slot::Sep => {}
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            walk(&item_menu_plan(&t), &mut out);
+            out
+        }
+
+        /// 顶层行数（子菜单算一行，分隔线不算）：菜单高度主要由它决定。
+        fn rows(t: MenuTarget) -> usize {
+            item_menu_plan(&t)
+                .iter()
+                .filter(|s| !matches!(s, Slot::Sep))
+                .count()
+        }
+
+        #[test]
+        fn 目录没有打开查看编辑与解压() {
+            let c = cmds(MenuTarget {
+                cursor_dir: true,
+                ..Default::default()
+            });
+            assert!(c.contains(&Command::Enter));
+            for x in [
+                Command::View,
+                Command::Edit,
+                Command::OpenWithDefault,
+                Command::EnterArchive,
+                Command::Unpack,
+                Command::UnpackSmartHere,
+            ] {
+                assert!(!c.contains(&x), "目录菜单不该有 {x:?}");
+            }
+        }
+
+        #[test]
+        fn 普通文件不重复列出默认程序打开() {
+            let c = cmds(MenuTarget::default());
+            assert!(c.contains(&Command::Enter) && c.contains(&Command::View));
+            assert!(!c.contains(&Command::OpenWithDefault));
+        }
+
+        #[test]
+        fn 压缩包按_enter_的动作补另一种() {
+            let inner = cmds(MenuTarget {
+                cursor_archive: true,
+                any_archive: true,
+                ..Default::default()
+            });
+            assert!(inner.contains(&Command::OpenWithDefault));
+            assert!(!inner.contains(&Command::EnterArchive));
+            assert!(inner.contains(&Command::UnpackSmartOther));
+            let ext = cmds(MenuTarget {
+                cursor_archive: true,
+                archive_external: true,
+                any_archive: true,
+                ..Default::default()
+            });
+            assert!(ext.contains(&Command::EnterArchive));
+            assert!(!ext.contains(&Command::OpenWithDefault));
+        }
+
+        #[test]
+        fn 多选时隐藏只对光标项起作用的命令() {
+            let c = cmds(MenuTarget {
+                multi: true,
+                ..Default::default()
+            });
+            for x in [
+                Command::Enter,
+                Command::View,
+                Command::Edit,
+                Command::Rename,
+            ] {
+                assert!(!c.contains(&x), "多选菜单不该有 {x:?}");
+            }
+            assert!(c.contains(&Command::Copy) && c.contains(&Command::Delete));
+        }
+
+        #[test]
+        fn 压缩包内没有终端属性与包中包解压() {
+            let c = cmds(MenuTarget {
+                cursor_archive: true,
+                any_archive: true,
+                in_archive: true,
+                ..Default::default()
+            });
+            for x in [Command::OpenTerminal, Command::Properties, Command::Unpack] {
+                assert!(!c.contains(&x), "压缩包内不该有 {x:?}");
+            }
+        }
+
+        #[test]
+        fn 顶层行数控制在窗口放得下的范围() {
+            // 行高 30 逻辑像素：16 行约 500，矮窗口也放得下（原先 22 行约 717）
+            for t in [
+                MenuTarget::default(),
+                MenuTarget {
+                    cursor_dir: true,
+                    ..Default::default()
+                },
+                MenuTarget {
+                    cursor_archive: true,
+                    any_archive: true,
+                    ..Default::default()
+                },
+            ] {
+                assert!(rows(t) <= 16, "{t:?} 顶层 {} 行", rows(t));
+            }
+        }
+    }
 }
