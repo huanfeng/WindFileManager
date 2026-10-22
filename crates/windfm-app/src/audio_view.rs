@@ -72,16 +72,14 @@ pub fn build(
         doc = doc.para(Para::new().span("没有标签信息", key));
     }
     top = top.child(Element::rich(doc).weight(1.0));
-    Element::col()
-        .fill()
-        .spacing(14)
-        .child(top)
-        .child(
-            Element::leaf()
-                .widget(AudioBar::new(app.clone(), path, duration))
-                .width_match()
-                .height(BAR_H),
-        )
+    Element::col().fill().spacing(14).child(top).child(
+        Element::leaf()
+            .widget(AudioBar::new(app.clone(), path, duration))
+            .width_match()
+            .height(BAR_H)
+            // 没有它 on_update 不会被调用：后台解压的结果就永远收不到
+            .reactive(),
+    )
 }
 
 const BAR_H: i32 = 40;
@@ -223,7 +221,12 @@ impl AudioBar {
     fn geometry(bounds: Rect) -> (Rect, Rect) {
         let btn = Rect::new(bounds.x + 2, bounds.y + (bounds.h - BTN) / 2, BTN, BTN);
         let x0 = btn.right() + 12;
-        let track = Rect::new(x0, bounds.y, (bounds.right() - TIME_W - x0).max(0), bounds.h);
+        let track = Rect::new(
+            x0,
+            bounds.y,
+            (bounds.right() - TIME_W - x0).max(0),
+            bounds.h,
+        );
         (btn, track)
     }
 
@@ -270,11 +273,6 @@ impl Widget for AudioBar {
                 }
             }
         }
-        // 在放就每帧重画一次进度；停着时不续帧，不白占 CPU
-        if self.status().2 {
-            windui::anim::request_repaint();
-            ctx.mark_dirty();
-        }
     }
 
     fn paint(
@@ -290,6 +288,11 @@ impl Widget for AudioBar {
         let pal = &th.palette;
         let (btn, track) = Self::geometry(bounds);
         let (pos, dur, playing) = self.status();
+        // 在放就隔一会儿重画一次本控件：进度与时间每 200ms 走一格肉眼就够了，
+        // 不必按刷新率整窗重画。停着时不续帧，不白占 CPU
+        if playing {
+            windui::anim::request_repaint_in_after(bounds, 200);
+        }
 
         // 播放钮：强调色圆底，里面三角（播放）或两道竖条（暂停）
         let (cx, cy, r) = (
@@ -358,12 +361,7 @@ impl Widget for AudioBar {
             2.0,
             &Paint::fill(pal.accent),
         );
-        canvas.fill_circle(
-            track.x as f32 + done,
-            ty,
-            6.0,
-            &Paint::fill(pal.accent),
-        );
+        canvas.fill_circle(track.x as f32 + done, ty, 6.0, &Paint::fill(pal.accent));
 
         // 时间：拖动中显示拖到的位置
         let shown = match (self.drag, dur) {
@@ -457,7 +455,11 @@ mod tests {
         assert_eq!(AudioBar::frac_at(t, 200), 0.5);
         assert_eq!(AudioBar::frac_at(t, 50), 0.0, "左边出界");
         assert_eq!(AudioBar::frac_at(t, 999), 1.0, "右边出界");
-        assert_eq!(AudioBar::frac_at(Rect::new(0, 0, 0, 40), 5), 0.0, "零宽不除零");
+        assert_eq!(
+            AudioBar::frac_at(Rect::new(0, 0, 0, 40), 5),
+            0.0,
+            "零宽不除零"
+        );
     }
 
     #[test]
@@ -466,6 +468,9 @@ mod tests {
         let (btn, track) = AudioBar::geometry(b);
         assert!(btn.right() < track.x);
         assert!(track.right() <= b.right() - TIME_W);
-        assert!(!hit_track(track, Point::new(btn.x + 5, 20)), "点播放钮不该算点进度条");
+        assert!(
+            !hit_track(track, Point::new(btn.x + 5, 20)),
+            "点播放钮不该算点进度条"
+        );
     }
 }
