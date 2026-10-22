@@ -6,6 +6,7 @@ license.workspace = true
 description = "WindFM 目录容量服务：Everything IPC 借力、并行遍历、结果缓存。"
 
 [dependencies]
+windfm-core.workspace = true
 windfm-vfs.workspace = true
 windfm-ops.workspace = true
 regex.workspace = true
@@ -21,5 +22,4 @@ windows = { workspace = true, features = [
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_Graphics_Gdi",
-    "Win32_Globalization",
 ] }

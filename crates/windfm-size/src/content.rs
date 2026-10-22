@@ -16,6 +16,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use encoding_rs::{Encoding, UTF_16BE, UTF_16LE, UTF_8};
+use windfm_core::text_enc::ansi;
 
 /// 文本按什么编码解。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -363,36 +364,6 @@ fn utf8_prefix_ok(b: &[u8]) -> bool {
         Ok(_) => true,
         Err(e) => e.error_len().is_none(),
     }
-}
-
-/// 系统 ANSI 代码页对应的编码。认不出的代码页按 windows-1252。
-fn ansi() -> &'static Encoding {
-    #[cfg(windows)]
-    {
-        // SAFETY: 无参数、只读进程级设置
-        let cp = unsafe { windows::Win32::Globalization::GetACP() };
-        codepage_encoding(cp).unwrap_or(encoding_rs::WINDOWS_1252)
-    }
-    #[cfg(not(windows))]
-    {
-        UTF_8
-    }
-}
-
-/// Windows 代码页号 → 编码。只列 ANSI 代码页里常见的那些。
-#[cfg_attr(not(windows), allow(dead_code))]
-fn codepage_encoding(cp: u32) -> Option<&'static Encoding> {
-    let label = match cp {
-        936 | 54936 => "gb18030",
-        950 => "big5",
-        932 => "shift_jis",
-        949 => "euc-kr",
-        874 => "windows-874",
-        65001 => "utf-8",
-        1250..=1258 => return Encoding::for_label(format!("windows-{cp}").as_bytes()),
-        _ => return None,
-    };
-    Encoding::for_label(label.as_bytes())
 }
 
 /// 一种编码的流式解码与查找。

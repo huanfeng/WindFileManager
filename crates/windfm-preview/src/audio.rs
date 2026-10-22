@@ -87,6 +87,9 @@ impl Provider for AudioProvider {
         let mut cover = None;
         if let Some(tag) = file.primary_tag().or_else(|| file.first_tag()) {
             let mut put = |k: &str, v: Option<String>| {
+                // 老 MP3 的标签常把 GBK 字节写进标成 Latin-1 的帧（ID3v1 则根本不标编码），
+                // 照读就是一串 ÍõóÝ：按系统代码页还原
+                let v = v.map(|v| windfm_core::text_enc::fix_latin1_mojibake(&v).unwrap_or(v));
                 if let Some(v) = v.filter(|v| !v.trim().is_empty()) {
                     fields.push((k.to_string(), v));
                 }
@@ -188,7 +191,10 @@ mod tests {
         };
         assert_eq!(duration, Some(Duration::from_secs(2)));
         assert!(info.starts_with("WAV · 0:02"), "{info}");
-        assert!(info.contains("44.1 kHz") && info.contains("立体声"), "{info}");
+        assert!(
+            info.contains("44.1 kHz") && info.contains("立体声"),
+            "{info}"
+        );
     }
 
     #[test]
@@ -211,7 +217,9 @@ mod tests {
         f.in_archive = true;
         assert!(f.with(|s| AudioProvider.preview(s)).is_none());
         // 磁盘上不存在的文件也一样让出去，不 panic
-        assert!(Fake::file("no-such.mp3", b"").with(|s| AudioProvider.preview(s)).is_none());
+        assert!(Fake::file("no-such.mp3", b"")
+            .with(|s| AudioProvider.preview(s))
+            .is_none());
     }
 
     #[test]

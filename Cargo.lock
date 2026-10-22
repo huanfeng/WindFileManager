@@ -2826,9 +2826,11 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "dirs",
+ "encoding_rs",
  "pinyin",
  "serde",
  "toml",
+ "windows",
 ]
 
 [[package]]
@@ -2863,6 +2865,7 @@ dependencies = [
 name = "windfm-preview"
 version = "0.1.0"
 dependencies = [
+ "encoding_rs",
  "image",
  "lofty",
  "windfm-core",
@@ -2883,6 +2886,7 @@ dependencies = [
  "encoding_rs",
  "memchr",
  "regex",
+ "windfm-core",
  "windfm-ops",
  "windfm-vfs",
  "windows",
@@ -3192,7 +3196,7 @@ checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
 
 [[package]]
 name = "windui"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "ab_glyph_rasterizer",
  "bytemuck",

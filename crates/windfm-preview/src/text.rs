@@ -52,8 +52,9 @@ fn human(n: u64) -> String {
     windfm_core::format::human_size(n)
 }
 
-/// 把字节当文本解；含 NUL 字节视为二进制。UTF-8 优先，UTF-16 LE/BE 按 BOM 识别。
-/// 返回 (文本, 编码名)。
+/// 把字节当文本解；含 NUL 字节视为二进制。UTF-8 优先，UTF-16 LE/BE 按 BOM 识别；
+/// 不是合法 UTF-8 的按系统 ANSI 代码页解（中文系统上的 GBK 歌词、老配置文件），
+/// 那也解不通才退回带替换符的 UTF-8。返回 (文本, 编码名)。
 pub fn decode_text(data: &[u8]) -> Option<(String, &'static str)> {
     if data.is_empty() {
         return Some((String::new(), "UTF-8"));
@@ -79,7 +80,19 @@ pub fn decode_text(data: &[u8]) -> Option<(String, &'static str)> {
     if data.contains(&0) {
         return None;
     }
-    // 截断处可能切在多字节中间，lossy 会补一个替换符，可接受。
+    let utf8_ok = match std::str::from_utf8(data) {
+        Ok(_) => true,
+        // 截断处切在多字节字符中间不算错（lossy 会在末尾补一个替换符，可接受）
+        Err(e) => e.error_len().is_none(),
+    };
+    if !utf8_ok {
+        let enc = windfm_core::text_enc::ansi();
+        if enc != encoding_rs::UTF_8 {
+            if let Some(text) = windfm_core::text_enc::decode_strict(data, enc) {
+                return Some((text, ansi_label(enc)));
+            }
+        }
+    }
     let text = String::from_utf8_lossy(data).into_owned();
     let enc = if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
         "UTF-8 BOM"
@@ -87,6 +100,15 @@ pub fn decode_text(data: &[u8]) -> Option<(String, &'static str)> {
         "UTF-8"
     };
     Some((text, enc))
+}
+
+/// 编码名给人看的叫法：GB18030 在中文系统上大家都叫它 GBK。
+fn ansi_label(enc: &'static encoding_rs::Encoding) -> &'static str {
+    if enc == encoding_rs::GB18030 {
+        "GBK"
+    } else {
+        enc.name()
+    }
 }
 
 #[cfg(test)]
@@ -149,6 +171,21 @@ mod tests {
         assert!(truncated, "超过上限要标记截断");
         assert_eq!(body.len(), TEXT_LIMIT);
         assert!(info.contains('≥'), "截断时行数只能是下限：{info}");
+    }
+
+    #[test]
+    fn 非utf8的按系统代码页解() {
+        let lrc = "[ar:王筝]\r\n[ti:糖纸]";
+        let (gbk, _, _) = encoding_rs::GBK.encode(lrc);
+        let (text, enc) = decode_text(&gbk).unwrap();
+        if windfm_core::text_enc::ansi() == encoding_rs::GB18030 {
+            assert_eq!(text, lrc);
+            assert_eq!(enc, "GBK");
+        } else {
+            assert!(!text.is_empty());
+        }
+        // 合法 UTF-8 不受影响
+        assert_eq!(decode_text("王筝".as_bytes()).unwrap().1, "UTF-8");
     }
 
     #[test]
