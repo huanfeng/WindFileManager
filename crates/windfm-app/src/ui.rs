@@ -119,13 +119,14 @@ pub fn build(app: Rc<AppCtx>) -> Element {
     if mode != TitlebarMode::Compact {
         main = main.child(chrome::toolbar(app.clone()));
     }
-    // 外框（标题栏 / 工具栏）与下面的工作区之间一条通栏细线：灰底的外框到这里为止
+    // 外框（标题栏 / 工具栏）与下面的工作区之间一条通栏细线。用 Border 而不是 Divider：
+    // Divider 是给白底列表里用的淡线，落在灰底上几乎看不见，两层就粘在一起了
     let main = main
         .child(
             Element::leaf()
                 .width_match()
                 .height(1)
-                .bg_role(Role::Divider),
+                .bg_role(Role::Border),
         )
         .child(workspace.weight(1.0))
         .child(job_bar(app.clone()))
@@ -534,6 +535,7 @@ fn job_bar(app: Rc<AppCtx>) -> Element {
         .spacing(8)
         .cross(Align::Center)
         .bg_role(Role::SurfaceAlt)
+        .border_role(Role::Border, 1)
         .border_edges(Edges::TOP)
         .visible_signal(visible)
         .child(

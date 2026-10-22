@@ -69,17 +69,19 @@ fn soften_segments(t: &mut Theme, dark: bool) {
 
 /// 浅色调色板：取自设计稿（Windows 11 文件管理器那一路的冷灰蓝）。
 ///
-/// 层次靠三档底色拉开：窗口外壳（菜单、工具栏、驱动器栏）是带一点蓝的浅灰 `bg`，
-/// 面板卡片与地址栏是纯白 `surface`，标签条这类过渡用 `surface_alt`。正文近黑，
-/// 日期 / 大小 / 表头这些次要信息退到 `text_muted` 的灰——设计稿里一眼先看到名字，
-/// 靠的就是这一档灰。
+/// 层次靠三档底色拉开（照资源管理器：着色的外壳带、浅色的命令带、白色的内容）：
+/// 菜单栏、盘符条、标签条、状态行是带一点蓝的灰 `bg`；工具栏与功能键栏这两条命令带
+/// 是更浅的 `surface_alt`，与外壳之间各有一条 `border` 线；地址行与列表是纯白 `surface`。
+/// `bg` 与白之间要有看得出来的落差——原先只差一丝，整个外壳和内容糊成一片。
+/// 正文近黑，日期 / 大小 / 表头这些次要信息退到 `text_muted` 的灰——设计稿里一眼先看到
+/// 名字，靠的就是这一档灰。
 pub fn light_palette() -> Palette {
     Palette {
         accent: Color::hex(0x0770D2),
         accent_hover: Color::hex(0x2586E0),
         accent_active: Color::hex(0x055DAF),
         on_accent: Color::WHITE,
-        bg: Color::hex(0xEEF2F7),
+        bg: Color::hex(0xE8EDF4),
         surface: Color::WHITE,
         surface_alt: Color::hex(0xF5F7FA),
         surface_inverse: Color::hex(0x2B2F36),

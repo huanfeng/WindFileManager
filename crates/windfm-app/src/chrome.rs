@@ -49,7 +49,9 @@ pub fn toolbar(app: Rc<AppCtx>) -> Element {
         .height(42)
         .padding_xy(6, 4)
         .cross(Align::Center)
-        .bg_role(Role::Bg)
+        // 命令带：比外壳浅一档，与菜单栏、下面的盘符条分成两层（底边线在 ui.rs 里，
+        // 工具栏关掉时那条线照样把菜单栏和工作区隔开）
+        .bg_role(Role::SurfaceAlt)
         .visible_when(move || app_v.config.borrow().show_toolbar)
         .child(toolbar_strip(app).weight(1.0))
 }
@@ -487,6 +489,8 @@ const VBAR_GAP_FIX: i32 = 2;
 /// 活动栏活动标签的下划线：粗细与两端内缩。
 const TAB_UNDERLINE_H: i32 = 2;
 const TAB_UNDERLINE_INSET: i32 = 6;
+/// 非活动标签之间那道竖线上下各缩进多少（线高 = `TAB_H - 2 * 它`）。
+const TAB_SEP_INSET: i32 = 7;
 /// 竖栏图标左边的留白。右边的留白是 `VBAR_W - VBAR_PAD_L - VBAR_ICON`，
 /// 两者相差 `VBAR_HANDLE_GAP`——差出来的那几像素由拖柄那条线补上，图标于是在
 /// 左右**两条看得见的线**之间居中。
@@ -892,11 +896,20 @@ impl DriveBar {
 
     pub fn element(app: Rc<AppCtx>, pane: usize) -> Element {
         let app_v = app.clone();
-        Element::leaf()
-            .widget(DriveBar::new(app, pane))
+        // 这一栏自己的命令带：与工具栏同一档浅色，底边一条线把它和下面灰底的标签条
+        // 分成两层。控件本身不铺底（透出外壳灰的话就和标签条粘成一片），底色铺在外层
+        Element::row()
             .width_match()
-            .margin_xy(4, 0)
+            .bg_role(Role::SurfaceAlt)
+            .border_role(Role::Border, 1)
+            .border_edges(Edges::BOTTOM)
             .visible_when(move || app_v.config.borrow().show_drive_bar)
+            .child(
+                Element::leaf()
+                    .widget(DriveBar::new(app, pane))
+                    .width_match()
+                    .margin_xy(4, 0),
+            )
     }
 
     fn hit_at(&self, pos: Point) -> Option<DriveHit> {
@@ -1784,6 +1797,8 @@ impl Widget for TabStrip {
         );
 
         let mut hits = Vec::with_capacity(labels.len() * 2 + 2);
+        // 画出来的标签及它是否"自带底色"（活动 / 悬停 / 按下 / 拖动中），给分隔线用
+        let mut drawn: Vec<(Rect, bool)> = Vec::with_capacity(labels.len());
         let mut x = tabs_x;
         for (i, l) in labels.iter().enumerate().skip(first) {
             let w = widths[i];
@@ -1891,7 +1906,27 @@ impl Widget for TabStrip {
                 hits.push((cr, TabHit::Close(i)));
             }
             hits.push((r, hit));
+            drawn.push((
+                r,
+                l.active || hovered || dragging || self.pressed == Some(hit),
+            ));
             x += w + TAB_GAP;
+        }
+        // 非活动标签之间一道短竖线（资源管理器 / Edge 的做法）：只有文字、没有底色的
+        // 标签挨着排，哪段字属于哪个标签全靠猜。紧挨着有底色的那块就不画——底色块
+        // 自己就是边界，再画一道线会在圆角旁边多出一截。
+        for pair in drawn.windows(2) {
+            let ((a, a_filled), (_, b_filled)) = (pair[0], pair[1]);
+            if !a_filled && !b_filled {
+                canvas.fill_rect(
+                    (a.right() + TAB_GAP / 2 - 1) as f32,
+                    (y + TAB_SEP_INSET) as f32,
+                    1.0,
+                    (TAB_H - 2 * TAB_SEP_INSET) as f32,
+                    // 比 border 深一点：border 落在外壳灰上太淡，一眼扫过去还是一串字
+                    &Paint::fill(pal.text_subtle.scale_alpha(0.55)),
+                );
+            }
         }
         // 两端滚动箭头：滚到头的那一侧画淡色、不进命中表（点了没反应，也不给悬停底）
         if scrolling {
@@ -2152,7 +2187,10 @@ pub fn fkey_bar(app: Rc<AppCtx>) -> Element {
         .padding_xy(6, 4)
         .spacing(4)
         .cross(Align::Center)
-        .bg_role(Role::Bg)
+        // 与顶上的工具栏同一层：浅色命令带 + 一条顶边线。`border_edges` 单写不画线，
+        // 得配 `border_role`（此前漏了，这条线一直没出现）
+        .bg_role(Role::SurfaceAlt)
+        .border_role(Role::Border, 1)
         .border_edges(Edges::TOP)
         .visible_when(move || app_v.config.borrow().show_fkey_bar);
     for (key, label, cmd) in items {
