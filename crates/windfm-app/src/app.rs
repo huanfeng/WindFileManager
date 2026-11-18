@@ -45,6 +45,12 @@ pub enum UiMsg {
         preview: crate::preview::Preview,
     },
     Job(JobEvent),
+    #[cfg(windows)]
+    NativeDrop {
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        shift: bool,
+    },
     /// 弹下一条排队中的"需要管理员权限"询问（上一条刚在对话框里答完）。
     AdminAsk,
     /// 新建 / 改名被拒，问要不要以管理员身份重做（见 `AppCtx::ask_elevate`）。
@@ -998,6 +1004,10 @@ pub enum PendingUi {
 /// 都读它来画落点高亮与角标。
 #[derive(Clone, Debug)]
 pub struct DragState {
+    #[cfg(windows)]
+    pub native_pos: Option<Point>,
+    #[cfg(windows)]
+    pub native_viewports: DragViewports,
     pub from_pane: usize,
     pub sources: Vec<PathBuf>,
     pub pos: Point,
@@ -2466,6 +2476,11 @@ impl AppCtx {
     /// UI 线程收到后台消息。
     pub fn on_msg(self: &Rc<Self>, ctx: &mut EventCtx, msg: UiMsg) {
         match msg {
+            #[cfg(windows)]
+            UiMsg::NativeDrop { sources, dest, shift } => {
+                ctx.mark_dirty_all();
+                crate::commands::start_drop(self, ctx, sources, dest, !shift);
+            }
             UiMsg::Listing {
                 pane,
                 gen,
@@ -3186,39 +3201,41 @@ impl AppCtx {
             })
     }
 
-    pub fn drag_target_at(
-        &self,
-        ctx: &mut EventCtx,
-        pos: Point,
-    ) -> Option<(usize, Option<usize>, Rect)> {
-        for i in 0..2 {
+    pub fn drag_viewports(&self, ctx: &mut EventCtx) -> DragViewports {
+        std::array::from_fn(|i| {
             if self.single_layout.get() && i != self.active.get() {
-                continue;
+                return None;
             }
             // 被预览盖住的那一栏：它的列表节点隐藏着，布局停在上次可见时的位置——恰好
             // 就是预览此刻所在的那块。不跳过的话，落在预览上会被当成放进那一栏的目录
             if self.preview_pane() == Some(i) {
-                continue;
+                return None;
             }
-            let Some(id) = self.pane_nodes[i].get() else {
-                continue;
-            };
+            let id = self.pane_nodes[i].get()?;
             let tree = ctx.tree_mut();
-            let Some(node) = tree.get(id) else { continue };
+            let node = tree.get(id)?;
             // 节点里的 bounds 是相对父节点的，落点判定要窗口坐标
             let body_top = tree.abs_bounds(id).y;
             // 落区是滚动容器的可见矩形，不是正文内容矩形（内容可能比视口矮或高）
             let mut cur = node.parent;
-            let mut viewport = None;
             while let Some(pid) = cur {
-                let Some(p) = tree.get(pid) else { break };
+                let p = tree.get(pid)?;
                 if matches!(p.layout, windui::core::Layout::Scroll) {
-                    viewport = Some(tree.abs_bounds(pid));
-                    break;
+                    return Some((tree.abs_bounds(pid), body_top));
                 }
                 cur = p.parent;
             }
-            let Some(vp) = viewport else { continue };
+            None
+        })
+    }
+
+    pub fn drag_target_at(
+        &self,
+        viewports: DragViewports,
+        pos: Point,
+    ) -> Option<(usize, Option<usize>, Rect)> {
+        for (i, viewport) in viewports.into_iter().enumerate() {
+            let Some((vp, body_top)) = viewport else { continue };
             if vp.w <= 0 || !vp.contains(pos) {
                 continue;
             }
@@ -3233,6 +3250,9 @@ impl AppCtx {
         None
     }
 }
+
+/// 两栏的可见落区与列表正文起点，原生拖放回调可以据此命中，无须重入控件树。
+pub type DragViewports = [Option<(Rect, i32)>; 2];
 
 /// 全局历史目录的存档位置。
 pub fn recent_dirs_path(config_dir: &Path) -> PathBuf {

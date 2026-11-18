@@ -1320,26 +1320,23 @@ fn compare_content(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize) {
     });
 }
 
-/// 面板内拖放落下：算出目标目录，同目录 / 拖到自己身上视为取消，其余走复制 / 移动。
-pub fn drop_internal(app: &Rc<AppCtx>, ctx: &mut EventCtx, d: crate::app::DragState, shift: bool) {
+/// 由松手坐标确定面板内的目标目录。
+pub fn internal_drop_destination(
+    app: &AppCtx,
+    viewports: crate::app::DragViewports,
+    pos: Point,
+) -> Option<PathBuf> {
     // 落在标签上：放进那个标签的目录（不必先切过去）
-    if let Some((pane, k)) = d.tab {
-        if let Some(dest) = app.tab_paths(pane).get(k).cloned() {
-            start_drop(app, ctx, d.sources, dest, !shift);
-        }
-        return;
+    if let Some((pane, k)) = app.drag_tab_at(pos) {
+        return app.tab_paths(pane).get(k).cloned();
     }
-    let Some((pane, row)) = d.target else { return };
-    let dest = {
-        let ps = app.pane(pane).borrow();
-        match row.and_then(|r| ps.entries.get(r)) {
-            Some(e) if e.is_parent() => ps.path.parent().map(Path::to_path_buf),
-            Some(e) if e.is_dir_like() => Some(ps.path.join(&e.name)),
-            _ => Some(ps.path.clone()),
-        }
-    };
-    let Some(dest) = dest else { return };
-    start_drop(app, ctx, d.sources, dest, !shift);
+    let (pane, row, _) = app.drag_target_at(viewports, pos)?;
+    let ps = app.pane(pane).borrow();
+    match row.and_then(|r| ps.entries.get(r)) {
+        Some(e) if e.is_parent() => ps.path.parent().map(Path::to_path_buf),
+        Some(e) if e.is_dir_like() => Some(ps.path.join(&e.name)),
+        _ => Some(ps.path.clone()),
+    }
 }
 
 /// 外部程序把文件拖进某一栏：落进该栏当前目录，按着 Shift 是移动。
@@ -1373,7 +1370,7 @@ pub fn drop_external(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize, paths: &
     start_drop(app, ctx, paths, dest, !windfm_shell::shift_held());
 }
 
-fn start_drop(
+pub fn start_drop(
     app: &Rc<AppCtx>,
     ctx: &mut EventCtx,
     sources: Vec<PathBuf>,

@@ -13,6 +13,8 @@ mod icons;
 mod keys;
 mod logging;
 mod menubar;
+#[cfg(windows)]
+mod native_drag;
 mod palette;
 mod panel;
 mod paste_file;

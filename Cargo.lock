@@ -2807,6 +2807,8 @@ dependencies = [
  "windfm-size",
  "windfm-update",
  "windfm-vfs",
+ "windows",
+ "windows-core",
  "windui",
  "winresource",
 ]

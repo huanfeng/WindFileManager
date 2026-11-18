@@ -1056,8 +1056,13 @@ impl Body {
         if sources.is_empty() {
             return;
         }
-        let hit = self.app.drag_target_at(ctx, pos);
+        let viewports = self.app.drag_viewports(ctx);
+        let hit = self.app.drag_target_at(viewports, pos);
         *self.app.drag.borrow_mut() = Some(crate::app::DragState {
+            #[cfg(windows)]
+            native_pos: Some(pos),
+            #[cfg(windows)]
+            native_viewports: viewports,
             from_pane: self.pane,
             sources,
             pos,
@@ -1066,8 +1071,80 @@ impl Body {
             tab: None,
             tab_since_ms: 0,
         });
+        self.pending_select = None;
+        #[cfg(windows)]
+        {
+            ctx.release_capture();
+            let owner = windui::platform::native_window_handle();
+            let app = self.app.clone();
+            ctx.defer_blocking(move || Self::run_native_drag(&app, owner));
+        }
+        #[cfg(not(windows))]
         ctx.capture();
         ctx.mark_dirty_all();
+    }
+
+    #[cfg(windows)]
+    fn run_native_drag(app: &Rc<AppCtx>, owner: Option<isize>) {
+        use crate::native_drag::{with_drop_target, DragEvent};
+
+        let Some(sources) = app.drag.borrow().as_ref().map(|d| d.sources.clone()) else {
+            return;
+        };
+        let drop_at = Rc::new(Cell::new(None));
+        let result = owner.map(|hwnd| {
+            let drop_at = drop_at.clone();
+            let event_app = app.clone();
+            with_drop_target(
+                hwnd,
+                move |event| {
+                    let mut drag = event_app.drag.borrow_mut();
+                    let Some(d) = drag.as_mut() else { return false };
+                    match event {
+                        DragEvent::Over(pos) => {
+                            d.native_pos = Some(pos);
+                            event_app.drag_tab_at(pos).is_some()
+                                || event_app.drag_target_at(d.native_viewports, pos).is_some()
+                        }
+                        DragEvent::Leave => {
+                            d.native_pos = None;
+                            d.tab = None;
+                            false
+                        }
+                        DragEvent::Drop { pos, shift } => {
+                            let dest = commands::internal_drop_destination(
+                                &event_app,
+                                d.native_viewports,
+                                pos,
+                            );
+                            let accepted = dest.is_some();
+                            drop_at.set(dest.map(|dest| (dest, shift)));
+                            accepted
+                        }
+                    }
+                },
+                || Self::run_system_drag(app, &sources, owner),
+            )
+        });
+        if app.drag.borrow_mut().take().is_none() {
+            return;
+        }
+
+        match result {
+            Some(Ok(effect)) => {
+                if let Some((dest, shift)) = drop_at.take() {
+                    let _ = app.tx.send(crate::app::UiMsg::NativeDrop {
+                        sources,
+                        dest,
+                        shift,
+                    });
+                } else if effect == windui::platform::DragEffect::Move {
+                    Self::refresh_drag_sources(app, &sources);
+                }
+            }
+            Some(Err(err)) => app.toast_err(format!("无法启动系统拖放：{err}")),
+            None => app.toast_err("无法启动系统拖放：找不到当前窗口"),
+        }
     }
 
     /// 拖放中：本栏是落点就高亮目标行（目录）或整个视口边框，并在指针旁画角标。
@@ -1176,6 +1253,7 @@ impl Body {
         }
     }
 
+    #[cfg(not(windows))]
     fn update_drag(&mut self, ctx: &mut EventCtx, pos: Point) {
         // 拖出窗口：交给系统拖放（可落到资源管理器、桌面、别的程序）。内部拖放到此结束；
         // DoDragDrop 自带消息泵，必须在回调栈之外跑，所以 defer_blocking。
@@ -1189,30 +1267,40 @@ impl Body {
                 ctx.release_capture();
                 ctx.mark_dirty_all();
                 let sources = d.sources;
-                if sources.iter().any(|p| windfm_vfs::inside_archive(p)) {
-                    self.drag_out_of_archive(ctx, sources);
-                    return;
-                }
                 let app = self.app.clone();
                 ctx.defer_blocking(move || {
-                    // 接收方自己完成复制 / 移动。对方说是移动就立刻刷源目录，不等目录监视
-                    // 的安静期；对方做得慢（弹进度框）的部分再由监视器兜底。
-                    let effect = windui::platform::drag_files(&sources, true);
+                    let effect = Self::run_system_drag(&app, &sources, None);
                     if effect == windui::platform::DragEffect::Move {
-                        let mut dirs: Vec<PathBuf> = sources
-                            .iter()
-                            .filter_map(|s| s.parent().map(Path::to_path_buf))
-                            .collect();
-                        dirs.dedup();
-                        app.pending_ui
-                            .borrow_mut()
-                            .push(crate::app::PendingUi::Refresh(dirs));
+                        Self::refresh_drag_sources(&app, &sources);
                     }
                 });
             }
             return;
         }
         self.update_target(ctx, pos);
+    }
+
+    fn refresh_drag_sources(app: &AppCtx, sources: &[PathBuf]) {
+        let mut dirs: Vec<PathBuf> = sources
+            .iter()
+            .filter_map(|s| s.parent().map(Path::to_path_buf))
+            .collect();
+        dirs.dedup();
+        app.pending_ui
+            .borrow_mut()
+            .push(crate::app::PendingUi::Refresh(dirs));
+    }
+
+    fn run_system_drag(
+        app: &Rc<AppCtx>,
+        sources: &[PathBuf],
+        owner: Option<isize>,
+    ) -> windui::platform::DragEffect {
+        if sources.iter().any(|p| windfm_vfs::inside_archive(p)) {
+            Self::drag_out_of_archive(app, sources, owner)
+        } else {
+            windui::platform::drag_files(sources, true)
+        }
     }
 
     /// 从压缩包里拖出窗口：包内路径别的程序不认，得解到临时目录再交出去。
@@ -1222,77 +1310,111 @@ impl Body {
     /// 再在系统进度框下解压，解完目标才拿到文件。取消 = 这次没放下。落空、按 Esc
     /// 什么都不解；落回 WindFM 自己也不解（见 `AppCtx::archive_drag`）。
     /// 只许复制：对方"移动"走的只会是临时副本。
-    fn drag_out_of_archive(&mut self, ctx: &mut EventCtx, sources: Vec<PathBuf>) {
-        let app = self.app.clone();
-        let prepared = crate::temp_extract::estimate(&*app.vfs, &sources).and_then(|est| {
-            let dir = crate::temp_extract::fresh_dir()?;
-            let out = crate::temp_extract::placeholders(&*app.vfs, &sources, &dir)?;
-            Ok((est, dir, out))
-        });
-        let (est, dir, out) = match prepared {
-            Ok(p) => p,
+    fn drag_out_of_archive(
+        app: &Rc<AppCtx>,
+        sources: &[PathBuf],
+        owner: Option<isize>,
+    ) -> windui::platform::DragEffect {
+        let dir = match crate::temp_extract::fresh_dir() {
+            Ok(dir) => dir,
             Err(e) => {
                 app.toast_err(format!("准备从压缩包拖出失败: {e}"));
-                return;
+                return windui::platform::DragEffect::None;
+            }
+        };
+        let out = match crate::temp_extract::placeholders(&*app.vfs, sources, &dir) {
+            Ok(out) => out,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                app.toast_err(format!("准备从压缩包拖出失败: {e}"));
+                return windui::platform::DragEffect::None;
             }
         };
         let limit = app.config.borrow().extract_confirm_mb;
-        *app.archive_drag.borrow_mut() = Some((out.clone(), sources.clone()));
-        ctx.defer_blocking(move || {
-            let owner = windui::platform::native_window_handle();
-            let app2 = app.clone();
-            let before_drop = move || -> bool {
-                // 落回 WindFM 自己：不解压，落下后由 drop_external 换回包内路径
-                if windfm_shell::cursor_over_own_window() {
-                    return true;
-                }
-                if est.needs_confirm(limit)
-                    && !windfm_shell::confirm_box(
-                        owner,
-                        "从压缩包拖出",
-                        &format!(
-                            "要先把拖出的内容解压到临时目录：共 {}。\n继续吗？",
-                            est.describe()
-                        ),
-                    )
-                {
+        *app.archive_drag.borrow_mut() = Some((out.clone(), sources.to_vec()));
+        let transfer_ready = Rc::new(Cell::new(false));
+        let extracted = transfer_ready.clone();
+        let extraction_dir = dir.clone();
+        let app = app.clone();
+        let sources = sources.to_vec();
+        let before_drop = move || -> bool {
+            // 落回 WindFM 时直接使用包内路径。只有外部目标才需要估算与解压。
+            if windfm_shell::cursor_over_own_window() {
+                return true;
+            }
+            let est = match crate::temp_extract::estimate(&*app.vfs, &sources) {
+                Ok(est) => est,
+                Err(e) => {
+                    app.toast_err(format!("准备从压缩包拖出失败: {e}"));
                     return false;
                 }
-                let vfs = app2.vfs.clone();
-                let r = windfm_shell::run_with_progress(
-                    owner,
-                    "正在从压缩包解压",
-                    est.bytes,
-                    |cancel, done| {
-                        crate::temp_extract::extract_sync(&*vfs, &sources, &dir, cancel, done)
-                    },
-                );
-                match r {
-                    Ok(_) => true,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                        app2.toast("已取消拖出");
-                        false
-                    }
-                    Err(e) => {
-                        app2.toast_err(format!("从压缩包解压失败: {e}"));
-                        false
-                    }
-                }
             };
-            windui::platform::drag_files_with(&out, false, Some(Box::new(before_drop)));
-        });
+            if est.needs_confirm(limit)
+                && !windfm_shell::confirm_box(
+                    owner,
+                    "从压缩包拖出",
+                    &format!(
+                        "要先把拖出的内容解压到临时目录：共 {}。\n继续吗？",
+                        est.describe()
+                    ),
+                )
+            {
+                return false;
+            }
+            let vfs = app.vfs.clone();
+            let result = windfm_shell::run_with_progress(
+                owner,
+                "正在从压缩包解压",
+                est.bytes,
+                |cancel, done| {
+                    crate::temp_extract::extract_sync(
+                        &*vfs,
+                        &sources,
+                        &extraction_dir,
+                        cancel,
+                        done,
+                    )
+                },
+            );
+            match result {
+                Ok(_) => {
+                    extracted.set(true);
+                    true
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    app.toast("已取消拖出");
+                    false
+                }
+                Err(e) => {
+                    app.toast_err(format!("从压缩包解压失败: {e}"));
+                    false
+                }
+            }
+        };
+        let effect = windui::platform::drag_files_with(&out, false, Some(Box::new(before_drop)));
+        // 外部接收方可能异步读取真实文件，保留成功交给它的解压结果。
+        if !transfer_ready.get() || effect == windui::platform::DragEffect::None {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        effect
     }
 
     /// 拖放中：按指针位置更新落点（哪一栏、哪一行）与视口，落点变了才两栏都重绘。
     fn update_target(&mut self, ctx: &mut EventCtx, pos: Point) {
-        let hit = self.app.drag_target_at(ctx, pos);
+        let viewports = self.app.drag_viewports(ctx);
+        let hit = self.app.drag_target_at(viewports, pos);
         let target = hit.map(|(p, r, _)| (p, r));
         let tab = self.app.drag_tab_at(pos);
         let now = ctx.now_ms();
-        let changed = {
+        let (changed, moved) = {
             let mut d = self.app.drag.borrow_mut();
             let Some(d) = d.as_mut() else { return };
+            #[cfg(windows)]
+            {
+                d.native_viewports = viewports;
+            }
             let mut changed = d.target != target;
+            let moved = d.pos != pos;
             if d.tab != tab {
                 // 换了标签就从头计时：路过的标签不该攒着上一个标签的停留时间
                 d.tab = tab;
@@ -1304,13 +1426,32 @@ impl Body {
             if let Some((_, _, v)) = hit {
                 d.viewport = v;
             }
-            changed
+            (changed, moved)
         };
         // 角标跟着指针走，落点变了才两栏都重绘
         if changed {
             ctx.mark_dirty_all();
-        } else {
+        } else if moved {
             ctx.mark_dirty();
+        }
+    }
+
+    #[cfg(windows)]
+    fn update_native_drag_target(&mut self, ctx: &mut EventCtx) {
+        let pos = {
+            let mut drag = self.app.drag.borrow_mut();
+            let Some(d) = drag.as_mut().filter(|d| d.from_pane == self.pane) else {
+                return;
+            };
+            if d.native_pos.is_none() {
+                d.target = None;
+                d.tab = None;
+                ctx.mark_dirty_all();
+            }
+            d.native_pos
+        };
+        if let Some(pos) = pos {
+            self.update_target(ctx, pos);
         }
     }
 
@@ -1396,11 +1537,17 @@ impl Body {
     }
 
     fn on_pointer(&mut self, ctx: &mut EventCtx, p: &windui::event::PointerEvent) -> bool {
+        // Windows 的拖动点和松手由 OLE 提供，不能再从控件的普通指针事件投放一次。
+        #[cfg(windows)]
+        if self.app.drag.borrow().is_some() {
+            return true;
+        }
         let bounds = ctx.bounds();
         let row = self.row_at(bounds, p.pos);
         let mode = self.app.config.borrow().selection_mode;
         match p.kind {
             PointerKind::Enter | PointerKind::Move => {
+                #[cfg(not(windows))]
                 if self.app.drag.borrow().is_some() {
                     self.update_drag(ctx, p.pos);
                     return true;
@@ -1674,14 +1821,17 @@ impl Body {
                         self.app.update_status(self.pane);
                     }
                 }
+                #[cfg(not(windows))]
                 if self.app.drag.borrow().is_some() {
                     ctx.release_capture();
-                    // 只更新落点，不走 update_drag：松开时指针若在窗口外，那一支会再起一次
-                    // 系统拖放，而按键已经抬起了
-                    self.update_target(ctx, p.pos);
                     let drag = self.app.drag.borrow_mut().take();
                     if let Some(d) = drag {
-                        commands::drop_internal(&self.app, ctx, d, p.mods.shift);
+                        let viewports = self.app.drag_viewports(ctx);
+                        if let Some(dest) =
+                            commands::internal_drop_destination(&self.app, viewports, p.pos)
+                        {
+                            commands::start_drop(&self.app, ctx, d.sources, dest, !p.mods.shift);
+                        }
                     }
                     ctx.mark_dirty_all();
                 }
@@ -1741,12 +1891,7 @@ impl Body {
             Key::Escape => {
                 // 拖动进行中：Esc 取消，这是最自然的取消手势。
                 //
-                // 栏内拖动是 windfm 自己实现的（`begin_drag` 只设 `app.drag` + 捕获指针，
-                // 不走 OLE），所以 windui 里 `IDropSource::QueryContinueDrag` 那套
-                // Esc 取消对它不成立——此前按 Esc 毫无反应，只能把东西拖回原处松手。
-                //
-                // 不必在这里 release_capture：随后的 Up 拿不到 drag，本就什么都不做，
-                // 而提前放开捕获会让中途的移动事件漏到别的控件上。
+                // 原生拖放由系统处理 Esc。这里也收尾仍由控件管理的拖动。
                 if self.app.drag.borrow().is_some() {
                     *self.app.drag.borrow_mut() = None;
                     self.press = None;
@@ -1893,7 +2038,9 @@ impl Widget for Body {
 
         // 拖动中停在别栏的某个标签上够久：切到那个标签，接着可以拖进它的子目录。
         // 理由同下面的右键长按——指针不动就没有事件，只有每帧这一趟能发现时间到了。
-        // 只由来源那一栏的正文做（它持有指针捕获），免得两栏各切一次。
+        // 只由来源那一栏的正文做，免得两栏各切一次。
+        #[cfg(windows)]
+        self.update_native_drag_target(ctx);
         self.drag_tab_tick(ctx);
 
         // 右键按住够时长就**当场**弹菜单，不等松手。
@@ -2933,6 +3080,10 @@ mod key_tests {
         let mut fx = fixture("drag-esc");
         // 造一个进行中的拖动（等价于 begin_drag 的结果）
         *fx.app.drag.borrow_mut() = Some(crate::app::DragState {
+            #[cfg(windows)]
+            native_pos: None,
+            #[cfg(windows)]
+            native_viewports: Default::default(),
             from_pane: 0,
             sources: vec![fx.dir.join("a.txt")],
             pos: windui::geometry::Point::new(10, 10),
@@ -2953,6 +3104,108 @@ mod key_tests {
         assert!(
             fx.handled(Key::Escape, false, false),
             "面板上的 Esc 永远消费，不消费会触发宿主的关窗兜底"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_drag_hover_switches_tab_and_resolves_drop_at_final_position() {
+        use crate::app::{InputKind, UiMsg, DRAG_TAB_SWITCH_MS};
+
+        let mut fx = fixture("native-drag-hover");
+        let target = fx.dir.join("sub");
+        fx.app.new_tab(1, Some(target.clone()));
+        fx.app.switch_tab(1, 0);
+        fx.app.config.borrow_mut().confirm_copy = true;
+        fx.app.tab_rects[1]
+            .borrow_mut()
+            .push((Rect::new(50, 0, 50, 20), 1));
+
+        let source = fx.dir.join("a.txt");
+        let over_tab = Point::new(60, 10);
+        *fx.app.drag.borrow_mut() = Some(crate::app::DragState {
+            native_pos: Some(over_tab),
+            native_viewports: Default::default(),
+            from_pane: 0,
+            sources: vec![source.clone()],
+            pos: Point::new(0, 0),
+            target: None,
+            viewport: Default::default(),
+            tab: None,
+            tab_since_ms: 0,
+        });
+        let frame = |body: &mut Body, ms| {
+            windui::testing::set_frame_clock_ms(ms);
+            windui::testing::run_with_ctx(|ctx| body.on_update(ctx));
+        };
+        frame(&mut fx.body, 100);
+        assert_eq!(fx.app.drag.borrow().as_ref().unwrap().tab, Some((1, 1)));
+        assert_eq!(fx.app.cur_tab[1].get(), 0);
+
+        fx.app.drag.borrow_mut().as_mut().unwrap().native_pos = None;
+        frame(&mut fx.body, 100 + DRAG_TAB_SWITCH_MS);
+        assert_eq!(fx.app.drag.borrow().as_ref().unwrap().tab, None);
+        assert_eq!(fx.app.cur_tab[1].get(), 0);
+
+        fx.app.drag.borrow_mut().as_mut().unwrap().native_pos = Some(over_tab);
+        frame(&mut fx.body, 200 + DRAG_TAB_SWITCH_MS);
+        assert_eq!(fx.app.cur_tab[1].get(), 0);
+        frame(&mut fx.body, 200 + 2 * DRAG_TAB_SWITCH_MS);
+        assert_eq!(fx.app.cur_tab[1].get(), 1);
+
+        fx.app.switch_tab(1, 0);
+        fx.app.drag.borrow_mut().take();
+        let dest = commands::internal_drop_destination(&fx.app, [None; 2], over_tab).unwrap();
+        windui::testing::run_with_ctx(|ctx| {
+            fx.app.on_msg(
+                ctx,
+                UiMsg::NativeDrop {
+                    sources: vec![source.clone()],
+                    dest,
+                    shift: true,
+                },
+            );
+        });
+        assert_eq!(fx.app.dialogs.input_text.get(), target.to_string_lossy());
+        assert!(
+            matches!(&*fx.app.dialogs.input_kind.borrow(), Some(InputKind::Drop { sources, copy: false }) if sources == &[source])
+        );
+        windui::testing::set_frame_clock_ms(0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_drop_keeps_directory_hit_even_if_entries_change_before_dispatch() {
+        use crate::app::UiMsg;
+
+        let fx = fixture("native-drag-dir");
+        fx.app.config.borrow_mut().confirm_copy = true;
+        let viewport = Rect::new(40, 20, 300, 200);
+        let viewports = [Some((viewport, viewport.y)), None];
+        let pos = {
+            let pane = fx.app.pane(0).borrow();
+            let row = pane.entries.iter().position(|e| e.name == "sub").unwrap();
+            let cell = Grid::new(pane.view, pane.entries.len(), viewport.w)
+                .cell(row)
+                .unwrap();
+            Point::new(viewport.x + cell.x + 1, viewport.y + cell.y + 1)
+        };
+        let dest = commands::internal_drop_destination(&fx.app, viewports, pos).unwrap();
+        assert_eq!(dest, fx.dir.join("sub"));
+        fx.app.pane(0).borrow_mut().entries.clear();
+        windui::testing::run_with_ctx(|ctx| {
+            fx.app.on_msg(
+                ctx,
+                UiMsg::NativeDrop {
+                    sources: vec![fx.dir.join("a.txt")],
+                    dest,
+                    shift: false,
+                },
+            );
+        });
+        assert_eq!(
+            fx.app.dialogs.input_text.get(),
+            fx.dir.join("sub").to_string_lossy()
         );
     }
 
