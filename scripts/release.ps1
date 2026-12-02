@@ -1,4 +1,4 @@
-﻿# wind-filemanager 发布脚本：构建 → 组装 → **验证** → 压包。
+# wind-filemanager 发布脚本：构建 → 组装 → **验证** → 压包。
 #
 #   .\scripts\release.ps1                        # 打包到 artifacts\release\
 #   .\scripts\release.ps1 -SkipBuild             # 复用现成的 target\release\windfm.exe
@@ -50,7 +50,7 @@ function Get-GitInfo ([string]$path) {
     if (-not (Test-Path $path)) { return $info }
     git -C $path rev-parse --git-dir *> $null
     if ($LASTEXITCODE -ne 0) { return $info }
-    $info.Commit = (git -C $path rev-parse --short HEAD).Trim()
+    $info.Commit = (git -C $path rev-parse HEAD).Trim()
     $info.Dirty  = [bool]((git -C $path status --porcelain) -join "")
     $info.Known  = $true
     return $info
@@ -106,6 +106,13 @@ function Copy-Staging ([string]$stage, [string]$version, [hashtable]$git, [array
     $built = "$Root\target\release\$Exe"
     if (-not (Test-Path $built)) { ErrMsg "没找到 $built"; return $false }
     Copy-Item $built "$stage\$Exe" -Force
+    Copy-Item "$Root\LICENSE" "$stage\LICENSE.txt"
+    Copy-Item "$Root\licenses" "$stage\licenses" -Recurse
+    foreach ($dep in $deps) {
+        if ($dep.Name -ne "wind-ui-rust") { continue }
+        Copy-Item "$($dep.Path)\LICENSE-MIT" "$stage\licenses\WindUI-MIT.txt"
+        Copy-Item "$($dep.Path)\LICENSE-APACHE" "$stage\licenses\WindUI-Apache-2.0.txt"
+    }
 
     Write-Readme "$stage\README.txt" $version $git $deps
     return $true
@@ -115,6 +122,11 @@ function Write-Readme ([string]$path, [string]$version, [hashtable]$git, [array]
     $origin = if ($git.Known) { "提交 $($git.Commit)" } else { "未知提交" }
     foreach ($d in $deps) {
         if ($d.Known) { $origin += " · $($d.Name) $($d.Commit)" }
+    }
+    $sourceUrl = if ($git.Known -and -not $git.Dirty) {
+        "https://github.com/huanfeng/wind-filemanager/tree/$($git.Commit)"
+    } else {
+        "https://github.com/huanfeng/wind-filemanager"
     }
     $body = @"
 WindFM $version ($Arch)
@@ -126,10 +138,13 @@ WindFM $version ($Arch)
 
   $Exe        程序
   README.txt  本文件
+  LICENSE.txt WindFM 的 MPL 2.0 许可证正文
+  licenses/   WindUI 与 UnRAR 的许可证声明
 
 出处：$origin
 构建：$(Get-Date -Format 'yyyy-MM-dd')
 
+WindFM 源码（MPL 2.0）：$sourceUrl
 项目主页 https://github.com/huanfeng/wind-filemanager
 "@
     # 记事本打开要能正常换行，故 CRLF；带 BOM 免得被当成 ANSI

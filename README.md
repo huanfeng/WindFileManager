@@ -261,4 +261,7 @@ Linux 随 windui 后续支持。
 
 ## 许可证
 
-MPL-2.0。
+WindFM 采用 [Mozilla Public License 2.0（MPL-2.0）](LICENSE)。
+WindUI 是独立项目，适用其自身的许可证。
+
+欢迎提交贡献。首次提交 Pull Request 时，请按[贡献指南](CONTRIBUTING.md)签署 [CLA](CLA.md)。
