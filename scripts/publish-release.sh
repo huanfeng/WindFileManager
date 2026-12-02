@@ -33,8 +33,8 @@ if jq -e '.isDraft' "$temp/release" >/dev/null; then
 fi
 
 # 用匿名下载验证 Scoop 实际会取得的文件和校验值。
-curl -fsSL --retry 4 -o "$temp/$asset" "$url"
-curl -fsSL --retry 4 -o "$temp/$asset.sha256" "$url.sha256"
+curl -fsSL --retry 4 --retry-all-errors -o "$temp/$asset" "$url"
+curl -fsSL --retry 4 --retry-all-errors -o "$temp/$asset.sha256" "$url.sha256"
 (cd "$temp" && sha256sum --strict --check "$asset.sha256")
 hash=$(sha256sum "$temp/$asset" | cut -d ' ' -f 1)
 endpoint="repos/$dest/contents/bucket/$app.json"
@@ -44,7 +44,7 @@ for attempt in 1 2 3; do
     sha=
     if gh api "$endpoint?ref=main" --jq '{sha,content}' >"$temp/payload" 2>"$temp/error"; then
         sha=$(jq -er .sha "$temp/payload")
-        jq -er .content "$temp/payload" | base64 -d >"$temp/manifest"
+        jq -je .content "$temp/payload" | base64 -d >"$temp/manifest"
         current=$(jq -er .version "$temp/manifest")
         if [[ "$current" != "$version" && "$(printf '%s\n' "$current" "$version" | sort -V | tail -n1)" == "$current" ]]; then
             echo "Scoop 已有更新版本 $current"
