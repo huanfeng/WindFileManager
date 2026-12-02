@@ -38,6 +38,14 @@ curl -fsSL --retry 4 --retry-all-errors -o "$temp/$asset.sha256" "$url.sha256"
 (cd "$temp" && sha256sum --strict --check "$asset.sha256")
 hash=$(sha256sum "$temp/$asset" | cut -d ' ' -f 1)
 endpoint="repos/$dest/contents/bucket/$app.json"
+actor=${GITHUB_ACTOR:-}
+actor_id=${GITHUB_ACTOR_ID:-}
+if [[ -z "$actor" || -z "$actor_id" ]]; then
+    identity=$(gh api user --jq '[.login, (.id | tostring)] | @tsv')
+    IFS=$'\t' read -r actor actor_id <<<"$identity"
+fi
+[[ "$actor" =~ ^[[:alnum:]_-]+(\[bot\])?$ && "$actor_id" =~ ^[0-9]+$ ]]
+actor_email="$actor_id+$actor@users.noreply.github.com"
 
 # 只更新本应用的清单。GitHub 以文件 SHA 拒绝并发覆盖。
 for attempt in 1 2 3; do
@@ -67,8 +75,10 @@ for attempt in 1 2 3; do
         exit 0
     fi
     jq -n --arg message "Update $app to $version" --arg sha "$sha" \
+          --arg name "$actor" --arg email "$actor_email" \
         --arg content "$(printf '%s\n' "$manifest" | base64 -w0)" \
-        '{message: $message, branch: "main", content: $content} + (if $sha == "" then {} else {sha: $sha} end)' \
+          '{message: $message, branch: "main", content: $content, author: {name: $name, email: $email}} |
+           .committer = .author | . + (if $sha == "" then {} else {sha: $sha} end)' \
         >"$temp/payload"
     if gh api --method PUT "$endpoint" --input "$temp/payload" --silent 2>"$temp/error"; then
         echo "Scoop 已更新到 $version"

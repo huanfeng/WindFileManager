@@ -1141,7 +1141,8 @@ mod tests {
         std::fs::write(d.join("sub/report-old.md"), vec![0u8; 3000]).unwrap();
         std::fs::write(d.join("sub/deep/other.txt"), b"x").unwrap();
         std::fs::write(d.join("node_modules/pkg/report.js"), b"").unwrap();
-        d
+        // Windows 的 TEMP 可能包含 8.3 短路径，断言使用磁盘上的长路径。
+        canonical_dir(&d)
     }
 
     fn names(root: &Path, q: &Query) -> (Vec<String>, bool) {
