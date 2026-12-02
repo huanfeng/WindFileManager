@@ -50,6 +50,18 @@ Scoop 与便携 ZIP 使用同一个 Windows x64 安装包。官方二进制可�
 
 ## 构建与运行
 
+在 Windows 上安装 Rust MSVC 工具链及 Visual Studio C++ Build Tools。将源码和独立的
+[WindUI](https://github.com/huanfeng/wind-ui-rust) 仓库放在同一父目录下，并检出
+`windui.ref` 固定的版本。
+
+```pwsh
+git clone https://github.com/huanfeng/windfm.git
+git clone https://github.com/huanfeng/wind-ui-rust.git
+Set-Location windfm
+$winduiRef = Get-Content windui.ref | Where-Object { $_ -match '^[0-9a-f]{40}$' } | Select-Object -First 1
+git -C ../wind-ui-rust checkout --detach $winduiRef
+```
+
 ```bash
 cargo run -p windfm-app --release
 cargo test --workspace
@@ -86,10 +98,10 @@ cargo test -p windfm-vfs --no-default-features    # 不带 rar 的构建与测�
 `bump.ps1` 要求 `main` 干净并与远端同步，检查 WindUI 提交、更新版本并创建标签。
 省略 `-Push` 可在本地先检查标签与更新说明。
 
-推送版本标签会触发检查和启动冒烟。通过后，流水线在公开的
+推送版本标签会触发检查和启动冒烟。启用了 `PUBLISH_TO_SCOOP` 的仓库在检查通过后会向公开的
 [Scoop bucket](https://github.com/huanfeng/scoop-bucket) 发布 ZIP 和 SHA-256 校验文件，
 从公开下载地址重新校验，再更新 Scoop 清单。直接下载 ZIP 和 Scoop 安装使用同一份文件。
-手动运行 Release 工作流可试打包，产物在私有仓库的 Actions 中保留 5 天。
+手动运行 Release 工作流可试打包，ZIP 产物在 Actions 中保留 5 天。
 正式发布失败时可重新运行原标签的工作流，已公开的 ZIP 会保留。
 
 本地打包使用 `.\scripts\release.ps1`。WindUI 的实际检出提交须匹配 `windui.ref`。
@@ -103,8 +115,8 @@ cargo test -p windfm-vfs --no-default-features    # 不带 rar 的构建与测�
 方式由 exe 路径是否在 scoop 的 `apps\wind-filemanager\` 下判断。将来出安装版时，在
 `windfm-update` 的 `Channel` 里加一种渠道即可，对话框不用改。
 
-首次发布还需要：在本仓库配一个 secret `SCOOP_TOKEN`，值是对 `huanfeng/scoop-bucket`
-有 `contents:write` 权限的 PAT。secret 是仓库级的，别的项目配过的那份不会带过来。
+只有负责正式发版的仓库需要将 Actions 变量 `PUBLISH_TO_SCOOP` 设为 `true`，并配置对
+`huanfeng/scoop-bucket` 有 `contents:write` 权限的 `SCOOP_TOKEN`。
 
 一条经验：`cargo fmt --all` 的 `--all` 是「所有包**及其本地 path 依赖**」，会连 windui
 一起格式化、顺手改乱隔壁的工作区。要么按 CI 里那样逐个 `-p`（成员列表从 cargo metadata

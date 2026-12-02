@@ -19,5 +19,5 @@ CLA 允许维护者以其他开源或商业条款再许可贡献，贡献者保�
 2. 运行 `cargo fmt --all -- --check` 和 `cargo test --workspace`。
 3. 在 PR 中说明变更、验证方式以及第三方代码或素材的来源和许可限制。
 
-问题反馈和功能建议可提交到 [GitHub Issues](https://github.com/huanfeng/wind-filemanager/issues)。
+问题反馈和功能建议可提交到 [GitHub Issues](https://github.com/huanfeng/windfm/issues)。
 报告 Bug 时请附上 WindFM 和 Windows 版本、重现步骤、预期行为与实际行为。
