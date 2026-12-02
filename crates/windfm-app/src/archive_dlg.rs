@@ -288,12 +288,7 @@ fn archives_of(app: &AppCtx, pane: usize) -> Vec<PathBuf> {
         .borrow()
         .target_paths()
         .into_iter()
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(windfm_vfs::is_archive_name)
-                && !windfm_vfs::inside_archive(p)
-        })
+        .filter(|p| windfm_vfs::known_archive_format(p).is_some() && !windfm_vfs::inside_archive(p))
         .collect()
 }
 

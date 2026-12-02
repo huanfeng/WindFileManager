@@ -7,6 +7,7 @@ mod archive_dlg;
 mod audio_view;
 mod chrome;
 mod commands;
+mod default_open;
 mod form;
 mod history;
 mod icons;
@@ -21,6 +22,7 @@ mod paste_file;
 mod preview;
 mod preview_sys;
 mod search;
+mod session_save;
 mod settings;
 mod svg_icons;
 mod temp_extract;
@@ -69,6 +71,9 @@ fn dir_from_args(argv: &[String]) -> Option<std::path::PathBuf> {
 }
 
 fn main() {
+    #[cfg(windows)]
+    default_open::run_helper_if_requested();
+
     // 以管理员身份拉起的辅助进程（见 windfm-elevate）：不建窗口、不碰配置和日志——
     // 管理员身份建出来的日志文件，普通权限的主程序之后就写不动了。
     if std::env::args().nth(1).as_deref() == Some(windfm_elevate::HELPER_ARG) {
@@ -169,7 +174,27 @@ fn main() {
             let _ = tx_argv.send(argv);
         });
     }
+    let state_writer = Rc::new(RefCell::new(
+        session_save::StateWriter::start(&cfg_dir.join("state"))
+            .inspect_err(|e| log::error!("无法启动会话保存线程: {e}"))
+            .ok(),
+    ));
+    let window = (session.window_w, session.window_h);
+    let save_final_state = {
+        let app = app.clone();
+        let state_writer = state_writer.clone();
+        move || {
+            let session = app.session_snapshot(window);
+            let recent = app.recent_dirs.borrow().clone();
+            if let Some(writer) = state_writer.borrow_mut().take() {
+                writer.finish(session, recent);
+            } else {
+                session_save::save_state(&app.config_dir.join("state"), session, recent);
+            }
+        }
+    };
     if want_tray {
+        let save_on_quit = save_final_state.clone();
         let mut tray = windui::platform::Tray::new().tooltip("WindFM");
         if let Some((w, h, rgba)) = svg_icons::tray_icon_rgba(32) {
             tray = tray.icon_rgba(w, h, &rgba);
@@ -180,7 +205,10 @@ fn main() {
         tray = tray.on_left_click(|ctx| ctx.toggle_window()).menu(vec![
             windui::platform::TrayMenuItem::item("显示 / 隐藏", |ctx| ctx.toggle_window()),
             windui::platform::TrayMenuItem::separator(),
-            windui::platform::TrayMenuItem::item("退出", |ctx| ctx.quit()),
+            windui::platform::TrayMenuItem::item("退出", move |ctx| {
+                save_on_quit();
+                ctx.quit();
+            }),
         ]);
         win = win.tray(tray);
         // 最小化收进托盘交给框架：它在最小化**发生之后**隐藏窗口，所以系统标题栏、
@@ -194,6 +222,7 @@ fn main() {
     update::auto_check(&app);
     let ui = ui::build(app.clone());
 
+    let save_app = app.clone();
     let app_close = app.clone();
     let app_key = app.clone();
     win.on_shortcut(move |_sc, ev| {
@@ -249,6 +278,14 @@ fn main() {
         }
         false
     })
+    .on_interval(std::time::Duration::from_secs(2), move |_ctx| {
+        if let Some(writer) = state_writer.borrow().as_ref() {
+            writer.checkpoint(
+                save_app.session_snapshot(window),
+                save_app.recent_dirs.borrow().clone(),
+            );
+        }
+    })
     .on_close_request(move |ctx| {
         // 还有任务在跑就先拦一下：直接关窗会 cancel_all，半途的复制 / 移动就这么没了，
         // 而用户往往只是想关掉界面、并不知道后台还在搬东西。确认框由主窗弹，
@@ -264,18 +301,7 @@ fn main() {
             );
             return false;
         }
-        let s = app_close.session((0, 0));
-        let mut s = s;
-        // 窗口尺寸暂无读取途径，沿用上次记录的值。
-        s.window_w = session.window_w;
-        s.window_h = session.window_h;
-        if let Err(e) = save_toml(&session_path, &s) {
-            eprintln!("[windfm] 保存会话失败: {e}");
-        }
-        let recent = crate::app::recent_dirs_path(&app_close.config_dir);
-        if let Err(e) = save_toml(&recent, &*app_close.recent_dirs.borrow()) {
-            eprintln!("[windfm] 保存历史目录失败: {e}");
-        }
+        save_final_state();
         app_close.engine.cancel_all();
         true
     })

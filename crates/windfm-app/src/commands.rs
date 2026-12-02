@@ -591,10 +591,9 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
             }
         }
         Command::OpenWithDefault => {
-            if let Some(p) = app.pane(pane).borrow().cursor_path() {
-                if let Err(e) = windfm_shell::open_default(&p) {
-                    ctx.toast_err(e);
-                }
+            let target = app.pane(pane).borrow().cursor_path();
+            if let Some(target) = target {
+                open_item(app, ctx, target, None);
             }
         }
         Command::ToggleHidden => {
@@ -709,27 +708,28 @@ pub fn dispatch(app: &Rc<AppCtx>, ctx: &mut EventCtx, cmd: Command, pane: usize)
 
 /// 「进入压缩包」：光标处是压缩包就当目录进，即便它平时交给系统打开（如 apk）。
 fn enter_archive(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize) {
-    let p = app.pane(pane).borrow();
-    let target = p.cursor_entry().and_then(|e| {
-        (!e.is_dir_like() && windfm_vfs::is_archive_name(&e.name)).then(|| p.path.join(&e.name))
-    });
-    drop(p);
-    match target {
-        Some(t) if windfm_vfs::split_archive_path(&t).is_some_and(|(_, rel)| !rel.is_empty()) => {
-            ctx.toast("包中包暂不支持进入");
-        }
-        Some(t) => app.navigate(pane, t, None, true),
-        None => ctx.toast("光标处不是压缩包"),
+    let (target, gen) = {
+        let p = app.pane(pane).borrow();
+        let target = p
+            .cursor_entry()
+            .filter(|entry| !entry.is_dir_like())
+            .and_then(|_| p.cursor_path());
+        (target, p.gen)
+    };
+    if let Some(target) = target {
+        open_item(app, ctx, target, Some((pane, gen, true)));
+    } else {
+        ctx.toast("光标处不是压缩包");
     }
 }
 
 /// Enter / 双击：目录进入，`..` 上级，文件用默认程序打开。
 /// 配置了 `archive_open_external_exts` 的压缩包（如 apk）交给系统，要看内容用「进入压缩包」。
 pub fn activate(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize) {
-    let (kind, target, path) = {
+    let (kind, target, gen) = {
         let p = app.pane(pane).borrow();
         match p.cursor_entry() {
-            Some(e) => (e.kind, p.path.join(&e.name), p.path.clone()),
+            Some(e) => (e.kind, p.path.join(&e.name), p.gen),
             None => return,
         }
     };
@@ -739,28 +739,94 @@ pub fn activate(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize) {
             app.navigate(pane, target, None, true);
         }
         _ => {
-            let name = target
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            // 压缩包当目录进：只对真实磁盘上的包（包中包暂不支持）
-            if windfm_vfs::is_archive_name(&name)
-                && !windfm_core::entry::name_has_ext_in(
+            let external = target.file_name().is_some_and(|name| {
+                windfm_core::entry::name_has_ext_in(
                     &app.config.borrow().archive_open_external_exts,
-                    &name,
+                    &name.to_string_lossy(),
                 )
-                && windfm_vfs::split_archive_path(&path).is_none()
-            {
-                app.navigate(pane, target, None, true);
-                return;
-            }
-            let Some(target) = materialize(app, ctx, &target) else {
-                return;
-            };
-            if let Err(e) = windfm_shell::open_default(&target) {
-                ctx.toast_err(format!("打开失败: {e}"));
-            }
+            });
+            open_item(app, ctx, target, (!external).then_some((pane, gen, false)));
         }
+    }
+}
+
+/// 探测和打开都可能等待网络盘。包内文件用独立的临时目录，连续打开时互不覆盖。
+fn open_item(
+    app: &AppCtx,
+    ctx: &mut EventCtx,
+    target: PathBuf,
+    archive: Option<(usize, u64, bool)>,
+) {
+    use windui::event::ToastKind;
+
+    let vfs = app.vfs.clone();
+    let tx = app.tx.clone();
+    let worker = std::thread::Builder::new()
+        .name("windfm-open".into())
+        .spawn(move || {
+            let toast = |text: String, kind| {
+                let _ = tx.send(UiMsg::Toast { text, kind });
+            };
+            let inside = target
+                .parent()
+                .is_some_and(|parent| windfm_vfs::split_archive_path(parent).is_some());
+            if let Some((pane, gen, archive_only)) = archive {
+                if !inside && !windfm_vfs::results::is_results(&target) {
+                    match windfm_vfs::probe_archive(&target) {
+                        Ok(Some(_)) => {
+                            let _ = tx.send(UiMsg::EnterDetectedArchive { pane, gen, target });
+                            return;
+                        }
+                        Err(e) if archive_only => {
+                            toast(format!("无法探测压缩包: {e}"), ToastKind::Error);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                if archive_only {
+                    let text = if inside {
+                        "包中包暂不支持进入"
+                    } else {
+                        "光标处不是压缩包"
+                    };
+                    toast(text.into(), ToastKind::Info);
+                    return;
+                }
+            }
+            let target = if inside {
+                let result = crate::temp_extract::fresh_dir().and_then(|dir| {
+                    crate::temp_extract::extract_sync(
+                        &*vfs,
+                        std::slice::from_ref(&target),
+                        &dir,
+                        &std::sync::atomic::AtomicBool::new(false),
+                        &std::sync::atomic::AtomicU64::new(0),
+                    )
+                });
+                match result {
+                    Ok(mut paths) if !paths.is_empty() => {
+                        toast(
+                            "已解压到临时目录打开；改动不会写回压缩包".into(),
+                            ToastKind::Info,
+                        );
+                        paths.remove(0)
+                    }
+                    Ok(_) => return,
+                    Err(e) => {
+                        toast(format!("解压失败: {e}"), ToastKind::Error);
+                        return;
+                    }
+                }
+            } else {
+                target
+            };
+            if let Err(e) = crate::default_open::open(&target) {
+                toast(format!("打开失败: {e}"), ToastKind::Error);
+            }
+        });
+    if let Err(e) = worker {
+        ctx.toast_err(format!("无法启动打开任务: {e}"));
     }
 }
 
@@ -833,13 +899,9 @@ fn open_with_default_editor(path: &std::path::Path) -> Result<(), String> {
     }
 }
 
-/// 压缩包文件能否写入（按扩展名判格式）。
+/// 压缩包文件能否写入。
 pub fn archive_writable(archive: &Path) -> bool {
-    archive
-        .file_name()
-        .and_then(|n| n.to_str())
-        .and_then(windfm_vfs::archive_format)
-        .is_some_and(|f| f.writable())
+    windfm_vfs::known_archive_format(archive).is_some_and(|f| f.writable())
 }
 
 /// 要交给外部程序打开的路径：本地文件原样返回；压缩包内的文件先解到
@@ -1059,11 +1121,9 @@ fn shell_menu(app: &Rc<AppCtx>, ctx: &mut EventCtx, pane: usize, pos: Point, bac
         extra.push((X_NEW_FILE, "新建文件\tShift+F4".into()));
     } else {
         extra.push((X_PACK, "压缩…\tAlt+F5".into()));
-        let has_archive = targets.iter().any(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(windfm_vfs::is_archive_name)
-        });
+        let has_archive = targets
+            .iter()
+            .any(|p| windfm_vfs::known_archive_format(p).is_some());
         if has_archive {
             extra.push((X_UNPACK, "解压缩…\tAlt+F9".into()));
             extra.push((X_UNPACK_HERE, "智能解压到本栏".into()));
@@ -1463,11 +1523,7 @@ pub fn submit_transfer_as(
     // 提示发往主窗（`app.toast_*`）：从对话框里调到这儿时对话框正要关，它自己的提示会丢
     // 压缩包文件本身对外是普通文件（metadata 不报目录），但作为复制目标它就是"包根目录"：
     // 压缩（目标是 zip）走的正是这条路，不能被"不是目录"挡住
-    let dest_is_archive = dest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(windfm_vfs::is_archive_name)
-        && dest.is_file();
+    let dest_is_archive = windfm_vfs::known_archive_format(&dest).is_some() && dest.is_file();
     if !dest_is_archive && !app.is_dir(&dest) {
         app.toast_err(format!("目标不是目录: {}", dest.display()));
         return None;
@@ -2359,8 +2415,9 @@ pub fn context_menu_items(app: &Rc<AppCtx>, pane: usize) -> Vec<MenuItem> {
         let p = app.pane(pane).borrow();
         let targets = p.target_paths();
         let cursor = p.cursor_entry();
-        let cursor_archive =
-            cursor.is_some_and(|e| !e.is_dir_like() && windfm_vfs::is_archive_name(&e.name));
+        let cursor_archive = cursor.is_some_and(|e| {
+            !e.is_dir_like() && windfm_vfs::known_archive_format(&p.path.join(&e.name)).is_some()
+        });
         MenuTarget {
             multi: targets.len() > 1,
             cursor_dir: cursor.is_some_and(|e| e.is_dir_like()),
@@ -2372,11 +2429,9 @@ pub fn context_menu_items(app: &Rc<AppCtx>, pane: usize) -> Vec<MenuItem> {
                         &e.name,
                     )
                 }),
-            any_archive: targets.iter().any(|t| {
-                t.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(windfm_vfs::is_archive_name)
-            }),
+            any_archive: targets
+                .iter()
+                .any(|p| windfm_vfs::known_archive_format(p).is_some()),
             in_archive: windfm_vfs::split_archive_path(&p.path).is_some(),
         }
     };

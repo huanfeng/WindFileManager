@@ -194,9 +194,9 @@ pub struct Config {
     pub zebra: bool,
     /// 解压缩对话框里「解压方式」的初始选择。免对话框的「智能解压」命令不看它。
     pub unpack_mode: UnpackMode,
-    /// 当压缩包看待的扩展名（出厂值见 [`DEFAULT_ARCHIVE_EXTS`]）。不在表里的就是普通文件；
-    /// 想加新扩展名也行，按 zip 格式读（适合各种改了后缀的 zip），tar / 7z / rar
-    /// 这些有自己格式的只认内置的那几个名字。多段扩展名（`tar.gz`）直接写。
+    /// 用于预览、解压菜单等按名称识别的扩展名（出厂值见 [`DEFAULT_ARCHIVE_EXTS`]）。
+    /// 新加的扩展名按 zip 识别。多段扩展名（`tar.gz`）直接写。
+    /// Enter / 双击时会主动探测文件内容。
     pub archive_exts: Vec<String>,
     /// Enter / 双击时交给系统关联程序打开、而不是展开的压缩包扩展名（如 `["apk"]`，
     /// 给要安装它的人）。仍是压缩包：解压缩、预览、复制进出不变，「进入压缩包」
@@ -670,6 +670,36 @@ pub fn save_toml<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     std::fs::write(path, s).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// 先完整写入同目录的临时文件，再替换目标。崩溃后仍能读到上一次完成的存档。
+pub fn save_toml_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let text = toml::to_string_pretty(value).map_err(|e| e.to_string())?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let (temp, mut file) = loop {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp = path.with_extension(format!("toml.{}.{seq}.tmp", std::process::id()));
+        match std::fs::File::create_new(&temp) {
+            Ok(file) => break (temp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", temp.display())),
+        }
+    };
+    let result = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    let result = result.and_then(|()| std::fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result.map_err(|e| format!("{}: {e}", path.display()))
 }
 
 #[cfg(test)]

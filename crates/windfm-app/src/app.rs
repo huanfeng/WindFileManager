@@ -37,6 +37,11 @@ pub enum UiMsg {
         /// 也会卡，不能放回 UI 线程。
         volume: Option<(u64, u64)>,
     },
+    EnterDetectedArchive {
+        pane: usize,
+        gen: u64,
+        target: PathBuf,
+    },
     /// 图标线程取回的一批（见 `icons.rs`）。
     Icons(crate::icons::IconBatch),
     /// 预览线程算好的一份（见 `preview.rs`）。`gen` 对不上就是过期结果，丢掉。
@@ -1480,7 +1485,7 @@ impl AppCtx {
         let mut mk_pane = |i: usize, slots: &mut Vec<Option<PaneState>>| {
             let ps = &session.panes[i];
             let columns = Column::from_session(&ps.column_widths, &ps.columns);
-            let r = session.resolved_tabs(i);
+            let r = session.resolved_tabs_with(i, |path| restorable_dir(&*vfs, path));
             // 每个标签各记各的视图；会话里没写（老会话、新装）就落到配置的默认值
             let view_of = |k: usize| {
                 crate::view::ViewMode::from_id(r.views.get(k).map_or("", String::as_str))
@@ -1931,24 +1936,17 @@ impl AppCtx {
 
     /// 会话里记的各标签路径：可切换目录的锁定标签记它的"家"而不是此刻所在处——
     /// 重启后它本就该在家里，这与切回它时回家是同一条规矩。
-    fn tab_session_paths(&self, idx: usize) -> Vec<PathBuf> {
+    fn tab_session_homes(&self, idx: usize) -> Vec<Option<PathBuf>> {
         let home = |st: &PaneState| {
             (st.lock == TabLock::Roam && !st.home.as_os_str().is_empty()).then(|| st.home.clone())
         };
-        let homes: Vec<Option<PathBuf>> = self.tabs[idx]
+        self.tabs[idx]
             .borrow()
             .iter()
             .map(|slot| match slot {
                 Some(st) => home(st),
                 None => home(&self.pane(idx).borrow()),
             })
-            .collect();
-        self.tab_paths(idx)
-            .into_iter()
-            .zip(homes)
-            // 家已经没了（被删、盘拔了）就记此刻所在处：记一个不存在的目录，重启时
-            // 这一格会被当失效路径整个剔掉——而锁定的本意恰恰是"别把它弄丢"
-            .map(|(p, h)| h.filter(|h| h.is_dir()).unwrap_or(p))
             .collect()
     }
 
@@ -2476,6 +2474,16 @@ impl AppCtx {
     /// UI 线程收到后台消息。
     pub fn on_msg(self: &Rc<Self>, ctx: &mut EventCtx, msg: UiMsg) {
         match msg {
+            UiMsg::EnterDetectedArchive { pane, gen, target } => {
+                let still_selected = {
+                    let p = self.pane(pane).borrow();
+                    p.gen == gen && p.cursor_path().as_ref() == Some(&target)
+                };
+                if still_selected {
+                    self.navigate(pane, target, None, true);
+                    ctx.mark_dirty_all();
+                }
+            }
             #[cfg(windows)]
             UiMsg::NativeDrop {
                 sources,
@@ -3041,7 +3049,7 @@ impl AppCtx {
             .push((id, pane, dir, name.to_string()));
     }
 
-    pub fn session(&self, window: (i32, i32)) -> Session {
+    pub fn session_snapshot(&self, window: (i32, i32)) -> crate::session_save::SessionSnapshot {
         let mut s = Session {
             active: self.active.get(),
             ratio: self.ratio.get(),
@@ -3058,7 +3066,7 @@ impl AppCtx {
             let p = self.pane(i).borrow();
             s.panes[i].path = p.path.clone();
             let locks = self.tab_locks(i);
-            s.panes[i].tabs = self.tab_session_paths(i);
+            s.panes[i].tabs = self.tab_paths(i);
             s.panes[i].locked = locks.iter().map(|l| l.is_locked()).collect();
             s.panes[i].roam = locks.iter().map(|l| *l == TabLock::Roam).collect();
             s.panes[i].names = self.tab_names(i);
@@ -3073,7 +3081,15 @@ impl AppCtx {
             s.panes[i].view = p.view.id().to_string();
             s.panes[i].views = self.tab_views(i);
         }
-        s
+        crate::session_save::SessionSnapshot {
+            session: s,
+            roam_homes: [self.tab_session_homes(0), self.tab_session_homes(1)],
+        }
+    }
+
+    #[cfg(test)]
+    pub fn session(&self, window: (i32, i32)) -> Session {
+        self.session_snapshot(window).into_session()
     }
 
     /// 换这一栏的视图模式。
@@ -3089,7 +3105,6 @@ impl AppCtx {
             p.view = mode;
             p.ensure_visible = true;
         }
-        // 会话在退出时统一落盘（排序、列宽也一样），这里不单独存
     }
 
     /// 常用目录菜单的完整结构：用户自己的项 + 内置系统目录。
@@ -3259,6 +3274,18 @@ impl AppCtx {
 
 /// 两栏的可见落区与列表正文起点，原生拖放回调可以据此命中，无须重入控件树。
 pub type DragViewports = [Option<(Rect, i32)>; 2];
+
+/// 恢复会话时允许真实目录、压缩包根和仍然存在的包内目录。
+fn restorable_dir(vfs: &dyn windfm_vfs::Vfs, path: &Path) -> bool {
+    if path.is_dir() {
+        return true;
+    }
+    let Some(archive) = path.ancestors().find(|ancestor| ancestor.is_file()) else {
+        return false;
+    };
+    windfm_vfs::probe_archive(archive).is_ok_and(|format| format.is_some())
+        && (archive == path || vfs.metadata(path).is_ok_and(|meta| meta.is_dir))
+}
 
 /// 全局历史目录的存档位置。
 pub fn recent_dirs_path(config_dir: &Path) -> PathBuf {

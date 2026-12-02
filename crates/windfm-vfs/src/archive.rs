@@ -20,7 +20,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -78,6 +78,9 @@ impl Format {
 /// 做成进程级状态而不是参数：`archive_format` / `is_archive_name` 被面板、预览、
 /// 复制链路十几处直接调用，逐个穿参数的代价远大于一份启动时设置、重载配置时更新的清单。
 static EXTS: std::sync::RwLock<Option<Vec<String>>> = std::sync::RwLock::new(None);
+// 只有主动探测出的例外才登记。拆 VFS 路径时仍只查名字和这张表，不读文件内容。
+static DETECTED: std::sync::LazyLock<std::sync::RwLock<HashMap<PathBuf, Format>>> =
+    std::sync::LazyLock::new(Default::default);
 
 pub fn set_archive_extensions(exts: Vec<String>) {
     let norm = exts
@@ -135,44 +138,148 @@ pub fn is_archive_name(name: &str) -> bool {
     archive_format(name).is_some()
 }
 
+/// 已知格式，包括主动探测所得的格式。不读取文件内容。
+pub fn known_archive_format(path: &Path) -> Option<Format> {
+    DETECTED
+        .read()
+        .ok()
+        .and_then(|map| map.get(path).copied())
+        .or_else(|| {
+            path.file_name()
+                .and_then(|name| archive_format(name.to_str()?))
+        })
+}
+
+/// 按内容探测真实文件，并登记格式供复合 VFS 路由。只在主动打开或恢复会话时使用。
+pub fn probe_archive(path: &Path) -> io::Result<Option<Format>> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Ok(None);
+    }
+    let mut file = BufReader::new(File::open(path)?);
+    let signature = file.fill_buf()?;
+    let format = if signature.starts_with(b"PK\x03\x04") || signature.starts_with(b"PK\x05\x06") {
+        Some(Format::Zip)
+    } else if signature.starts_with(b"7z\xbc\xaf\x27\x1c") {
+        Some(Format::SevenZ)
+    } else if signature.starts_with(b"Rar!\x1a\x07\x00")
+        || signature.starts_with(b"Rar!\x1a\x07\x01\x00")
+    {
+        cfg!(feature = "rar").then_some(Format::Rar)
+    } else {
+        let stream = if signature.starts_with(b"\x1f\x8b") {
+            Format::TarGz
+        } else if signature.starts_with(b"BZh") {
+            Format::TarBz2
+        } else if signature.starts_with(b"\xfd7zXZ\x00") {
+            Format::TarXz
+        } else if signature.starts_with(b"\x28\xb5\x2f\xfd") {
+            Format::TarZst
+        } else {
+            Format::Tar
+        };
+        // 压缩流本身不代表 tar。限制探测读取的压缩数据，只验证 tar 头。
+        let input = file.take(1024 * 1024);
+        let is_tar = if stream == Format::TarXz {
+            probe_xz_tar(BufReader::new(input)).unwrap_or(false)
+        } else {
+            tar_stream(input, stream).is_ok_and(is_tar_stream)
+        };
+        is_tar.then_some(stream)
+    };
+    let by_name = path
+        .file_name()
+        .and_then(|name| archive_format(name.to_str()?));
+    if let Ok(mut map) = DETECTED.write() {
+        match format {
+            Some(format) if Some(format) != by_name => {
+                map.insert(path.to_path_buf(), format);
+            }
+            _ => {
+                map.remove(path);
+            }
+        }
+    }
+    Ok(format)
+}
+
+fn is_tar_stream(mut reader: impl Read) -> bool {
+    let mut block = [0; 512];
+    if reader.read_exact(&mut block).is_err() {
+        return false;
+    }
+    if block == [0; 512] {
+        return reader.read_exact(&mut block).is_ok() && block == [0; 512];
+    }
+    valid_tar_header(&block)
+}
+
+fn valid_tar_header(block: &[u8; 512]) -> bool {
+    let sum = block[..148]
+        .iter()
+        .chain(&block[156..])
+        .map(|&byte| u32::from(byte))
+        .sum::<u32>()
+        + 8 * u32::from(b' ');
+    tar::Header::from_byte_slice(block)
+        .cksum()
+        .is_ok_and(|expected| expected == sum)
+}
+
+fn probe_xz_tar(mut input: impl BufRead) -> io::Result<bool> {
+    use lzma_rust2::{Action, XzStream};
+
+    // 用带字典内存上限的解码器，避免普通文件的探测被超大 XZ 字典拖垮。
+    let mut decoder = XzStream::new_mem_limit(true, 128 * 1024);
+    let mut output = [0; 1024];
+    let mut written = 0;
+    while written < output.len() {
+        let available = input.fill_buf()?;
+        let action = if available.is_empty() {
+            Action::Finish
+        } else {
+            Action::Run
+        };
+        let result = decoder.process(available, &mut output[written..], action)?;
+        if result.bytes_consumed == 0 && result.bytes_produced == 0 {
+            break;
+        }
+        input.consume(result.bytes_consumed);
+        written += result.bytes_produced;
+        if written >= 512 && output[..512] != [0; 512] {
+            break;
+        }
+    }
+    Ok(is_tar_stream(&output[..written]))
+}
+
 /// 把路径拆成 (压缩包文件, 包内相对路径)。包内路径统一用 `/`，根为空串。
-/// 路径不经过任何压缩包时返回 `None`。判定要碰磁盘：最短的那个"是文件且名字像压缩包"
+/// 路径不经过任何压缩包时返回 `None`。判定要碰磁盘：最短的那个"是文件且格式已知"
 /// 的祖先就是包。
 pub fn split_archive_path(path: &Path) -> Option<(PathBuf, String)> {
+    locate(path).ok().map(|(archive, rel, _)| (archive, rel))
+}
+
+/// 拆路径并附带格式。
+fn locate(path: &Path) -> io::Result<(PathBuf, String, Format)> {
     // 从根往下找第一个是文件的祖先——它下面的都不可能是真实目录
     let ancestors: Vec<&Path> = path.ancestors().collect();
     for anc in ancestors.iter().rev() {
-        let Some(name) = anc.file_name().and_then(|n| n.to_str()) else {
+        let Some(format) = known_archive_format(anc) else {
             continue;
         };
-        if !is_archive_name(name) {
-            continue;
-        }
         if !anc.is_file() {
             continue;
         }
         let rel = path
             .strip_prefix(anc)
-            .ok()?
+            .expect("ancestor is a path prefix")
             .components()
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
             .collect::<Vec<_>>()
             .join("/");
-        return Some((anc.to_path_buf(), rel));
+        return Ok((anc.to_path_buf(), rel, format));
     }
-    None
-}
-
-/// 拆路径并附带格式。
-fn locate(path: &Path) -> io::Result<(PathBuf, String, Format)> {
-    let (archive, rel) = split_archive_path(path)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "不是压缩包路径"))?;
-    let fmt = archive
-        .file_name()
-        .and_then(|n| n.to_str())
-        .and_then(archive_format)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "不是压缩包路径"))?;
-    Ok((archive, rel, fmt))
+    Err(io::Error::new(io::ErrorKind::NotFound, "不是压缩包路径"))
 }
 
 /// 往 zip 里写条目时的压缩级别。
@@ -417,7 +524,10 @@ impl<R: Read> Read for ZstdFrames<R> {
 }
 
 fn tar_reader(archive: &Path, fmt: Format) -> io::Result<Box<dyn Read>> {
-    let f = BufReader::new(File::open(archive)?);
+    tar_stream(BufReader::new(File::open(archive)?), fmt)
+}
+
+fn tar_stream(f: impl Read + 'static, fmt: Format) -> io::Result<Box<dyn Read>> {
     Ok(match fmt {
         Format::Tar => Box::new(f),
         // Multi* 变体认"多个压缩流首尾相接"，`cat a.gz b.gz` 与 pigz 分块都会产生这种流。
@@ -1048,6 +1158,57 @@ mod tests {
     }
 
     #[test]
+    fn 内容探测后可浏览无后缀与错后缀的压缩包() {
+        let dir = temp("archive-probe");
+        let vfs = CompositeFs::new();
+        let zip = dir.join("payload");
+        std::fs::rename(make_zip(&dir), &zip).unwrap();
+        assert_eq!(split_archive_path(&zip), None);
+        assert_eq!(probe_archive(&zip).unwrap(), Some(Format::Zip));
+        assert_eq!(names(&vfs, &zip), ["readme.txt", "src"]);
+        assert_eq!(read_all(&vfs, &zip.join("src/main.rs")), "fn main() {}");
+
+        for format in [
+            Format::Tar,
+            Format::TarGz,
+            Format::TarBz2,
+            Format::TarXz,
+            Format::TarZst,
+            Format::SevenZ,
+        ] {
+            let original = if format == Format::SevenZ {
+                make_7z(&dir)
+            } else {
+                make_tar(&dir, format)
+            };
+            let disguised = dir.join(format!("{}.zip", format.label()));
+            std::fs::rename(original, &disguised).unwrap();
+            assert_eq!(probe_archive(&disguised).unwrap(), Some(format));
+            assert_eq!(known_archive_format(&disguised), Some(format));
+            assert_eq!(read_all(&vfs, &disguised.join("readme.txt")), "hello");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn 普通文件和单文件压缩流不当作压缩包() {
+        let dir = temp("non-archive-probe");
+        let path = dir.join("looks-like.zip");
+        std::fs::write(&path, b"plain text").unwrap();
+        assert_eq!(probe_archive(&path).unwrap(), None);
+
+        let path = dir.join("compressed-text");
+        let mut gzip = flate2::write::GzEncoder::new(
+            File::create(&path).unwrap(),
+            flate2::Compression::fast(),
+        );
+        gzip.write_all(&[b'x'; 2048]).unwrap();
+        drop(gzip.finish().unwrap());
+        assert_eq!(probe_archive(&path).unwrap(), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn 拆分路径与列目录() {
         let d = temp("zip");
         let z = make_zip(&d);
@@ -1471,6 +1632,13 @@ mod tests {
         assert_eq!(fs.metadata(&r.join("readme.txt")).unwrap().size, 5);
         assert!(fs.open_read(&r.join("nope.txt")).is_err());
         assert_read_only(&fs, &r, "rar");
+        let without_extension = d.join("payload");
+        std::fs::rename(r, &without_extension).unwrap();
+        assert_eq!(
+            probe_archive(&without_extension).unwrap(),
+            Some(Format::Rar)
+        );
+        assert_eq!(read_all(&fs, &without_extension.join("src/sub/x.rs")), "x");
         let _ = std::fs::remove_dir_all(&d);
     }
 

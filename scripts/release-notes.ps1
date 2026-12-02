@@ -1,4 +1,4 @@
-﻿# 从提交记录生成一版的更新说明（Markdown），给 GitHub Release 正文用，
+# 从提交记录生成一版的更新说明（Markdown），给 GitHub Release 正文用，
 # 程序里的「检查更新」对话框读的也是它。
 #
 #   .\scripts\release-notes.ps1                    # 上一个 v* 标签 .. HEAD，打印到屏幕
@@ -36,6 +36,7 @@ foreach ($k in $groups.Keys) { $buckets[$k] = New-Object System.Collections.Gene
 
 if ($From) {
     $subjects = git -C $Root log --no-merges --format=%s "$From..$To"
+    if ($LASTEXITCODE) { throw "读取更新说明的提交记录失败" }
     foreach ($s in $subjects) {
         if ($s -notmatch '^(?<type>[a-z]+)(\((?<scope>[^)]*)\))?!?:\s*(?<msg>.+)$') { continue }
         $type = $Matches.type
@@ -66,3 +67,5 @@ if ($Out) {
 } else {
     $text
 }
+
+exit 0

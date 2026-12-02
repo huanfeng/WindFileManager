@@ -1410,8 +1410,8 @@ fn page_body(app: &Rc<AppCtx>, id: usize) -> Element {
                         ),
                         wide_item(
                             "当作压缩包的扩展名",
-                            "表里的文件可以进入、解压缩、预览；删掉某项它就只是普通文件。\
-                             新加的扩展名按 zip 读（tar / 7z / rar 只认内置的名字）。\
+                            "预览和解压菜单可以按扩展名识别压缩包，新加的扩展名按 zip 识别。\
+                             Enter / 双击还会探测文件内容，可以进入无扩展名的压缩包。\
                              点页头「恢复本页默认」回到出厂列表。",
                             Element::text_input(s.archive_exts, "")
                                 .multiline()

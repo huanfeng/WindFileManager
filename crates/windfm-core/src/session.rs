@@ -1,4 +1,4 @@
-//! 会话：上次退出时的面板路径、分栏比例、列宽等，存 `state/session.toml`。
+//! 会话：最近保存的面板路径、分栏比例、列宽等，存 `state/session.toml`。
 //! 与配置分开——这里是程序自己写的运行状态，不是用户编辑的意图。
 
 use std::path::PathBuf;
@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::sort::SortSpec;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PaneSession {
     pub path: PathBuf,
@@ -60,7 +60,7 @@ impl Default for PaneSession {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Session {
     pub panes: [PaneSession; 2],
@@ -110,10 +110,18 @@ impl Session {
     /// `Vec<String>` 还好，`paths` 与将来可能添的任何一列就不好说了），
     /// 按位置取值早晚会接错一次，而那种错只在"某个标签锁着"时才现形。
     pub fn resolved_tabs(&self, pane: usize) -> ResolvedTabs {
+        self.resolved_tabs_with(pane, |path| path.is_dir())
+    }
+
+    pub fn resolved_tabs_with(
+        &self,
+        pane: usize,
+        is_directory: impl Fn(&std::path::Path) -> bool,
+    ) -> ResolvedTabs {
         let ps = &self.panes[pane];
         let mut out = ResolvedTabs::default();
         for (k, p) in ps.tabs.iter().enumerate() {
-            if !p.as_os_str().is_empty() && p.is_dir() {
+            if !p.as_os_str().is_empty() && is_directory(p) {
                 out.paths.push(p.clone());
                 let locked = ps.locked.get(k).copied().unwrap_or(false);
                 out.locked.push(locked);
@@ -131,7 +139,12 @@ impl Session {
             }
         }
         if out.paths.is_empty() {
-            out.paths.push(self.resolved_path(pane));
+            let path = if !ps.path.as_os_str().is_empty() && is_directory(&ps.path) {
+                ps.path.clone()
+            } else {
+                self.resolved_path(pane)
+            };
+            out.paths.push(path);
             out.locked.push(false);
             out.roam.push(false);
             out.names.push(String::new());

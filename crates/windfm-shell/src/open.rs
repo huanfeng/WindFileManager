@@ -14,6 +14,42 @@ fn launch_dir(path: &Path) -> Option<&Path> {
     dir.is_dir().then_some(dir)
 }
 
+/// 供一次性启动辅助进程使用。线程退出前完成关联程序的启动（包括 DDE）。
+#[cfg(windows)]
+pub fn open_default_in_helper(path: &Path) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    use windows::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let file = wide(path.as_os_str());
+    let verb = wide_str("open");
+    let dir = launch_dir(path).map(|dir| wide(dir.as_os_str()));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpDirectory: dir
+            .as_ref()
+            .map_or(PCWSTR::null(), |dir| PCWSTR(dir.as_ptr())),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+            .ok()
+            .map_err(|e| format!("COM 初始化失败: {e}"))?;
+        let result = ShellExecuteExW(&mut info);
+        CoUninitialize();
+        result.map_err(|e| format!("ShellExecuteEx 失败: {e}"))
+    }
+}
+
 /// 用系统默认程序打开文件或目录。
 pub fn open_default(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
