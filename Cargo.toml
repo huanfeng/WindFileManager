@@ -6,7 +6,7 @@ members = ["crates/windfm-*"]
 version = "0.1.0"
 edition = "2021"
 license = "MPL-2.0"
-repository = "https://github.com/huanfeng/windfm"
+repository = "https://github.com/huanfeng/WindFileManager"
 
 [workspace.dependencies]
 windui = { path = "../wind-ui-rust" }
