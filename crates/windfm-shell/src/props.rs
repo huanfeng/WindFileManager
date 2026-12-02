@@ -166,7 +166,10 @@ fn media_subtype(v: &str) -> Option<String> {
     }
     let code = u32::from_str_radix(&v[1..9], 16).ok()?;
     let fourcc = code.to_le_bytes();
-    if fourcc.iter().all(|c| c.is_ascii_alphanumeric() || *c == b' ') {
+    if fourcc
+        .iter()
+        .all(|c| c.is_ascii_alphanumeric() || *c == b' ')
+    {
         return Some(String::from_utf8_lossy(&fourcc).trim().to_string());
     }
     let name = match code {

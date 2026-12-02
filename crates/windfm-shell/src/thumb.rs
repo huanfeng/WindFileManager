@@ -225,7 +225,13 @@ pub(crate) fn wide_path(path: &Path) -> Vec<u16> {
     // 路径从会话文件、地址栏里来时常是正斜杠。
     path.as_os_str()
         .encode_wide()
-        .map(|c| if c == u16::from(b'/') { u16::from(b'\\') } else { c })
+        .map(|c| {
+            if c == u16::from(b'/') {
+                u16::from(b'\\')
+            } else {
+                c
+            }
+        })
         .chain(std::iter::once(0))
         .collect()
 }

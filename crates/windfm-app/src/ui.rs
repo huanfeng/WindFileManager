@@ -1598,7 +1598,7 @@ fn about_content(app: Rc<AppCtx>) -> Element {
             Element::label(format!("配置目录：{}", app.config_dir.display()))
                 .fg_role(Role::TextMuted),
         )
-        .child(Element::label("MPL-2.0").fg_role(Role::TextMuted));
+        .child(Element::label("许可见安装包内 LICENSE.txt").fg_role(Role::TextMuted));
     dialog_body(
         body,
         Element::row()

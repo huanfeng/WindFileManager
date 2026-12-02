@@ -45,8 +45,8 @@ scoop install wind-filemanager
 解压即用——绿色应用，配置存在 `%APPDATA%\windfm\`。想让配置跟着程序走（便携），
 在 `windfm.exe` 旁边建一个名为 `portable` 的空文件。
 
-> 源码仓库暂未公开，所以安装包挂在 bucket 仓库的 Releases 下而不是本仓库：私有仓库的
-> Release 资产下载要带认证，scoop 只发普通 HTTP 请求，拿到的会是 404。
+Scoop 与便携 ZIP 使用同一个 Windows x64 安装包。官方二进制可免费用于个人和商业用途，
+许可及第三方声明随包提供。
 
 ## 构建与运行
 
@@ -79,22 +79,20 @@ cargo test -p windfm-vfs --no-default-features    # 不带 rar 的构建与测�
 ### 发布
 
 ```pwsh
-.\scripts\bump.ps1 minor            # 或 patch / major / 0.3.0：改版本号、钉 windui、提交、打标签
-.\scripts\bump.ps1 minor -Push      # 同上并推送 main 与标签（推标签即触发发布）
+.\scripts\bump.ps1 0.1.0 -Push   # 首次发布现有版本
+.\scripts\bump.ps1 patch -Push   # 后续发布，也可以指定更高的版本号
 ```
 
-`bump.ps1` 把发版前那串手工步骤固化了：核对在 main 上且工作树干净、没落后远端；
-把 `windui.ref` 钉到 `../wind-ui-rust` 的当前提交（要求已推到远端）；改 `Cargo.toml` 与
-`Cargo.lock` 的版本；提交 `chore(release): vX.Y.Z` 并打标签；随后再提交一次把
-`windui.ref` 恢复成跟随模式（`-KeepPin` 可保留）。默认不推送，先本地看过再推。
+`bump.ps1` 要求 `main` 干净并与远端同步，检查 WindUI 提交、更新版本并创建标签。
+省略 `-Push` 可在本地先检查标签与更新说明。
 
-其余交给 `.github/workflows/release.yml`：跑检查 → 打包 → 冒烟 → 传到 bucket 的 Releases
-→ 通知 bucket 更新 manifest（它自己拉下来算 sha256）。Release 正文由
-`scripts/release-notes.ps1` 按「上一个标签..本标签」的提交说明生成，只收
-`feat` / `fix` / `perf` 三类（用户能感觉到的变化），所以提交说明要写成给人看的一句话。
+推送版本标签会触发检查和启动冒烟。通过后，流水线在公开的
+[Scoop bucket](https://github.com/huanfeng/scoop-bucket) 发布 ZIP 和 SHA-256 校验文件，
+从公开下载地址重新校验，再更新 Scoop 清单。直接下载 ZIP 和 Scoop 安装使用同一份文件。
+手动运行 Release 工作流可试打包，产物在私有仓库的 Actions 中保留 5 天。
+正式发布失败时可重新运行原标签的工作流，已公开的 ZIP 会保留。
 
-本地打一份一模一样的包用 `.\scripts\release.ps1`（CI 跑的就是这个脚本，不是另一份）。
-`windui.ref` 处于跟随模式时该脚本会拒绝打包。
+本地打包使用 `.\scripts\release.ps1`。WindUI 的实际检出提交须匹配 `windui.ref`。
 
 ### 用户侧的更新
 
@@ -262,6 +260,7 @@ Linux 随 windui 后续支持。
 ## 许可证
 
 WindFM 采用 [Mozilla Public License 2.0（MPL-2.0）](LICENSE)。
+当前仓库保持私有。官方 Windows 安装包按[二进制使用许可](LICENSE-BINARY.txt)发布。
 WindUI 是独立项目，适用其自身的许可证。
 
 欢迎提交贡献。首次提交 Pull Request 时，请按[贡献指南](CONTRIBUTING.md)签署 [CLA](CLA.md)。

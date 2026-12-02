@@ -36,7 +36,7 @@ function Die ([string]$m) { ErrMsg $m; exit 1 }
 
 # ---------- 新版本号 ----------
 $cur = Get-CargoVersion
-if (-not $cur -or $cur -notmatch '^\d+\.\d+\.\d+$') { Die "Cargo.toml 的版本读不出来或不是 x.y.z: '$cur'" }
+if (-not $cur -or $cur -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { Die "Cargo.toml 的版本读不出来或不是 x.y.z: '$cur'" }
 $c = [version]$cur
 $new = switch ($Version) {
     "major" { "$($c.Major + 1).0.0" }
@@ -44,18 +44,20 @@ $new = switch ($Version) {
     "patch" { "$($c.Major).$($c.Minor).$($c.Build + 1)" }
     default { $Version -replace '^v', '' }
 }
-if ($new -notmatch '^\d+\.\d+\.\d+$') { Die "版本号要形如 0.3.0（或 major / minor / patch）: '$Version'" }
-if ([version]$new -le $c) { Die "新版本 $new 必须大于当前的 $cur" }
+if ($new -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { Die "版本号要形如 0.3.0（或 major / minor / patch）: '$Version'" }
+if ([version]$new -lt $c) { Die "新版本 $new 不能小于当前的 $cur" }
 $tag = "v$new"
-$before = (Invoke-Git rev-parse --short HEAD).Trim()
 
 # ---------- 前置检查 ----------
 $branch = (Invoke-Git rev-parse --abbrev-ref HEAD).Trim()
 if ($branch -ne "main") { Die "只能在 main 上发版（现在在 $branch）" }
 # 未跟踪文件不算脏：它们进不了发版提交，也不影响打出来的包
 if ((Invoke-Git status --porcelain --untracked-files=no) -join "") { Die "工作树有未提交的改动，先提交或贮藏" }
+Invoke-Git fetch origin --tags --quiet
 if (Invoke-Git tag --list $tag) { Die "标签 $tag 已存在" }
-Invoke-Git fetch origin --quiet
+if ([version]$new -eq $c -and (Invoke-Git tag --list "v*")) {
+    Die "只有首次发版可以使用当前版本，后续版本必须大于 $cur"
+}
 $behind = [int](Invoke-Git rev-list --count "HEAD..origin/main")
 if ($behind -gt 0) { Die "本地落后 origin/main $behind 个提交，先 pull" }
 
@@ -97,8 +99,13 @@ if ($pinNote) { Gray "  $pinNote" }
 
 # ---------- 提交 + 标签 ----------
 Invoke-Git add Cargo.toml Cargo.lock windui.ref
-"chore(release): $tag" | git -C $Root commit -F -
-if ($LASTEXITCODE -ne 0) { throw "提交失败" }
+git -C $Root diff --cached --quiet
+if ($LASTEXITCODE -eq 1) {
+    "chore(release): $tag" | git -C $Root commit -F -
+    if ($LASTEXITCODE -ne 0) { throw "提交失败" }
+} elseif ($LASTEXITCODE -ne 0) {
+    throw "读取待提交的发版改动失败"
+}
 Invoke-Git tag -a $tag -m "WindFM $tag"
 
 # 更新说明预览（CI 发布时会用同一个脚本再生成一遍）
@@ -117,11 +124,9 @@ if ($pinNote -and -not $KeepPin) {
 # ---------- 推送 ----------
 if ($Push) {
     Say "`n推送 main 与 $tag"
-    Invoke-Git push origin main
-    Invoke-Git push origin $tag
-    Say "已推送。release.yml 会接手：检查 -> 打包 -> 冒烟 -> 发布 -> 通知 bucket"
+    Invoke-Git push --atomic origin main $tag
+    Say "已推送。release.yml 将检查、打包并发布到 Scoop bucket"
 } else {
     Say "`n本地已就绪。确认无误后推送（推标签即触发发布）："
-    Gray "  git push origin main && git push origin $tag"
-    Gray "反悔：git tag -d $tag && git reset --hard $before"
+    Gray "  git push --atomic origin main $tag"
 }

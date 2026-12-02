@@ -10,9 +10,9 @@
 //!
 //! 结果按路径缓存一小段时间：Space 连按、Alt+Shift+Enter 算整栏时同一目录不重复扫。
 
+pub mod content;
 #[cfg(windows)]
 pub mod everything;
-pub mod content;
 pub mod fast_walk;
 pub mod search;
 

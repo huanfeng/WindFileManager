@@ -117,12 +117,7 @@ impl Provider for DetailsProvider {
         }
         // 没有内容缩略图就用 256 的大图标——程序、字体这类的"脸"就是图标
         let rgba = thumb.or_else(|| {
-            let key = windfm_shell::IconKey::for_entry(
-                src.path.parent()?,
-                src.name,
-                false,
-                false,
-            );
+            let key = windfm_shell::IconKey::for_entry(src.path.parent()?, src.name, false, false);
             windfm_shell::big_icon_rgba(&key, 256)
         });
         let image = rgba.and_then(|i| encode_png(i.width, i.height, i.rgba));
@@ -168,8 +163,22 @@ pub fn photo_fields(src_path: &std::path::Path, in_archive: bool) -> Vec<(String
         .unwrap_or_default();
     let has_exif = matches!(
         ext.as_str(),
-        "jpg" | "jpeg" | "jfif" | "tif" | "tiff" | "heic" | "heif" | "webp" | "dng" | "cr2"
-            | "cr3" | "nef" | "arw" | "orf" | "rw2" | "raw"
+        "jpg"
+            | "jpeg"
+            | "jfif"
+            | "tif"
+            | "tiff"
+            | "heic"
+            | "heif"
+            | "webp"
+            | "dng"
+            | "cr2"
+            | "cr3"
+            | "nef"
+            | "arw"
+            | "orf"
+            | "rw2"
+            | "raw"
     );
     if in_archive || !has_exif || windfm_shell::is_cloud_placeholder(src_path) {
         return Vec::new();
@@ -196,7 +205,10 @@ mod tests {
         let png = encode_png(3, 2, vec![255; 3 * 2 * 4]).unwrap();
         assert_eq!(png_size(&png.0), Some((3, 2)));
         assert_eq!(png_size(b"not png at all, definitely"), None);
-        assert!(encode_png(3, 2, vec![0; 5]).is_none(), "像素数对不上不 panic");
+        assert!(
+            encode_png(3, 2, vec![0; 5]).is_none(),
+            "像素数对不上不 panic"
+        );
     }
 
     /// 只给字节的源：`.ts` 嗅探用。
@@ -233,7 +245,10 @@ mod tests {
     fn 照片属性只读带exif的格式() {
         let p = std::path::Path::new(r"Z:\no\such\shot.png");
         assert!(photo_fields(p, false).is_empty(), "PNG 不读属性库");
-        assert!(photo_fields(std::path::Path::new("x.jpg"), true).is_empty(), "包内拿不到");
+        assert!(
+            photo_fields(std::path::Path::new("x.jpg"), true).is_empty(),
+            "包内拿不到"
+        );
     }
 
     #[test]
@@ -269,7 +284,10 @@ mod tests {
         let Some(PreviewData::Details { image, fields, .. }) = DetailsProvider.preview(&src) else {
             panic!("应当给出系统信息");
         };
-        assert!(image.is_some_and(|i| png_size(&i.0).is_some()), "应当有图标");
+        assert!(
+            image.is_some_and(|i| png_size(&i.0).is_some()),
+            "应当有图标"
+        );
         assert!(!fields.is_empty());
     }
 }

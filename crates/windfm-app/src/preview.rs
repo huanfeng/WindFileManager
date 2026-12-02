@@ -947,7 +947,8 @@ fn build_data(app: &Rc<AppCtx>, d: PreviewData) -> Element {
                 );
             }
             if fields.is_empty() {
-                col = col.child(Element::label("系统没有这个文件的详细信息").fg_role(Role::TextMuted));
+                col = col
+                    .child(Element::label("系统没有这个文件的详细信息").fg_role(Role::TextMuted));
             } else {
                 col = col.child(fields_view(&fields).width_match());
             }
@@ -1009,7 +1010,10 @@ mod browse_tests {
             let p = app.pane(PREVIEW_PANE).borrow();
             assert_eq!(p.path, dir);
             let names: Vec<_> = p.entries.iter().map(|e| e.name.as_str()).collect();
-            assert!(names.contains(&"sub") && names.contains(&"a.txt"), "{names:?}");
+            assert!(
+                names.contains(&"sub") && names.contains(&"a.txt"),
+                "{names:?}"
+            );
         }
 
         // Enter 进子目录
@@ -1044,7 +1048,12 @@ mod browse_tests {
         pump(&app);
         {
             let mut p = app.pane(PREVIEW_PANE).borrow_mut();
-            let e = p.entries.iter().find(|e| e.name == "a.txt").cloned().unwrap();
+            let e = p
+                .entries
+                .iter()
+                .find(|e| e.name == "a.txt")
+                .cloned()
+                .unwrap();
             p.sel.set(&e, true);
         }
         // 在别处把 a.txt 移走了

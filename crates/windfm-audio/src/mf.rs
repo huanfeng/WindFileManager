@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use windows::core::{implement, Result as WinResult, BSTR};
 use windows::Win32::Media::MediaFoundation::{
-    IMFAttributes, IMFMediaEngine, IMFMediaEngineClassFactory, IMFMediaEngineNotify,
-    IMFMediaEngineNotify_Impl, MFCreateAttributes, MFStartup, CLSID_MFMediaEngineClassFactory,
-    MFSTARTUP_LITE, MF_MEDIA_ENGINE_AUDIOONLY, MF_MEDIA_ENGINE_CALLBACK, MF_MEDIA_ENGINE_EVENT,
+    CLSID_MFMediaEngineClassFactory, IMFAttributes, IMFMediaEngine, IMFMediaEngineClassFactory,
+    IMFMediaEngineNotify, IMFMediaEngineNotify_Impl, MFCreateAttributes, MFStartup, MFSTARTUP_LITE,
+    MF_MEDIA_ENGINE_AUDIOONLY, MF_MEDIA_ENGINE_CALLBACK, MF_MEDIA_ENGINE_EVENT,
     MF_MEDIA_ENGINE_EVENT_ENDED, MF_MEDIA_ENGINE_EVENT_ERROR, MF_MEDIA_ENGINE_EVENT_PLAYING,
     MF_VERSION,
 };
@@ -68,8 +68,8 @@ impl MfPlayer {
     pub fn open(path: &Path) -> Result<Self, String> {
         startup()?;
         let state = Arc::new(State::default());
-        let engine = unsafe { create_engine(state.clone()) }
-            .map_err(|e| format!("创建播放器失败：{e}"))?;
+        let engine =
+            unsafe { create_engine(state.clone()) }.map_err(|e| format!("创建播放器失败：{e}"))?;
         // 引擎吃的是 URL，本地路径它也认（交给系统的源解析器）
         let url = BSTR::from(path.to_string_lossy().as_ref());
         unsafe { engine.SetSource(&url) }.map_err(|e| format!("打开失败：{e}"))?;
@@ -192,7 +192,8 @@ mod tests {
         v.extend_from_slice(&data_len.to_le_bytes());
         v.resize(v.len() + data_len as usize, 0);
         // 名字里带 `#`、`%`、空格：引擎吃的是 URL，这几个字符最容易被当成片段 / 转义
-        let path = std::env::temp_dir().join(format!("windfm audio #1 50% {}.wav", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("windfm audio #1 50% {}.wav", std::process::id()));
         std::fs::write(&path, v).unwrap();
 
         let mut p = MfPlayer::open(&path).expect("打开");
@@ -205,11 +206,18 @@ mod tests {
             }
             false
         };
-        assert!(wait(&p, &|p| p.duration().is_some()), "读不出时长：{:?}", p.error());
+        assert!(
+            wait(&p, &|p| p.duration().is_some()),
+            "读不出时长：{:?}",
+            p.error()
+        );
         let d = p.duration().unwrap();
         assert!((d.as_secs_f64() - 2.0).abs() < 0.1, "{d:?}");
         p.play().unwrap();
-        assert!(wait(&p, &|p| p.position() > Duration::from_millis(200)), "进度不走");
+        assert!(
+            wait(&p, &|p| p.position() > Duration::from_millis(200)),
+            "进度不走"
+        );
         assert!(p.is_playing());
         p.pause().unwrap();
         assert!(wait(&p, &|p| !p.is_playing()));

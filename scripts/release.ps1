@@ -40,6 +40,7 @@ $App    = "wind-filemanager"   # 包名 / scoop 应用名
 $Exe    = "windfm.exe"         # [[bin]] name
 $Arch   = "x64"
 $OutDir = if ($Out) { $Out } else { "$ArtifactDir\release" }
+$TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "$Root\target" }
 
 # ---------- 版本 ----------
 # （版本号读取 Get-CargoVersion 在 common.ps1：bump.ps1 也要用。）
@@ -48,9 +49,9 @@ $OutDir = if ($Out) { $Out } else { "$ArtifactDir\release" }
 function Get-GitInfo ([string]$path) {
     $info = @{ Commit = ""; Dirty = $false; Known = $false }
     if (-not (Test-Path $path)) { return $info }
-    git -C $path rev-parse --git-dir *> $null
+    $commit = git -C $path rev-parse --verify HEAD 2>$null
     if ($LASTEXITCODE -ne 0) { return $info }
-    $info.Commit = (git -C $path rev-parse HEAD).Trim()
+    $info.Commit = $commit.Trim()
     $info.Dirty  = [bool]((git -C $path status --porcelain) -join "")
     $info.Known  = $true
     return $info
@@ -85,7 +86,7 @@ function Get-PathDeps {
 }
 
 # ---------- 组装 ----------
-function Copy-Staging ([string]$stage, [string]$version, [hashtable]$git, [array]$deps) {
+function Copy-Staging ([string]$stage, [string]$version, [array]$deps) {
     # 先确认**暂存目录里那一个** exe 没开着。否则 Copy-Item 会丢一句含混的
     # "another process" 报错指着 exe，而真正要说的是"先把那个程序关掉"。
     #
@@ -100,34 +101,56 @@ function Copy-Staging ([string]$stage, [string]$version, [hashtable]$git, [array
         return $false
     }
 
-    if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+    if (Test-Path -LiteralPath $stage) {
+        $resolvedStage = (Resolve-Path -LiteralPath $stage).Path
+        $resolvedOut = (Resolve-Path -LiteralPath $OutDir).Path
+        if ((Split-Path -Parent $resolvedStage) -ne $resolvedOut) { throw "打包暂存目录必须位于输出目录中" }
+        Remove-Item -LiteralPath $resolvedStage -Recurse -Force
+    }
     New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
-    $built = "$Root\target\release\$Exe"
+    $built = "$TargetDir\release\$Exe"
     if (-not (Test-Path $built)) { ErrMsg "没找到 $built"; return $false }
     Copy-Item $built "$stage\$Exe" -Force
-    Copy-Item "$Root\LICENSE" "$stage\LICENSE.txt"
+    Copy-Item "$Root\LICENSE-BINARY.txt" "$stage\LICENSE.txt"
     Copy-Item "$Root\licenses" "$stage\licenses" -Recurse
-    foreach ($dep in $deps) {
-        if ($dep.Name -ne "wind-ui-rust") { continue }
-        Copy-Item "$($dep.Path)\LICENSE-MIT" "$stage\licenses\WindUI-MIT.txt"
-        Copy-Item "$($dep.Path)\LICENSE-APACHE" "$stage\licenses\WindUI-Apache-2.0.txt"
-    }
+    $windui = $deps | Where-Object Name -eq "wind-ui-rust"
+    Copy-Item "$($windui.Path)\LICENSE-MIT" "$stage\licenses\WindUI-MIT.txt"
+    Copy-Item "$($windui.Path)\LICENSE-APACHE" "$stage\licenses\WindUI-Apache-2.0.txt"
+    Copy-CrateLicenses "$stage\licenses"
 
-    Write-Readme "$stage\README.txt" $version $git $deps
+    Write-Readme "$stage\README.txt" $version $windui.Commit
     return $true
 }
 
-function Write-Readme ([string]$path, [string]$version, [hashtable]$git, [array]$deps) {
-    $origin = if ($git.Known) { "提交 $($git.Commit)" } else { "未知提交" }
-    foreach ($d in $deps) {
-        if ($d.Known) { $origin += " · $($d.Name) $($d.Commit)" }
+function Copy-CrateLicenses ([string]$directory) {
+    $json = cargo metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc
+    if ($LASTEXITCODE -ne 0) { throw "无法读取 Cargo 依赖的许可证" }
+    $crates = ($json | ConvertFrom-Json).packages | Where-Object source -like "registry+*"
+    $notices = [System.Collections.Generic.List[string]]::new()
+    foreach ($crate in $crates | Sort-Object name,version) {
+        $base = Split-Path $crate.manifest_path -Parent
+        $files = @(Get-ChildItem $base -File | Where-Object Name -match '^(LICEN[CS]E|COPYING|COPYRIGHT|NOTICE|UNLICENSE)([._-]|$)')
+        if ($crate.license_file) {
+            $files += Get-Item (Join-Path $base $crate.license_file)
+        }
+        $notices.Add("$($crate.name) $($crate.version) ($($crate.license))")
+        foreach ($file in $files | Sort-Object FullName -Unique) {
+            $notices.Add($file.Name)
+            $notices.Add([IO.File]::ReadAllText($file.FullName).TrimEnd())
+        }
+        $notices.Add("")
+        if ($crate.name -eq 'option-ext') {
+            # option-ext 以 MPL-2.0 分发，随包提供该版本的源文件及许可。
+            $source = Join-Path $directory "$($crate.name)-$($crate.version)"
+            New-Item -ItemType Directory -Path $source | Out-Null
+            Copy-Item -Path @("$base/src", "$base/Cargo.toml", "$base/README.md", "$base/LICENSE.txt") -Destination $source -Recurse
+        }
     }
-    $sourceUrl = if ($git.Known -and -not $git.Dirty) {
-        "https://github.com/huanfeng/wind-filemanager/tree/$($git.Commit)"
-    } else {
-        "https://github.com/huanfeng/wind-filemanager"
-    }
+    [IO.File]::WriteAllLines((Join-Path $directory "Rust-dependencies.txt"), $notices)
+}
+
+function Write-Readme ([string]$path, [string]$version, [string]$winduiCommit) {
     $body = @"
 WindFM $version ($Arch)
 
@@ -138,14 +161,13 @@ WindFM $version ($Arch)
 
   $Exe        程序
   README.txt  本文件
-  LICENSE.txt WindFM 的 MPL 2.0 许可证正文
-  licenses/   WindUI 与 UnRAR 的许可证声明
+  LICENSE.txt WindFM 官方二进制使用许可
+  licenses/   第三方许可证及 option-ext 源码
 
-出处：$origin
+WindUI 版本 https://github.com/huanfeng/wind-ui-rust/tree/$winduiCommit
 构建：$(Get-Date -Format 'yyyy-MM-dd')
 
-WindFM 源码（MPL 2.0）：$sourceUrl
-项目主页 https://github.com/huanfeng/wind-filemanager
+版本下载 https://github.com/huanfeng/scoop-bucket/releases/tag/wind-filemanager-v$version
 "@
     # 记事本打开要能正常换行，故 CRLF；带 BOM 免得被当成 ANSI
     $body = $body -replace "`r?`n", "`r`n"
@@ -216,6 +238,10 @@ function Test-Shot ([string]$shot) {
 $version = Get-CargoVersion
 if (-not $version) { ErrMsg "Cargo.toml 里读不到 [workspace.package] 的 version"; exit 1 }
 
+if ($ExpectVersion -and ($AllowDirty -or $SkipBuild -or $AllowFloatingWindui)) {
+    ErrMsg "正式打包需要从固定依赖与干净工作树重新构建"
+    exit 1
+}
 if ($ExpectVersion) {
     $want = $ExpectVersion -replace '^v', ''
     if ($want -ne $version) {
@@ -245,6 +271,15 @@ foreach ($d in $deps) {
 # windui.ref 处于跟随模式时拒绝打包：包内 README 写的那个提交号必须确有其事，
 # 而分支名什么都没说——同一个分支名今天与下周指向的是两份不同的代码。
 $pin = Get-PinnedWindui
+$windui = $deps | Where-Object Name -eq "wind-ui-rust"
+if (-not $windui -or -not $windui.Known) {
+    ErrMsg "找不到 ../wind-ui-rust 的 Git 提交"
+    exit 1
+}
+if ((Test-IsCommitSha $pin) -and $windui.Commit -ne $pin) {
+    ErrMsg "windui.ref 固定为 $pin，但实际检出的是 $($windui.Commit)"
+    exit 1
+}
 if ($pin -and -not (Test-IsCommitSha $pin) -and -not $AllowFloatingWindui) {
     ErrMsg "windui.ref 现在是跟随模式（$pin），不能用来发版"
     ErrMsg "把它改成 ../wind-ui-rust 的 40 位提交号（且那个提交已推到远端），或加 -AllowFloatingWindui 试打包"
@@ -257,7 +292,7 @@ foreach ($d in $deps) { Gray "  $($d.Name) $($d.Commit)$(if ($d.Dirty) { ' (dirt
 
 if (-not $SkipBuild) {
     Say "`n[1/4] 构建"
-    cargo build --release -p windfm-app
+    cargo build --locked --release -p windfm-app
     if ($LASTEXITCODE -ne 0) { ErrMsg "构建失败"; exit 1 }
 } else {
     Warn "`n[1/4] 跳过构建（-SkipBuild）"
@@ -266,7 +301,7 @@ if (-not $SkipBuild) {
 Say "`n[2/4] 组装"
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 $stage = "$OutDir\$App-$version-$Arch"
-if (-not (Copy-Staging $stage $version $git $deps)) { exit 1 }
+if (-not (Copy-Staging $stage $version $deps)) { exit 1 }
 Gray "  $stage"
 
 Say "`n[3/4] 验证"
@@ -283,8 +318,8 @@ if (Test-Path $zip) { Remove-Item $zip -Force }
 Compress-Archive -Path "$stage\*" -DestinationPath $zip -CompressionLevel Optimal
 $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
 # sha256sum 格式（两个空格），`sha256sum -c` 与 scoop 都认这个形状
-"$hash  $(Split-Path $zip -Leaf)" | Out-File "$zip.sha256" -Encoding ascii -NoNewline
-Remove-Item $stage -Recurse -Force
+[IO.File]::WriteAllText("$zip.sha256", "$hash  $(Split-Path $zip -Leaf)`n", [System.Text.Encoding]::ASCII)
+Remove-Item -LiteralPath $stage -Recurse -Force
 
 Say "`n完成"
 Gray "  $zip  $(Size-Of $zip)"

@@ -243,7 +243,10 @@ impl Registry {
     /// 最后的话它会排在十六进制之后，永远轮不到，又没有任何迹象。release 下退回追加。
     pub fn insert_before(mut self, before: &str, p: Box<dyn Provider>) -> Self {
         let at = self.providers.iter().position(|x| x.id() == before);
-        debug_assert!(at.is_some(), "insert_before：没有 id 为 {before:?} 的 provider");
+        debug_assert!(
+            at.is_some(),
+            "insert_before：没有 id 为 {before:?} 的 provider"
+        );
         let at = at.unwrap_or(self.providers.len());
         self.providers.insert(at, p);
         self

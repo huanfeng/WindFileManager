@@ -24,8 +24,10 @@ jobs:
       - name: 定位 windui
         id: windui
         shell: pwsh
+        env:
+          WINDUI_OVERRIDE: ${{ github.ref_type != 'tag' && vars.WINDUI_REF || '' }}
         run: |
-          $ref = "${{ vars.WINDUI_REF }}".Trim()
+          $ref = ("$env:WINDUI_OVERRIDE").Trim()
           if (-not $ref) {
             $lines = @(Get-Content wind-filemanager/windui.ref | Where-Object { $_ -notmatch '^\s*(#|$)' })
             if ($lines.Count -eq 0) { throw "windui.ref 里没有提交号" }
@@ -72,8 +74,8 @@ jobs:
 
       - name: clippy
         working-directory: wind-filemanager
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: 测试
         working-directory: wind-filemanager
-        run: cargo test --workspace
+        run: cargo test --locked --workspace

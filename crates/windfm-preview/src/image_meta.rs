@@ -145,7 +145,10 @@ mod tests {
             big.extend_from_slice(&payload);
         }
         big.extend_from_slice(&small[2..]);
-        assert!(image_dimensions(&big[..HEAD_FOR_DIMS]).is_none(), "前提：64 KB 头部探不到");
+        assert!(
+            image_dimensions(&big[..HEAD_FOR_DIMS]).is_none(),
+            "前提：64 KB 头部探不到"
+        );
         let data = Fake::file("photo.jpg", &big).with(|s| ImageProvider.preview(s));
         assert!(
             matches!(&data, Some(PreviewData::Image { info, .. }) if info.contains("2 × 2")),

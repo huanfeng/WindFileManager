@@ -1125,7 +1125,7 @@ impl JobState {
 
 /// 队列窗口里的一行。进度与状态是各自的信号：任务事件很密，只改行内信号不重建列表；
 /// `JobUi::rows` 只在增删行时整体重设。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct JobRow {
     pub id: JobId,
     pub kind: JobKind,
@@ -2477,7 +2477,11 @@ impl AppCtx {
     pub fn on_msg(self: &Rc<Self>, ctx: &mut EventCtx, msg: UiMsg) {
         match msg {
             #[cfg(windows)]
-            UiMsg::NativeDrop { sources, dest, shift } => {
+            UiMsg::NativeDrop {
+                sources,
+                dest,
+                shift,
+            } => {
                 ctx.mark_dirty_all();
                 crate::commands::start_drop(self, ctx, sources, dest, !shift);
             }
@@ -3235,7 +3239,9 @@ impl AppCtx {
         pos: Point,
     ) -> Option<(usize, Option<usize>, Rect)> {
         for (i, viewport) in viewports.into_iter().enumerate() {
-            let Some((vp, body_top)) = viewport else { continue };
+            let Some((vp, body_top)) = viewport else {
+                continue;
+            };
             if vp.w <= 0 || !vp.contains(pos) {
                 continue;
             }

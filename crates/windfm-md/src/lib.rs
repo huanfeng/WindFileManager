@@ -259,11 +259,17 @@ impl<'s> Renderer<'s> {
         if let Some(m) = self.pending_marker.take() {
             // 编号悬在缩进基线左边一格：续行与正文首字对齐，而不是与编号对齐
             indent = (base - LIST_INDENT + 4, Some(base));
-            p = p.span(m, SpanStyle::new().size(self.style.size).fg(RichColor::Muted));
+            p = p.span(
+                m,
+                SpanStyle::new().size(self.style.size).fg(RichColor::Muted),
+            );
         }
         if self.quote > 0 && !self.in_cell {
             // 引用段首一道竖条：只靠缩进和淡色，和普通段落分不太开
-            p = p.span("▎", SpanStyle::new().size(self.style.size).fg(RichColor::Accent));
+            p = p.span(
+                "▎",
+                SpanStyle::new().size(self.style.size).fg(RichColor::Accent),
+            );
         }
         self.para_indent = indent;
         p
@@ -679,8 +685,11 @@ mod tests {
 
     #[test]
     fn 链接里的图片点了走链接() {
-        let blocks = render("[![ci](badge.svg)](https://ci.example)
-", &MdStyle::default());
+        let blocks = render(
+            "[![ci](badge.svg)](https://ci.example)
+",
+            &MdStyle::default(),
+        );
         let MdBlock::Rich(doc) = &blocks[0] else {
             panic!("应当是富文本");
         };
@@ -698,11 +707,18 @@ mod tests {
 
     #[test]
     fn 列表项以表格开头_编号不进表格() {
-        let blocks = render("- | a | b |
+        let blocks = render(
+            "- | a | b |
   |---|---|
   | 1 | 2 |
-", &MdStyle::default());
-        let MdBlock::Table(t) = blocks.iter().find(|b| matches!(b, MdBlock::Table(_))).expect("应当解析出表格") else {
+",
+            &MdStyle::default(),
+        );
+        let MdBlock::Table(t) = blocks
+            .iter()
+            .find(|b| matches!(b, MdBlock::Table(_)))
+            .expect("应当解析出表格")
+        else {
             unreachable!()
         };
         let head = MdBlock::Table(t.clone()).plain_text();
